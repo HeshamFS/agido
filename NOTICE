@@ -12,3 +12,10 @@ verified source archives under engine/licenses/speech.
 Agent Plugins 1.0.0 JSON Schemas
 Source: https://github.com/agentplugins/agent-plugins-spec
 Schemas in src/server/agent-plugins/ are distributed under Apache-2.0.
+
+Modifications
+Copyright 2026 Hesham Salama
+
+This repository is a modified version of Nod. Hesham Salama changed this NOTICE
+file by adding this section, and changed or removed the upstream files listed in
+MODIFICATIONS.md. These modifications are distributed under the Apache License 2.0.
