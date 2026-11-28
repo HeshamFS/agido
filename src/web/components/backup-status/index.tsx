@@ -57,7 +57,16 @@ export function BackupStatus() {
             'No backup recorded yet.'
           )}
         </p>
-      ) : loading ? (
+      ) : null}
+      {data && error ? (
+        <Notice>
+          {error}
+          <Button variant="ghost" size="sm" onClick={() => void refresh()}>
+            Try again
+          </Button>
+        </Notice>
+      ) : null}
+      {data ? null : loading ? (
         <Loading />
       ) : (
         <Notice>
