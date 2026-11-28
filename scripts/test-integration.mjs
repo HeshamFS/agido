@@ -1,3 +1,4 @@
+// Modified by Hesham Salama: see MODIFICATIONS.md
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { readdir, writeFile } from 'node:fs/promises';
@@ -81,7 +82,9 @@ if (process.argv.includes('--run')) {
     });
   }
   try {
-    await command('pnpm', ['run', 'build']);
+    if (process.platform === 'win32')
+      await command(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', 'pnpm run build']);
+    else await command('pnpm', ['run', 'build']);
     await command('docker', [
       'build',
       '--file',
