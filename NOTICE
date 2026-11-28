@@ -16,5 +16,6 @@ Schemas in src/server/agent-plugins/ are distributed under Apache-2.0.
 Modifications
 Copyright 2026 Hesham Salama
 
-This repository is a modified version of Nod. The modifications are recorded
-in this repository's Git history and are distributed under the Apache License 2.0.
+This repository is a modified version of Nod. Hesham Salama changed this NOTICE
+file by adding this section, and changed or removed the upstream files listed in
+MODIFICATIONS.md. These modifications are distributed under the Apache License 2.0.
