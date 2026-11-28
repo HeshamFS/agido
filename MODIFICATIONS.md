@@ -6,6 +6,7 @@ This repository is a modified version of [Nod](https://github.com/n8n-io/nod) by
 
 - `NOTICE`: added the modifications section.
 - `README.md`: added a note that this repository is an independent fork and that the README was changed.
+- `scripts/test-integration.mjs`: on Windows, start the build through `cmd.exe` so the runner works with a pnpm shim (upstream issue n8n-io/nod#1647, PR n8n-io/nod#1648).
 
 ## Removed
 
