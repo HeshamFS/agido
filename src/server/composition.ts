@@ -1,3 +1,4 @@
+// Modified by Hesham Salama: see MODIFICATIONS.md
 import { transaction } from './transaction.ts';
 import { lstat, mkdir, realpath } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
@@ -197,6 +198,7 @@ import { actionTarget, objectIds, recordedTitle } from './action-presentation.ts
 import { usageFileName, usagePdf } from './usage-report.ts';
 import { buildFeedbackReport, type FeedbackReportOptions } from './bug-report.ts';
 import { registerFeedback } from './feedback.ts';
+import { registerBackupStatus } from './backup-status/index.ts';
 import { feedbackContext } from './feedback-context.ts';
 import { createPersonalService } from './personal.ts';
 import { createOnboardingSuggestions } from './onboarding-suggestions.ts';
@@ -3405,6 +3407,7 @@ async function initializeApplication(
   });
   adapters.models?.register(app, captureAnalytics);
   proactivity.registerRoutes(app);
+  await registerBackupStatus(app, { pool, ownerId });
 
   app.addHook('preClose', async () => {
     closing.abort();

@@ -55,6 +55,17 @@ Store it encrypted and restrict who can read it. Without the original Vault key,
 
 Copy the backup off the server. TLS certificates are not included; Caddy obtains new certificates when a restored HTTPS installation starts.
 
+Nod's `backup.sh` doesn't report its result. To show the last backup in **Settings → General**, have your own wrapper or scheduler around it send one request after each run:
+
+```sh title="Terminal"
+curl --fail-with-body -X PUT https://nod.example.com/api/backup-status \
+  -H "Authorization: Bearer $NOD_AUTH_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"finishedAt":"2026-11-28T03:12:00+01:00","localResult":"ok","offsiteResult":"ok"}'
+```
+
+`finishedAt` is an ISO 8601 time with an offset. `localResult` is `ok` or `failed`, and `offsiteResult` is `ok`, `failed`, `not configured` or `skipped`. You can add `sizeBytes`, a whole number, and `errorLabel`: `backup-failed`, `upload-failed`, `prune-failed`, `report-retried` or `other`. Each report replaces the previous one, and Settings shows a failure in red.
+
 ## Restore into a fresh installation
 
 Keep the original installation until you have checked the restore. The restore command refuses an existing `.env`, project containers, or project volumes.
@@ -172,3 +183,5 @@ Don't replace `NOD_VAULT_KEY` to rotate access. It encrypts saved credentials; c
 - [Host your own server](/deploy/self-host/)
 - [Configuration reference](/deploy/configuration/)
 - [Your data and privacy](/trust/privacy/)
+
+<!-- Modified by Hesham Salama: see MODIFICATIONS.md -->

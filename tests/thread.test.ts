@@ -1,3 +1,4 @@
+// Modified by Hesham Salama: see MODIFICATIONS.md
 import type { Presentation } from '../src/shared/presentation.ts';
 import {
   choiceAnswerText,
@@ -19,6 +20,7 @@ import { z } from 'zod';
 import type { FeedbackEnvelope } from '../src/ports/feedback.ts';
 import { createN8nFeedback } from '../src/providers/n8n/feedback.ts';
 import { registerFeedback } from '../src/server/feedback.ts';
+import { registerBackupStatus } from '../src/server/backup-status/index.ts';
 import { spendingLimitReached, spendingLimitText } from '../src/server/ledger.ts';
 import {
   feedbackLimits,
@@ -972,6 +974,118 @@ test(
           await isolated.close();
         }
       });
+
+      await t.test(
+        'the last-backup record needs the owner key and stays owner-scoped',
+        async () => {
+          const isolated = await createApp();
+          await registerBackupStatus(isolated, { pool: db.pool, ownerId });
+          const otherOwner = 'backup-status-other';
+          const read = async () =>
+            (await isolated.inject({ url: '/api/backup-status', headers })).json().backup;
+          const report = (
+            payload: Record<string, unknown>,
+            requestHeaders: Record<string, string> = headers,
+          ) =>
+            isolated.inject({
+              method: 'PUT',
+              url: '/api/backup-status',
+              headers: requestHeaders,
+              payload,
+            });
+          try {
+            await db.pool.query(
+              `INSERT INTO backup_status(owner_id,finished_at,local_result,offsite_result,error_label)
+               VALUES($1,'2025-01-01T03:00:00Z','failed','failed','other-owner-label')`,
+              [otherOwner],
+            );
+            const unauthenticated = { host: headers.host, origin: headers.origin };
+            assert.equal(
+              (await isolated.inject({ url: '/api/backup-status', headers: unauthenticated }))
+                .statusCode,
+              401,
+            );
+            assert.equal(
+              (
+                await report(
+                  { finishedAt: '2026-11-28T03:00:00Z', localResult: 'ok', offsiteResult: 'ok' },
+                  unauthenticated,
+                )
+              ).statusCode,
+              401,
+            );
+            assert.equal(await read(), null);
+            const valid = {
+              finishedAt: '2025-06-01T03:12:00Z',
+              localResult: 'ok',
+              offsiteResult: 'ok',
+            };
+            for (const [invalid, field] of [
+              [{ ...valid, ownerId: otherOwner }, 'unknown field'],
+              [{ ...valid, localResult: 'partial' }, 'localResult'],
+              [{ ...valid, finishedAt: '2019-12-31T23:59:59Z' }, 'finishedAt'],
+              [
+                { ...valid, finishedAt: new Date(Date.now() + 2 * 86_400_000).toISOString() },
+                'finishedAt',
+              ],
+              [{ ...valid, finishedAt: '2025-06-01 03:12' }, 'finishedAt'],
+              [
+                { ...valid, localResult: 'failed', errorLabel: 'rclone said: disk full' },
+                'errorLabel',
+              ],
+            ] as const) {
+              const rejected = await report(invalid);
+              assert.equal(rejected.statusCode, 400);
+              assert.match(rejected.json().error, new RegExp(field));
+              assert.doesNotMatch(
+                rejected.body,
+                /ownerId|backup-status-other|rclone|partial|2019|03:12/,
+              );
+            }
+            const first = await report({ ...valid, sizeBytes: 1 });
+            assert.equal(first.statusCode, 200);
+            const saved = await report({
+              finishedAt: '2025-06-02T03:12:00+01:00',
+              localResult: 'ok',
+              offsiteResult: 'failed',
+              sizeBytes: 123_456,
+              errorLabel: 'upload-failed',
+            });
+            assert.equal(saved.statusCode, 200);
+            assert.deepEqual(await read(), saved.json().backup);
+            assert.equal(saved.json().backup.finishedAt, '2025-06-02T02:12:00.000Z');
+            assert.equal(saved.json().backup.sizeBytes, 123_456);
+            assert.equal(saved.json().backup.errorLabel, 'upload-failed');
+            assert.deepEqual(
+              (
+                await db.pool.query(
+                  'SELECT owner_id,local_result,offsite_result,error_label FROM backup_status WHERE owner_id=ANY($1) ORDER BY owner_id=$2 DESC',
+                  [[ownerId, otherOwner], otherOwner],
+                )
+              ).rows,
+              [
+                {
+                  owner_id: otherOwner,
+                  local_result: 'failed',
+                  offsite_result: 'failed',
+                  error_label: 'other-owner-label',
+                },
+                {
+                  owner_id: ownerId,
+                  local_result: 'ok',
+                  offsite_result: 'failed',
+                  error_label: 'upload-failed',
+                },
+              ],
+            );
+          } finally {
+            await db.pool.query('DELETE FROM backup_status WHERE owner_id=ANY($1)', [
+              [ownerId, otherOwner],
+            ]);
+            await isolated.close();
+          }
+        },
+      );
 
       await t.test('large literal messages pass web transport limits', async () => {
         const isolated = await createApp();
