@@ -1,3 +1,6 @@
+> [!NOTE]
+> This repository is an independent fork of [Nod](https://github.com/n8n-io/nod) by n8n, used under the Apache License 2.0. It is not affiliated with or endorsed by n8n. Until the fork's own name and documentation land, the rest of this README is upstream's text.
+
 <p align="center">
   <a href="https://nod.n8n.io#gh-dark-mode-only"><img src="docs/src/assets/readme/hero-dark.webp" alt="n8n presents Nod: open source personal agent with its own computer" width="100%" /></a>
   <a href="https://nod.n8n.io#gh-light-mode-only"><img src="docs/src/assets/readme/hero.webp" alt="n8n presents Nod: open source personal agent with its own computer" width="100%" /></a>
