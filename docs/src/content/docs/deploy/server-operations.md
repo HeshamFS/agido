@@ -58,7 +58,7 @@ Copy the backup off the server. TLS certificates are not included; Caddy obtains
 Nod's `backup.sh` doesn't report its result. To show the last backup in **Settings → General**, have your own wrapper or scheduler around it send one request after each run:
 
 ```sh title="Terminal"
-curl -X PUT https://nod.example.com/api/backup-status \
+curl --fail-with-body -X PUT https://nod.example.com/api/backup-status \
   -H "Authorization: Bearer $NOD_AUTH_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"finishedAt":"2026-11-28T03:12:00+01:00","localResult":"ok","offsiteResult":"ok"}'

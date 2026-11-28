@@ -29,7 +29,12 @@ export function BackupStatus() {
   const format = useDateFormat();
   const { data, loading, error, refresh } = usePageData<BackupStatusResponse>('/api/backup-status');
   const backup = data?.backup;
-  const failed = backup?.localResult === 'failed' || backup?.offsiteResult === 'failed';
+  const failed =
+    backup?.localResult === 'failed' ||
+    backup?.offsiteResult === 'failed' ||
+    (backup?.errorLabel !== undefined &&
+      backup.errorLabel !== null &&
+      backup.errorLabel !== 'report-retried');
   return (
     <section className="account-region" aria-labelledby={`${id}-backup`}>
       <h3 id={`${id}-backup`}>Backup</h3>
