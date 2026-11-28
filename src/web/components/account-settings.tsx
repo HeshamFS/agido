@@ -1,3 +1,4 @@
+// Modified by Hesham Salama: see MODIFICATIONS.md
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
@@ -31,6 +32,7 @@ import { GeneralPreferences, QuietHours } from './settings-preferences';
 import { SettingsDraftContext, useSettingsDrafts } from './settings-drafts';
 import { ActionMenu, ActionMenuItem } from './action-menu';
 import { BrowserNotificationSettings } from './browser-notifications';
+import { BackupStatus } from './backup-status';
 import { useDesktopSettings } from './desktop-settings';
 import {
   desktopRuntimeAvailable,
@@ -410,6 +412,7 @@ export function AccountSettings({
                     <h2 id={`${id}-general`} tabIndex={-1}>
                       General
                     </h2>
+                    <BackupStatus />
                     <GeneralPreferences account={account} native={native} desktop={desktop} />
                   </section>
                   <section className="settings-category" aria-labelledby={`${id}-notifications`}>

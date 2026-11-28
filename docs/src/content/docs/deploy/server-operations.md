@@ -55,6 +55,8 @@ Store it encrypted and restrict who can read it. Without the original Vault key,
 
 Copy the backup off the server. TLS certificates are not included; Caddy obtains new certificates when a restored HTTPS installation starts.
 
+A backup script can report each run with `PUT /api/backup-status`, using the server access token as a bearer token. Send `finishedAt` (an ISO 8601 time), `localResult` (`ok` or `failed`), `offsiteResult` (`ok`, `failed`, `not configured` or `skipped`), and optionally `sizeBytes` and a short `errorLabel`. **Settings → General** shows the last report, with any failure in red.
+
 ## Restore into a fresh installation
 
 Keep the original installation until you have checked the restore. The restore command refuses an existing `.env`, project containers, or project volumes.
@@ -172,3 +174,5 @@ Don't replace `NOD_VAULT_KEY` to rotate access. It encrypts saved credentials; c
 - [Host your own server](/deploy/self-host/)
 - [Configuration reference](/deploy/configuration/)
 - [Your data and privacy](/trust/privacy/)
+
+<!-- Modified by Hesham Salama: see MODIFICATIONS.md -->
