@@ -1,9 +1,20 @@
 import { useId } from 'react';
-import type { BackupStatusResponse } from '../../../shared/backup-status/contract';
+import type {
+  BackupStatus as Backup,
+  BackupStatusResponse,
+} from '../../../shared/backup-status/contract';
 import { usePageData } from '../../hooks/use-page-data';
 import { formatDateTime, useDateFormat } from '../../lib/date-format';
 import { Button, Loading, Notice } from '../ui';
 import './backup-status.css';
+
+const errorLabels: Record<NonNullable<Backup['errorLabel']>, string> = {
+  'backup-failed': 'the local backup failed',
+  'upload-failed': 'the off-site upload failed',
+  'prune-failed': 'old backups could not be removed',
+  'report-retried': 'reported after a retry',
+  other: 'unknown error',
+};
 
 function Result({ place, result }: { place: string; result: string }) {
   return (
@@ -30,8 +41,11 @@ export function BackupStatus() {
               <time dateTime={backup.finishedAt}>{formatDateTime(backup.finishedAt, format)}</time>,{' '}
               <Result place="local" result={backup.localResult} />,{' '}
               <Result place="off-site" result={backup.offsiteResult} />
-              {failed && backup.errorLabel && (
-                <span className="backup-status-failed"> ({backup.errorLabel})</span>
+              {backup.errorLabel && (
+                <span className={failed ? 'backup-status-failed' : undefined}>
+                  {' '}
+                  ({errorLabels[backup.errorLabel]})
+                </span>
               )}
             </>
           ) : (

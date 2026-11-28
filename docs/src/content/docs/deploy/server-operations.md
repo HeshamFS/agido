@@ -55,7 +55,16 @@ Store it encrypted and restrict who can read it. Without the original Vault key,
 
 Copy the backup off the server. TLS certificates are not included; Caddy obtains new certificates when a restored HTTPS installation starts.
 
-A backup script can report each run with `PUT /api/backup-status`, using the server access token as a bearer token. Send `finishedAt` (an ISO 8601 time), `localResult` (`ok` or `failed`), `offsiteResult` (`ok`, `failed`, `not configured` or `skipped`), and optionally `sizeBytes` and a short `errorLabel`. **Settings → General** shows the last report, with any failure in red.
+Nod's `backup.sh` doesn't report its result. To show the last backup in **Settings → General**, have your own wrapper or scheduler around it send one request after each run:
+
+```sh title="Terminal"
+curl -X PUT https://nod.example.com/api/backup-status \
+  -H "Authorization: Bearer $NOD_AUTH_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"finishedAt":"2026-11-28T03:12:00+01:00","localResult":"ok","offsiteResult":"ok"}'
+```
+
+`finishedAt` is an ISO 8601 time with an offset. `localResult` is `ok` or `failed`, and `offsiteResult` is `ok`, `failed`, `not configured` or `skipped`. You can add `sizeBytes`, a whole number, and `errorLabel`: `backup-failed`, `upload-failed`, `prune-failed`, `report-retried` or `other`. Each report replaces the previous one, and Settings shows a failure in red.
 
 ## Restore into a fresh installation
 

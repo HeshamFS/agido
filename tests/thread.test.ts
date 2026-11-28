@@ -996,7 +996,7 @@ test(
           try {
             await db.pool.query(
               `INSERT INTO backup_status(owner_id,finished_at,local_result,offsite_result,error_label)
-               VALUES($1,'2026-01-01T03:00:00Z','failed','failed','other owner label')`,
+               VALUES($1,'2025-01-01T03:00:00Z','failed','failed','other-owner-label')`,
               [otherOwner],
             );
             const unauthenticated = { host: headers.host, origin: headers.origin };
@@ -1015,45 +1015,66 @@ test(
               401,
             );
             assert.equal(await read(), null);
-            for (const invalid of [
-              {
-                finishedAt: '2026-11-28T03:00:00Z',
-                localResult: 'ok',
-                offsiteResult: 'ok',
-                ownerId: otherOwner,
-              },
-              { finishedAt: '2026-11-28T03:00:00Z', localResult: 'partial', offsiteResult: 'ok' },
-              {
-                finishedAt: '2026-11-28T03:00:00Z',
-                localResult: 'failed',
-                offsiteResult: 'ok',
-                errorLabel: 'x'.repeat(81),
-              },
-            ])
-              assert.equal((await report(invalid)).statusCode, 400);
+            const valid = {
+              finishedAt: '2025-06-01T03:12:00Z',
+              localResult: 'ok',
+              offsiteResult: 'ok',
+            };
+            for (const [invalid, field] of [
+              [{ ...valid, ownerId: otherOwner }, 'unknown field'],
+              [{ ...valid, localResult: 'partial' }, 'localResult'],
+              [{ ...valid, finishedAt: '2019-12-31T23:59:59Z' }, 'finishedAt'],
+              [
+                { ...valid, finishedAt: new Date(Date.now() + 2 * 86_400_000).toISOString() },
+                'finishedAt',
+              ],
+              [{ ...valid, finishedAt: '2025-06-01 03:12' }, 'finishedAt'],
+              [
+                { ...valid, localResult: 'failed', errorLabel: 'rclone said: disk full' },
+                'errorLabel',
+              ],
+            ] as const) {
+              const rejected = await report(invalid);
+              assert.equal(rejected.statusCode, 400);
+              assert.match(rejected.json().error, new RegExp(field));
+              assert.doesNotMatch(
+                rejected.body,
+                /ownerId|backup-status-other|rclone|partial|2019|03:12/,
+              );
+            }
+            const first = await report({ ...valid, sizeBytes: 1 });
+            assert.equal(first.statusCode, 200);
             const saved = await report({
-              finishedAt: '2026-11-28T03:12:00+01:00',
+              finishedAt: '2025-06-02T03:12:00+01:00',
               localResult: 'ok',
               offsiteResult: 'failed',
               sizeBytes: 123_456,
-              errorLabel: 'upload refused',
+              errorLabel: 'upload-failed',
             });
             assert.equal(saved.statusCode, 200);
             assert.deepEqual(await read(), saved.json().backup);
-            assert.equal(saved.json().backup.finishedAt, '2026-11-28T02:12:00.000Z');
+            assert.equal(saved.json().backup.finishedAt, '2025-06-02T02:12:00.000Z');
             assert.equal(saved.json().backup.sizeBytes, 123_456);
+            assert.equal(saved.json().backup.errorLabel, 'upload-failed');
             assert.deepEqual(
               (
                 await db.pool.query(
-                  'SELECT local_result,offsite_result,error_label FROM backup_status WHERE owner_id=$1',
-                  [otherOwner],
+                  'SELECT owner_id,local_result,offsite_result,error_label FROM backup_status WHERE owner_id=ANY($1) ORDER BY owner_id=$2 DESC',
+                  [[ownerId, otherOwner], otherOwner],
                 )
               ).rows,
               [
                 {
+                  owner_id: otherOwner,
                   local_result: 'failed',
                   offsite_result: 'failed',
-                  error_label: 'other owner label',
+                  error_label: 'other-owner-label',
+                },
+                {
+                  owner_id: ownerId,
+                  local_result: 'ok',
+                  offsite_result: 'failed',
+                  error_label: 'upload-failed',
                 },
               ],
             );
