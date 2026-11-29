@@ -201,7 +201,6 @@ export function createTasks(options: {
       closed?: boolean;
       thread?: string;
       conversation?: string;
-      main?: boolean;
     } = {},
   ): Promise<Task[]> {
     const rows = (
@@ -212,7 +211,6 @@ export function createTasks(options: {
            WHERE t.owner_id=$1 AND ($2::uuid IS NULL OR t.id=$2) AND ($3 OR t.state='open')
              AND ($4::uuid IS NULL OR u.thread_id=$4)
              AND ($5::uuid IS NULL OR ${visibleInSql('t.owner_id', 't.turn_id', 'u.thread_id', '$5::uuid')})
-             AND (NOT $6 OR ${visibleInSql('t.owner_id', 't.turn_id', 'u.thread_id', 'u.thread_id')})
          )
          SELECT t.id,t.title,t.done_when,t.now_text,t.result,t.state,t.waiting_for,t.next_check,
            t.message_id,t.steps,t.step_index,t.revision,t.applied_revision,
@@ -249,7 +247,6 @@ export function createTasks(options: {
           filter.closed ?? false,
           filter.thread ?? null,
           filter.conversation ?? null,
-          filter.main ?? false,
         ],
       )
     ).rows;
@@ -1237,8 +1234,8 @@ export function createTasks(options: {
     context,
     resolveReply,
     chatCommand,
-    read: (thread?: string, conversation?: string, main?: boolean) =>
-      read(pool, { closed: true, thread, conversation, main }),
+    read: (thread?: string, conversation?: string) =>
+      read(pool, { closed: true, thread, conversation }),
     stop,
     resumeDue,
     wakeDue,

@@ -289,7 +289,6 @@ export interface AppDependencies {
   taskLedger?: (
     thread?: string,
     conversation?: string,
-    main?: boolean,
   ) => Promise<import('../shared/contracts.ts').Task[]>;
   activity?: () => Promise<Activity[]>;
   planningTasks?: () => string | undefined;
@@ -541,9 +540,10 @@ export async function createApp(dependencies: AppDependencies = {}) {
       conversationId: chat.conversationId,
       ...(cleared ? { chatClearedAt: cleared } : {}),
       ...(recovery ? { chatRecovery: recovery } : {}),
-      tasks: chat.agent
-        ? await dependencies.taskLedger?.(undefined, chat.conversationId)
-        : await dependencies.taskLedger?.(undefined, undefined, true),
+      tasks: await dependencies.taskLedger?.(
+        undefined,
+        chat.agent ? chat.conversationId : undefined,
+      ),
       hasEarlierMessages,
       hiddenMessageCount: hiddenMessages.rows[0]!.count,
       hiddenMessageIds: hiddenMessages.rows[0]!.ids,
