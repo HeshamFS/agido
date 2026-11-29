@@ -16,6 +16,16 @@ import { visibleInSql, type TurnBinding } from './bindings.ts';
 
 type Query = Pick<PoolClient, 'query'>;
 
+export const replyTargetJoin = (conversation: string) =>
+  `LEFT JOIN messages target ON target.id=m.reply_to_message_id AND target.owner_id=m.owner_id AND target.hidden_at IS NULL
+     AND ${visibleInSql('target.owner_id', 'target.turn_id', 'target.thread_id', conversation)}`;
+
+export const replyIdSql = (conversation: string) =>
+  `CASE WHEN m.reply_to_message_id IS NULL OR EXISTS (SELECT 1 FROM messages reply_target
+     WHERE reply_target.id=m.reply_to_message_id AND reply_target.owner_id=m.owner_id
+       AND ${visibleInSql('reply_target.owner_id', 'reply_target.turn_id', 'reply_target.thread_id', conversation)})
+   THEN m.reply_to_message_id END`;
+
 export const primaryControlsError =
   "The primary agent's chat is the main chat: use its Stop and Restart.";
 

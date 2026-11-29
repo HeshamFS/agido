@@ -3123,6 +3123,42 @@ async function agentChatCases(
     assert.equal((await taskOf(writerTask.child.session_id)).state, 'done');
   });
 
+  await t.test('chat reads never show another conversation’s reply target', async () => {
+    const writerChat = (await sessionOf(writer))!;
+    const threadId = (await thread.activeThread()).id;
+    const turnId = randomUUID();
+    const messageId = randomUUID();
+    await pool.query(
+      `INSERT INTO turns(id,owner_id,thread_id,session_id,source,prompt,status,channel,message_id,finished_at)
+       VALUES($1,$2,$3,$4,'user','Synthetic quoted elsewhere','succeeded','web',$5,now())`,
+      [turnId, ownerId, threadId, writerChat, messageId],
+    );
+    await pool.query(
+      "INSERT INTO crew_turns(turn_id,owner_id,agent_id,place,conversation_id) VALUES($1,$2,$3,'chat',$4)",
+      [turnId, ownerId, writer, writerChat],
+    );
+    await pool.query(
+      `INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id,reply_to_message_id,reply_quote)
+       VALUES($1,$2,'user','Synthetic quoted elsewhere',$3,$4,$5,'Synthetic foreign quote')`,
+      [messageId, ownerId, threadId, turnId, jobTask.task.message_id],
+    );
+    const reads: Array<[string, (body: any) => Array<Record<string, unknown>>]> = [
+      [`/api/state?agentId=${writer}`, (body) => body.messages],
+      [`/api/messages?agentId=${writer}`, (body) => body.messages],
+      [`/api/messages/search?q=quoted&agentId=${writer}`, (body) => body],
+      [`/api/messages/around/${messageId}?agentId=${writer}`, (body) => body],
+    ];
+    for (const [url, list] of reads) {
+      const response = await request('GET', url);
+      assert.equal(response.statusCode, 200, url);
+      const found = list(response.json()).find((message) => message.id === messageId);
+      assert.ok(found, url);
+      assert.ok(!found.replyTo, url);
+      assert.ok(!found.replyToMessageId, url);
+      assert.ok(!response.body.includes('Synthetic foreign quote'), url);
+    }
+  });
+
   await t.test('each chat lists only the tasks of its own conversation', async () => {
     const listed = async (url: string) =>
       ((await request('GET', url)).json().tasks as Array<{ id: string }>).map((task) => task.id);
