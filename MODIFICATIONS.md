@@ -12,6 +12,7 @@ This repository is a modified version of [Nod](https://github.com/n8n-io/nod) by
 - `src/server/composition.ts`: registered the last-backup record and its owner-only routes, the About route and the crew routes (`registerCrew`).
 - `src/web/components/account-settings.tsx`: added a Backup section at the end of Settings with the last-backup card, and an About item in the Settings sidebar that opens a dialog.
 - `src/web/components/account-menu.tsx`: added the Backup settings tab.
+- `src/web/main.tsx`: loads the stylesheets of the About, Backup and Crew components with the other global styles.
 - `src/shared/app-pages.json`: registered the Settings > Backup page and the Crew page.
 - `src/web/lib/analytics-privacy.ts`: the Backup settings page reports as Settings in analytics, and `/crew` and `/crew/<id>` report as the Crew page.
 - `src/server/db.ts`: one call at the end of `initializeDatabase()` creates the crew table.

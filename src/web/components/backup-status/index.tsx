@@ -6,7 +6,6 @@ import type {
 import { usePageData } from '../../hooks/use-page-data';
 import { formatDateTime, useDateFormat } from '../../lib/date-format';
 import { Button, Loading, Notice } from '../ui';
-import './backup-status.css';
 
 const errorLabels: Record<NonNullable<Backup['errorLabel']>, string> = {
   'backup-failed': 'the local backup failed',
