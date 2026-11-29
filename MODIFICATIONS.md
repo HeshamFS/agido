@@ -1,5 +1,3 @@
-- `tests/schedules.test.ts`: the schedule dispatch suite may run for 180 seconds instead of 30, since its subtests together take about 30 seconds on an idle machine and more under parallel load.
-- `tests/channel-delivery.test.ts`, `tests/channels.test.ts`: the hand-made test databases also create the crew tables, which turn claims and pending answer choices read.
 # Modifications
 
 This repository is a modified version of [Nod](https://github.com/n8n-io/nod) by n8n GmbH, licensed under the Apache License 2.0. This file is a summary of the upstream files that Hesham Salama changed or removed; each changed file also says so itself. Files that exist only in this fork are not listed.
@@ -16,6 +14,7 @@ This repository is a modified version of [Nod](https://github.com/n8n-io/nod) by
 - `src/web/components/account-menu.tsx`: added the Backup settings tab.
 - `src/web/main.tsx`: loads the stylesheets of the About, Backup and Crew components with the other global styles.
 - `tests/browser.test.ts`: the Settings analytics case expects the Backup section and the About entry; the chat activity fixture names its conversation.
+- `tests/channel-delivery.test.ts`, `tests/channels.test.ts`: the hand-made test databases also create the crew tables, which turn claims and pending answer choices read.
 - `src/shared/app-pages.json`: registered the Settings > Backup page and the Crew page.
 - `src/web/lib/analytics-privacy.ts`: the Backup settings page reports as Settings in analytics, and `/crew` and `/crew/<id>` report as the Crew page.
 - `src/server/db.ts`: one call at the end of `initializeDatabase()` creates the crew tables.
@@ -27,6 +26,7 @@ This repository is a modified version of [Nod](https://github.com/n8n-io/nod) by
 - `src/web/lib/navigation.ts`: added the Crew entry to the sidebar.
 - `src/shared/app-links.ts`: accepted `/crew/<id>` as an app page path.
 - `tests/thread.test.ts`: added an owner-isolation case for the last-backup record.
+- `tests/schedules.test.ts`: the schedule dispatch suite may run for 180 seconds instead of 30, since its subtests together take about 30 seconds on an idle machine and more under parallel load.
 - `src/server/app.ts`: chat reads, the state read and card selections take an optional agent and read only that agent's conversation; the state names its conversation; live deltas and activity items name their conversations, and an event whose conversation cannot be read is shown in no chat; payment code requests, an agent chat's task list and card selections are limited to the chat's conversation; an agent chat refuses `/clear`.
 - `src/server/tasks.ts`: an agent chat counts as a chat; task operations are checked by the acting agent and place; a task an agent starts or receives an update for is bound to that agent; `stop` is returned for the crew controls; the task list can be limited to one conversation.
 - `src/ports/agent.ts`: `RuntimeContext.agent` carries the acting agent's profile.
