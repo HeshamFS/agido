@@ -92,7 +92,7 @@ import {
   chatSessionSql,
   continuesIn,
   memberScopeSql,
-  unboundAfterActivation,
+  unboundTurnIds,
   unboundTurnError,
   withMemberSupersession,
   sameBindingSql,
@@ -1955,8 +1955,33 @@ async function claimTurns(threadId: string) {
        ORDER BY created_at,id FOR UPDATE`,
       [threadId, ownerId],
     );
+    const refused = new Set(
+      await unboundTurnIds(
+        client,
+        ownerId,
+        rows.map((row) => row.id as string),
+      ),
+    );
+    if (refused.size) {
+      await client.query(
+        "UPDATE turns SET status='failed',error=$3,finished_at=now() WHERE id=ANY($1::uuid[]) AND owner_id=$2 AND status='queued'",
+        [[...refused], ownerId, unboundTurnError],
+      );
+      for (const row of rows.filter((row) => refused.has(row.id))) {
+        await insertEvent(client, row.id, 'failed', unboundTurnError);
+        await insertAssistantMessage(
+          client,
+          { threadId, turnId: row.id },
+          unboundTurnError,
+          [],
+          `failure:${row.id}`,
+        );
+      }
+      afterCommit(client, refresh);
+    }
     const sessions = new Set(busy.rows.map((row) => row.session_id as string));
     const claimed = rows.filter((row) => {
+      if (refused.has(row.id)) return false;
       if (sessions.has(row.session_id)) return false;
       sessions.add(row.session_id);
       return true;
@@ -2064,28 +2089,6 @@ async function hasQueuedMessages(sessionId: string, channel: string, turnId: str
   );
 }
 
-async function refuseUnbound(turn: any) {
-  return transaction(async (client) => {
-    if (!(await unboundAfterActivation(client, ownerId, turn.id))) return false;
-    const fenced = await client.query(
-      "SELECT 1 FROM turns WHERE id=$1 AND owner_id=$2 AND status='running' AND fence_token=$3 FOR UPDATE",
-      [turn.id, ownerId, turn.fence_token],
-    );
-    if (
-      fenced.rowCount &&
-      (await finishTurn(client, turn.id, 'failed', { error: unboundTurnError }))
-    )
-      await insertAssistantMessage(
-        client,
-        { threadId: turn.thread_id, turnId: turn.id },
-        unboundTurnError,
-        [],
-        `failure:${turn.id}`,
-      );
-    return true;
-  }, pool);
-}
-
 async function drainThread(threadId: string, dependencies: ThreadDependencies) {
   if (stopping) return;
   await dependencies.taskChecks?.(threadId).catch(async (error) => {
@@ -2095,14 +2098,6 @@ async function drainThread(threadId: string, dependencies: ThreadDependencies) {
   const claimed = await claimTurns(threadId);
   if (claimed.length) refresh();
   for (const turn of claimed) {
-    const refused = await refuseUnbound(turn).catch((error) => {
-      logFailure('crew_binding_check_failed', error, { threadId, turnId: turn.id });
-      return true;
-    });
-    if (refused) {
-      void drainNext(threadId).finally(refresh);
-      continue;
-    }
     const execute = () => executeTurn(turn, dependencies);
     const work = (
       dependencies.observeTurn

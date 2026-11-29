@@ -106,19 +106,16 @@ export async function bindTurn(
   return binding;
 }
 
-export async function unboundAfterActivation(
-  database: Pick<Pool, 'query'>,
-  ownerId: string,
-  turnId: string,
-) {
-  const { rows } = await database.query<{ active: boolean; bound: boolean }>(
-    `SELECT EXISTS (SELECT 1 FROM crew_activation WHERE owner_id=$1) AS active,
-       EXISTS (SELECT 1 FROM crew_turns WHERE owner_id=$1 AND turn_id=$2) AS bound`,
-    [ownerId, turnId],
+export async function unboundTurnIds(client: Query, ownerId: string, turnIds: string[]) {
+  if (!turnIds.length) return [];
+  const { rows } = await client.query<{ id: string }>(
+    `SELECT id FROM unnest($2::uuid[]) AS id
+     WHERE EXISTS (SELECT 1 FROM crew_activation WHERE owner_id=$1)
+       AND NOT EXISTS (SELECT 1 FROM crew_turns ct WHERE ct.owner_id=$1 AND ct.turn_id=id)`,
+    [ownerId, turnIds],
   );
-  return Boolean(rows[0]?.active && !rows[0].bound);
+  return rows.map((row) => row.id);
 }
-
 export function withMemberSupersession(sql: string, superseding: string) {
   if (!sql.includes(superseding) || !superseding.endsWith(')'))
     throw new Error(
