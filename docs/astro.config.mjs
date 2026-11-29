@@ -1,3 +1,4 @@
+// Modified by Hesham Salama: see MODIFICATIONS.md
 import { defineConfig } from 'astro/config';
 import { satteri } from '@astrojs/markdown-satteri';
 import { defineHastPlugin, defineMdastPlugin } from 'satteri';
@@ -109,6 +110,7 @@ export default defineConfig({
       tableOfContents: { minHeadingLevel: 2, maxHeadingLevel: 3 },
       sidebar: [
         section('Get started', 'get-started'),
+        section('Agido', 'agido'),
         section('Use Nod', 'use'),
         section('Trust and Vault', 'trust'),
         section('Connect', 'connect'),
