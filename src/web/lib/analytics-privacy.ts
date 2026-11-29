@@ -15,12 +15,14 @@ const routes = new Set([
   '/settings',
   '/browser',
   '/payments',
+  '/crew',
 ]);
 
 export function analyticsRoute(value: string) {
   try {
     const path = new URL(value, `https://${analyticsHost}`).pathname.replace(/\/$/, '') || '/';
     if (/^\/payments\/[^/]+$/.test(path)) return '/payments';
+    if (/^\/crew\/[^/]+$/.test(path)) return '/crew';
     if (preparedWorkId(path)) return '/prepared';
     if (
       [

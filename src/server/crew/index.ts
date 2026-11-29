@@ -1,0 +1,29 @@
+import type { FastifyInstance } from 'fastify';
+import type { Pool } from 'pg';
+import { createAgentSchema, updateAgentSchema } from '../../shared/crew/contract.ts';
+import { createCrewStore, type CrewReaders } from './store.ts';
+
+export async function registerCrew(
+  app: FastifyInstance,
+  options: { pool: Pool; ownerId: string } & CrewReaders,
+) {
+  const store = createCrewStore(options.pool, options.ownerId, options);
+  const bodyLimit = 256 * 1024;
+  const identifier = (request: { params: unknown }) => (request.params as { id: string }).id;
+  app.get('/api/crew', async () => store.list());
+  app.get('/api/crew/templates', async () => store.listTemplates());
+  app.get('/api/crew/options', async () => store.options());
+  app.post('/api/crew/agents', { bodyLimit }, async (request, reply) => {
+    const agent = await store.create(createAgentSchema.parse(request.body ?? {}));
+    return reply.code(201).send({ agent });
+  });
+  app.patch('/api/crew/agents/:id', { bodyLimit }, async (request) => ({
+    agent: await store.update(identifier(request), updateAgentSchema.parse(request.body ?? {})),
+  }));
+  app.post('/api/crew/agents/:id/archive', async (request) => ({
+    agent: await store.archive(identifier(request)),
+  }));
+  app.post('/api/crew/agents/:id/restore', async (request) => ({
+    agent: await store.restore(identifier(request)),
+  }));
+}

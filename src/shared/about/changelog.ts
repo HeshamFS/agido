@@ -7,6 +7,7 @@ export const changelog: ChangelogEntry[] = [
   {
     date: '2026-11-29',
     changes: [
+      'A new Crew page creates and manages agents from a blank form or a starter template, names your primary agent, and archives and restores agents.',
       'Backup has its own place at the end of Settings, and About opens from the Settings sidebar with the version, licence links and every change.',
       'Settings shows the running version, the licence and these recent changes.',
       'The app, the agent and its built-in docs use the name Agido.',
