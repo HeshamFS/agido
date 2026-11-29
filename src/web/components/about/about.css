@@ -1,0 +1,38 @@
+.about .field-hint {
+  overflow-wrap: anywhere;
+}
+.about h4 {
+  margin: 16px 0 8px;
+  font-size: 14px;
+  font-weight: 550;
+}
+.about-changes,
+.about-changes ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.about-changes > li + li {
+  margin-top: 10px;
+}
+.about-changes time {
+  color: var(--muted-foreground);
+  font-size: var(--text-control);
+}
+.about-changes ul li {
+  position: relative;
+  padding-left: 14px;
+  color: var(--foreground);
+  font-size: var(--text-control);
+  line-height: 1.5;
+}
+.about-changes ul li::before {
+  content: '';
+  position: absolute;
+  top: 0.65em;
+  left: 2px;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: currentColor;
+}
