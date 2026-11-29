@@ -8824,6 +8824,128 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
     assert.equal(result.exitCode, 0, result.stdout + result.stderr);
   });
 
+  test('each chat renders only its own conversation’s live text and work', async () => {
+    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+      timeoutMs: 60_000,
+      input: String.raw`
+      import assert from 'node:assert/strict';
+      import { JSDOM } from 'jsdom';
+      const dom = new JSDOM('<!doctype html><div id="root"></div>', {
+        url: 'https://nod.fixture.invalid', pretendToBeVisual: true,
+      });
+      Object.assign(globalThis, {
+        window: dom.window, document: dom.window.document,
+        IS_REACT_ACT_ENVIRONMENT: true, localStorage: dom.window.localStorage,
+        getComputedStyle: dom.window.getComputedStyle.bind(dom.window),
+        requestAnimationFrame: dom.window.requestAnimationFrame.bind(dom.window),
+        cancelAnimationFrame: dom.window.cancelAnimationFrame.bind(dom.window),
+      });
+      for (const name of ['Node', 'NodeFilter', 'Element', 'HTMLElement', 'HTMLInputElement',
+        'HTMLButtonElement', 'MutationObserver', 'Event', 'KeyboardEvent', 'CustomEvent', 'DOMParser'])
+        globalThis[name] = dom.window[name];
+      Object.defineProperty(globalThis, 'navigator', { configurable: true, value: dom.window.navigator });
+      window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+      HTMLElement.prototype.scrollTo = () => {};
+      HTMLElement.prototype.scrollIntoView = () => {};
+      const sources = [];
+      globalThis.EventSource = class {
+        static CLOSED = 2;
+        readyState = 1;
+        constructor() { sources.push(this); }
+        close() { this.readyState = 2; }
+      };
+      const ownerId = 'synthetic-owner';
+      const threadId = '00000000-0000-4000-8000-000000000911';
+      const writerChat = '00000000-0000-4000-8000-000000000912';
+      const jobChat = '00000000-0000-4000-8000-000000000913';
+      const freshChat = '00000000-0000-4000-8000-000000000914';
+      const writer = { id: '00000000-0000-4000-8000-000000000915', name: 'Writer' };
+      let writerConversation = writerChat;
+      const state = (conversationId) => ({
+        threadId, conversationId, turns: [], activity: [], tasks: [],
+        verificationRequests: [], configuration: { llmReady: true }, messages: [],
+      });
+      globalThis.fetch = async (path) => {
+        if (path === '/api/session') return Response.json({
+          user: { id: ownerId, name: 'Synthetic', email: null, avatarUrl: null },
+          settings: { theme: 'system', onboardingCompleted: true, usageData: false, traces: false },
+          capabilities: { developer: false, turnTraces: false, traces: false },
+        });
+        if (path === '/api/state') return Response.json(state(threadId));
+        if (path === '/api/state?agentId=' + writer.id) return Response.json(state(writerConversation));
+        if (path === '/api/apps') return Response.json([]);
+        if (path === '/api/trust') return Response.json({});
+        if (path === '/api/speech') return Response.json({ transcription: true });
+        if (path === '/api/onboarding/introduction') return Response.json({ messageId: null });
+        throw new Error('Unexpected request: ' + path);
+      };
+      const { createElement, act } = await import('react');
+      const { createRoot } = await import('react-dom/client');
+      const { sessionStore } = await import('./src/web/lib/session.ts');
+      const { useAppState } = await import('./src/web/hooks/use-app-state.ts');
+      const { Chat } = await import('./src/web/pages/chat.tsx');
+      await sessionStore.refresh();
+      function Screen({ agent }) {
+        const app = useAppState(ownerId, agent?.id);
+        return createElement('section', { 'data-chat': agent ? 'writer' : 'main' },
+          app.state ? createElement(Chat, {
+            ownerId, agent, conversationId: agent ? app.conversationId : undefined,
+            state: app.state, streams: app.streams, connected: app.connected, refresh: app.refresh,
+          }) : createElement('p', null, 'Loading'));
+      }
+      const root = createRoot(document.getElementById('root'));
+      const broadcast = (data) => act(async () => {
+        for (const source of sources)
+          if (source.readyState !== 2) source.onmessage({ data: JSON.stringify(data) });
+      });
+      const chat = (name) => document.querySelector('[data-chat="' + name + '"]');
+      const working = (name) => Boolean(chat(name).querySelector('.thinking:not([hidden])'));
+      const shows = (name, text) => chat(name).textContent.includes(text);
+      const work = (turnId, conversations) => ({ turnId, taskId: null, title: null, step: null,
+        site: null, since: new Date().toISOString(), conversations });
+      const delta = (turnId, text, conversations) => ({ type: 'delta', threadId, turnId,
+        streamId: 'stream-' + turnId, text, conversations });
+      try {
+        await act(async () => root.render(createElement('div', null,
+          createElement(Screen, { agent: undefined }), createElement(Screen, { agent: writer }))));
+        await act(async () => { for (const source of sources) source.onopen(); });
+        assert.notEqual(chat('main').textContent, 'Loading');
+        assert.notEqual(chat('writer').textContent, 'Loading');
+        await broadcast({ type: 'activity', items: [work('job-work', [jobChat])] });
+        assert.equal(working('main'), false, 'Job Hunter work must not show in the main chat.');
+        assert.equal(working('writer'), false, 'Job Hunter work must not show in Writer’s chat.');
+        await broadcast({ type: 'activity', items: [work('writer-work', [writerChat])] });
+        assert.equal(working('writer'), true);
+        assert.equal(working('main'), false, 'Writer work must not show in the main chat.');
+        await broadcast({ type: 'activity', items: [] });
+        await broadcast(delta('job-turn', 'Synthetic Job Hunter words', [jobChat]));
+        await broadcast(delta('writer-turn', 'Synthetic Writer words', [writerChat]));
+        await broadcast(delta('main-turn', 'Synthetic main words', [threadId]));
+        assert.ok(shows('writer', 'Synthetic Writer words'));
+        assert.ok(shows('main', 'Synthetic main words'));
+        for (const [name, text] of [['writer', 'Synthetic Job Hunter words'], ['main', 'Synthetic Job Hunter words'],
+          ['main', 'Synthetic Writer words'], ['writer', 'Synthetic main words']])
+          assert.equal(shows(name, text), false, text + ' must not show in the ' + name + ' chat.');
+        writerConversation = freshChat;
+        await broadcast({ type: 'refresh' });
+        assert.equal(shows('writer', 'Synthetic Writer words'), false);
+        await broadcast({ type: 'activity', items: [work('retired-work', [writerChat])] });
+        assert.equal(working('writer'), false, 'Retired conversation work must stay hidden.');
+        await broadcast({ type: 'activity', items: [] });
+        await broadcast(delta('retired-turn', 'Synthetic retired words', [writerChat]));
+        assert.equal(shows('writer', 'Synthetic retired words'), false);
+        await broadcast(delta('fresh-turn', 'Synthetic fresh words', [freshChat]));
+        assert.ok(shows('writer', 'Synthetic fresh words'));
+        assert.equal(shows('main', 'Synthetic fresh words'), false);
+      } finally {
+        await act(async () => root.unmount());
+        dom.window.close();
+      }
+    `,
+    });
+    assert.equal(result.exitCode, 0, result.stdout + result.stderr);
+  });
+
   test('chat shows pending sends and active work before a model step', async () => {
     const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
       timeoutMs: 60_000,
