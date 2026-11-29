@@ -93,6 +93,10 @@ import {
   continuesIn,
   memberScopeSql,
   refusedTurns,
+  replyVisibleSql,
+  turnConversations,
+  turnConversationsSql,
+  messageChat,
   withMemberSupersession,
   sameBindingSql,
   turnConversationSql,
@@ -558,11 +562,13 @@ async function assertReplyTarget(
   threadId: string,
   messageId?: string,
   lock = false,
+  conversations: string[] = [threadId],
 ) {
   if (!messageId) return;
   const target = await client.query(
-    `SELECT 1 FROM messages WHERE id=$1 AND owner_id=$2 AND thread_id=$3 AND hidden_at IS NULL${lock ? ' FOR SHARE' : ''}`,
-    [messageId, ownerId, threadId],
+    `SELECT 1 FROM messages WHERE id=$1 AND owner_id=$2 AND thread_id=$3 AND hidden_at IS NULL
+       AND ${replyVisibleSql('messages', '$4::uuid[]')}${lock ? ' FOR SHARE' : ''}`,
+    [messageId, ownerId, threadId, conversations],
   );
   if (!target.rowCount) throw httpError('The reply is unavailable in this conversation.', 404);
 }
@@ -651,7 +657,13 @@ export async function insertAssistantMessage(
     attachments = [...attached.values()];
   }
   if (replyToMessageId === undefined) replyToMessageId = turn.taskMessageId ?? null;
-  await assertReplyTarget(client, turn.threadId, replyToMessageId ?? undefined);
+  await assertReplyTarget(
+    client,
+    turn.threadId,
+    replyToMessageId ?? undefined,
+    false,
+    await turnConversations(client, ownerId, turn.turnId, turn.threadId),
+  );
   const id = randomUUID();
   await client.query(
     'INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id,attachments,stream_id,reply_to_message_id,presentation,answer_choices) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)',
@@ -964,7 +976,9 @@ export async function submitUserMessage(
       if (prior) return { threadId: thread.id, turnId: prior.id, messageId: prior.message_id };
     }
     await messageIntakeSignal(stop, { ...options, threadId: thread.id }, client);
-    await assertReplyTarget(client, thread.id, options.replyToMessageId);
+    await assertReplyTarget(client, thread.id, options.replyToMessageId, false, [
+      options.binding?.conversationId ?? options.conversationId ?? thread.id,
+    ]);
     const routed = async <T extends { id: string }>(target: T | undefined | null | false | '') =>
       target &&
       (await continuesIn(
@@ -1033,7 +1047,9 @@ export async function submitUserMessage(
             },
             markInserted,
           );
-    await assertReplyTarget(client, thread.id, options.replyToMessageId, true);
+    await assertReplyTarget(client, thread.id, options.replyToMessageId, true, [
+      options.binding?.conversationId ?? options.conversationId ?? thread.id,
+    ]);
     if (confirmed && 'turnId' in confirmed) return confirmed;
     if (options.approvalAnswer)
       throw Object.assign(httpError('This approval is no longer waiting for an answer.', 409), {
@@ -1426,11 +1442,13 @@ export async function reactToAssistantMessage(
           )
         ).rows[0]
       : undefined;
+  const chat = reaction && wake && target ? await messageChat(pool, ownerId, messageId) : {};
   const answer =
     reaction && wake && target
       ? await messages.answer(reaction, {
           channel: replyChannel ?? target.channel,
           replyToMessageId: messageId,
+          ...chat,
         })
       : undefined;
   let accepted: ((channel: string) => void) | undefined;
@@ -1461,6 +1479,7 @@ export async function reactToAssistantMessage(
         replyToMessageId: messageId,
         answer,
         stopSignal: arrival,
+        ...chat,
       });
       acceptedChannel = channel;
     }
@@ -2141,6 +2160,7 @@ async function loadMessage(messageId: string | null) {
                AND earlier.role='user' AND (earlier.created_at,earlier.id)<(s.created_at,s.id)
            ) AS first_conversation_turn
            FROM messages s LEFT JOIN messages r ON r.id=s.reply_to_message_id AND r.owner_id=s.owner_id AND r.thread_id=s.thread_id AND r.hidden_at IS NULL
+             AND ${replyVisibleSql('r', turnConversationsSql('s.owner_id', 's.turn_id', 's.thread_id'))}
            WHERE s.id=$1 AND s.owner_id=$2`,
           [messageId, ownerId],
         )

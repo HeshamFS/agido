@@ -148,6 +148,53 @@ const bindingOf = (owner: string, turn: string) =>
 export const turnConversationSql = (owner: string, turn: string, thread: string) =>
   `COALESCE((SELECT ct.conversation_id ${bindingOf(owner, turn)}),${thread})`;
 
+export const turnConversationsSql = (owner: string, turn: string, thread: string) =>
+  `ARRAY[${turnConversationSql(owner, turn, thread)},(SELECT ct.origin_conversation_id ${bindingOf(owner, turn)})]`;
+
+export const replyVisibleSql = (message: string, conversations: string) =>
+  `EXISTS (SELECT 1 FROM unnest(${conversations}) AS reader(conversation)
+    WHERE reader.conversation IS NOT NULL
+      AND ${visibleInSql(`${message}.owner_id`, `${message}.turn_id`, `${message}.thread_id`, 'reader.conversation')})`;
+
+export async function turnConversations(
+  client: Query,
+  ownerId: string,
+  turnId: string,
+  threadId: string,
+) {
+  const row = (
+    await client.query<{ conversation_id: string; origin_conversation_id: string | null }>(
+      'SELECT conversation_id,origin_conversation_id FROM crew_turns WHERE owner_id=$1 AND turn_id=$2',
+      [ownerId, turnId],
+    )
+  ).rows[0];
+  return conversationsOf(
+    row
+      ? { conversationId: row.conversation_id, originConversationId: row.origin_conversation_id }
+      : null,
+    threadId,
+  );
+}
+
+export async function messageChat(client: Query, ownerId: string, messageId: string) {
+  const row = (
+    await client.query<{ agent_id: string | null; conversation_id: string; is_primary: boolean }>(
+      `SELECT ct.agent_id,ct.conversation_id,ca.is_primary FROM messages m
+       JOIN crew_turns ct ON ct.owner_id=m.owner_id AND ct.turn_id=m.turn_id
+       LEFT JOIN crew_agents ca ON ca.owner_id=ct.owner_id AND ca.id=ct.agent_id
+       WHERE m.owner_id=$1 AND m.id=$2`,
+      [ownerId, messageId],
+    )
+  ).rows[0];
+  if (!row?.agent_id || row.is_primary) return {};
+  const binding: TurnBinding = {
+    agentId: row.agent_id,
+    place: 'chat',
+    conversationId: row.conversation_id,
+  };
+  return { sessionId: row.conversation_id, conversationId: row.conversation_id, binding };
+}
+
 export const turnAgentSql = (owner: string, turn: string) =>
   `(SELECT ct.agent_id ${bindingOf(owner, turn)})`;
 
