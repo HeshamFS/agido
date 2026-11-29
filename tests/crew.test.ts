@@ -1546,6 +1546,54 @@ async function turnBindingCases(
     assert.equal((await bindingOf(answered.turnId))?.agent_id, writer);
   });
 
+  await t.test('in a group another member’s newer turn leaves a question answerable', async () => {
+    const threadId = await fresh();
+    const group = await session(null, 'group');
+    const dbNow = async () =>
+      (await pool.query('SELECT clock_timestamp() AS at')).rows[0].at as Date;
+    const member = (agentId: string) => ({
+      sessionId: group,
+      conversationId: group,
+      binding: { agentId, place: 'group' as const, conversationId: group },
+    });
+    const asks = async (agentId: string, text: string) => {
+      const turnId = await seedTurn(threadId, {
+        session: group,
+        status: 'waiting',
+        waiting: 'question',
+        created: await dbNow(),
+        bound: { agent: agentId, place: 'group', conversation: group },
+      });
+      return { turnId, messageId: await seedMessage(threadId, turnId, 'assistant', text) };
+    };
+    const parentOf = async (turnId: string) =>
+      (await pool.query('SELECT parent_turn_id FROM turns WHERE id=$1', [turnId])).rows[0]
+        .parent_turn_id as string | null;
+    const question = await asks(writer, 'Which tone?');
+    await thread.submitUserMessage('@Job Hunter find two postings.', [], member(jobHunter));
+    const answered = await thread.submitUserMessage('@Writer warm and short.', [], {
+      ...member(writer),
+      replyToMessageId: question.messageId,
+    });
+    assert.equal(await parentOf(answered.turnId), question.turnId);
+    const choice = await asks(writer, 'Which day?');
+    await pool.query('UPDATE messages SET answer_choices=$1 WHERE id=$2', [
+      JSON.stringify({ options: [{ id: randomUUID(), label: 'Monday' }], multiple: false }),
+      choice.messageId,
+    ]);
+    await thread.submitUserMessage('@Job Hunter and one more.', [], member(jobHunter));
+    const chosen = await thread.submitUserMessage('Tuesday instead.', [], {
+      ...member(writer),
+      replyToMessageId: choice.messageId,
+      questionAnswer: { custom: true },
+    });
+    assert.equal(await parentOf(chosen.turnId), choice.turnId);
+    const older = await asks(writer, 'Formal or casual?');
+    await asks(jobHunter, 'Which city?');
+    const implicit = await thread.submitUserMessage('@Writer casual.', [], member(writer));
+    assert.equal(await parentOf(implicit.turnId), older.turnId);
+  });
+
   await t.test('in a group only the acting member’s words can authorize it', async () => {
     const threadId = await fresh();
     const group = await session(null, 'group');
@@ -1679,6 +1727,9 @@ async function turnBindingCases(
   const refused = async (): Promise<never> => {
     throw new Error('No service is reachable in this fixture.');
   };
+  const touched: Array<[string, string]> = [];
+  const reached = (turnId: string) =>
+    touched.filter(([, id]) => id === turnId).map(([kind]) => kind);
   await thread.startThreadWorkers({
     runTurn: async (context) => {
       arrival(context.prompt).resolve(context);
@@ -1699,6 +1750,22 @@ async function turnBindingCases(
     browserStep: refused,
     manage: refused,
     executeConfirmation: approvals.executeConfirmed,
+    observeTurn: (turnId, operation) => {
+      touched.push(['observer', turnId]);
+      return operation();
+    },
+    workModel: async (turnId) => {
+      touched.push(['model', turnId]);
+      return undefined;
+    },
+    activityLine: async (turnId) => {
+      touched.push(['activity', turnId]);
+      return 'Synthetic activity.';
+    },
+    present: async (_threadId, _input, _signal, turnId) => {
+      touched.push(['present', String(turnId)]);
+      return '';
+    },
   });
   const ran = async (prompt: string, turnId: string) => {
     const context = await arrival(prompt).promise;
@@ -1709,6 +1776,35 @@ async function turnBindingCases(
     );
     return context;
   };
+
+  await t.test(
+    'an unbound foreground turn reaches no observer, model or activity line',
+    async () => {
+      const threadId = await fresh();
+      const turnId = await seedTurn(threadId, {
+        status: 'queued',
+        prompt: 'Synthetic unbound foreground request',
+        created: new Date(),
+      });
+      await seedMessage(threadId, turnId, 'user', 'Synthetic unbound foreground request');
+      await transaction((client) => thread.wakeThreadAt(client, new Date()), pool);
+      const stopped = await until(
+        () => statusOf(turnId),
+        (row) => row.status !== 'queued' && row.status !== 'running',
+        'the unbound foreground turn',
+      );
+      assert.equal(stopped.status, 'failed');
+      assert.equal(stopped.error, unboundTurnError);
+      assert.deepEqual(reached(turnId), []);
+      assert.equal(arrivals.has('Synthetic unbound foreground request'), false);
+      const shown = (
+        await pool.query("SELECT text FROM messages WHERE turn_id=$1 AND role='assistant'", [
+          turnId,
+        ])
+      ).rows.map((row) => row.text);
+      assert.deepEqual(shown, [unboundTurnError]);
+    },
+  );
 
   await t.test('an unbound turn runs no confirmed action and reaches no service', async () => {
     const threadId = await fresh();
@@ -1742,6 +1838,7 @@ async function turnBindingCases(
     assert.equal(executed, before);
     assert.equal(await approvalStatus(approval), 'confirmed');
     assert.equal(arrivals.has('Synthetic unbound execution'), false);
+    assert.deepEqual(reached(execution), []);
   });
 
   await t.test(

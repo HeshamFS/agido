@@ -1,5 +1,4 @@
 import type { Pool, PoolClient } from 'pg';
-import { ToolFailureError } from '../../ports/agent.ts';
 import { visibleIn, type CrewPlace } from '../../shared/crew/visibility.ts';
 
 export interface TurnBinding {
@@ -107,7 +106,7 @@ export async function bindTurn(
   return binding;
 }
 
-export async function requireTurnBinding(
+export async function unboundAfterActivation(
   database: Pick<Pool, 'query'>,
   ownerId: string,
   turnId: string,
@@ -117,10 +116,22 @@ export async function requireTurnBinding(
        EXISTS (SELECT 1 FROM crew_turns WHERE owner_id=$1 AND turn_id=$2) AS bound`,
     [ownerId, turnId],
   );
-  if (rows[0]?.active && !rows[0].bound)
-    throw Object.assign(new ToolFailureError(unboundTurnError), { notRun: true });
+  return Boolean(rows[0]?.active && !rows[0].bound);
 }
 
+export function withMemberSupersession(sql: string, superseding: string) {
+  if (!sql.includes(superseding) || !superseding.endsWith(')'))
+    throw new Error(
+      'The superseding-turn predicate changed, so the crew member rule cannot apply.',
+    );
+  return sql.replace(
+    superseding,
+    `${superseding.slice(0, -1)} AND NOT ${otherGroupMemberSql('u.owner_id', 'n.id', 'u.id')})`,
+  );
+}
+
+export const memberScopeSql = (owner: string, turn: string, group: string, agent: string) =>
+  `(NOT ${group}::boolean OR ${turnAgentSql(owner, turn)} IS NOT DISTINCT FROM ${agent}::uuid)`;
 const bindingOf = (owner: string, turn: string) =>
   `FROM crew_turns ct WHERE ct.owner_id=${owner} AND ct.turn_id=${turn}`;
 

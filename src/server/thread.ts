@@ -91,7 +91,10 @@ import {
   bindTurn,
   chatSessionSql,
   continuesIn,
-  requireTurnBinding,
+  memberScopeSql,
+  unboundAfterActivation,
+  unboundTurnError,
+  withMemberSupersession,
   sameBindingSql,
   turnConversationSql,
   visibleInSql,
@@ -982,7 +985,7 @@ export async function submitUserMessage(
           await client.query(
             `SELECT u.id,u.session_id,u.background,m.answer_choices FROM messages m
           JOIN turns u ON u.id=m.turn_id AND u.owner_id=m.owner_id
-          WHERE m.id=$1 AND m.owner_id=$2 AND m.thread_id=$3 AND ${pendingAnswerChoicesSql}`,
+          WHERE m.id=$1 AND m.owner_id=$2 AND m.thread_id=$3 AND ${withMemberSupersession(pendingAnswerChoicesSql, laterSupersedingTurnSql)}`,
             [options.replyToMessageId, ownerId, thread.id],
           )
         ).rows[0],
@@ -1052,7 +1055,8 @@ export async function submitUserMessage(
        WHERE u.owner_id=$1 AND u.thread_id=$2 AND (u.channel=$3 OR $4::uuid IS NOT NULL) AND u.status='waiting' AND u.waiting_reason='question'
          AND m.role='assistant' AND (($4::uuid IS NOT NULL AND m.id=$4) OR ($4::uuid IS NULL AND u.session_id=$5))
          AND m.id=(SELECT q.id FROM messages q WHERE q.turn_id=u.id AND q.owner_id=u.owner_id AND q.role='assistant' ORDER BY q.created_at DESC,q.id DESC LIMIT 1)
-         AND NOT ${laterSupersedingTurnSql}
+         AND NOT ${withMemberSupersession(laterSupersedingTurnSql, laterSupersedingTurnSql)}
+         AND ${visibleInSql('u.owner_id', 'u.id', 'u.thread_id', '$6::uuid')} AND ${memberScopeSql('u.owner_id', 'u.id', '$7', '$8')}
        ORDER BY m.created_at DESC,m.id DESC LIMIT 1`,
               [
                 ownerId,
@@ -1060,6 +1064,9 @@ export async function submitUserMessage(
                 channel,
                 options.replyToMessageId ?? null,
                 options.sessionId ?? thread.id,
+                options.conversationId ?? thread.id,
+                options.binding?.place === 'group',
+                options.binding?.agentId ?? null,
               ],
             )
           ).rows[0],
@@ -2051,6 +2058,28 @@ async function hasQueuedMessages(sessionId: string, channel: string, turnId: str
   );
 }
 
+async function refuseUnbound(turn: any) {
+  return transaction(async (client) => {
+    if (!(await unboundAfterActivation(client, ownerId, turn.id))) return false;
+    const fenced = await client.query(
+      "SELECT 1 FROM turns WHERE id=$1 AND owner_id=$2 AND status='running' AND fence_token=$3 FOR UPDATE",
+      [turn.id, ownerId, turn.fence_token],
+    );
+    if (
+      fenced.rowCount &&
+      (await finishTurn(client, turn.id, 'failed', { error: unboundTurnError }))
+    )
+      await insertAssistantMessage(
+        client,
+        { threadId: turn.thread_id, turnId: turn.id },
+        unboundTurnError,
+        [],
+        `failure:${turn.id}`,
+      );
+    return true;
+  }, pool);
+}
+
 async function drainThread(threadId: string, dependencies: ThreadDependencies) {
   if (stopping) return;
   await dependencies.taskChecks?.(threadId).catch(async (error) => {
@@ -2060,6 +2089,14 @@ async function drainThread(threadId: string, dependencies: ThreadDependencies) {
   const claimed = await claimTurns(threadId);
   if (claimed.length) refresh();
   for (const turn of claimed) {
+    const refused = await refuseUnbound(turn).catch((error) => {
+      logFailure('crew_binding_check_failed', error, { threadId, turnId: turn.id });
+      return true;
+    });
+    if (refused) {
+      void drainNext(threadId).finally(refresh);
+      continue;
+    }
     const execute = () => executeTurn(turn, dependencies);
     const work = (
       dependencies.observeTurn
@@ -2570,7 +2607,6 @@ async function executeTurn(turn: any, dependencies: ThreadDependencies) {
   };
   const shared: Artifact[] = [];
   try {
-    await requireTurnBinding(pool, ownerId, turnId);
     if (turn.source_id && (await dependencies.skipTurn?.(turn.source_id))) {
       await current((client) => finishTurn(client, turnId, 'cancelled'));
       outcome = 'skipped';
