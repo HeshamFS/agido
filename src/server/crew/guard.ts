@@ -43,7 +43,7 @@ export function createCrewGuard(pool: Pool, ownerId: string) {
   return {
     async manage(turn: { turnId: string }, action: string) {
       const name = await boundAgent(turn.turnId);
-      if (name && !agentManageActions.has(action))
+      if (name && !agentManageActions.has(action) && !action.startsWith('skill_'))
         throw refusal(name, 'Schedules and settings', action);
     },
     async integration(turn: { turnId: string }, action: string) {
@@ -76,7 +76,7 @@ export function createCrewGuard(pool: Pool, ownerId: string) {
         originConversationId: bound.origin_conversation_id,
       };
       if (!visibleIn(conversationsOf(binding, threadId), conversationId)) return undefined;
-      if (bound?.agent_id) await admitAgent(client, ownerId, bound.agent_id);
+      if (bound?.agent_id) await admitAgent(client, ownerId, { agentId: bound.agent_id }, false);
       return target;
     },
   };

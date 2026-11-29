@@ -82,7 +82,8 @@ export function createCrewRuntime(pool: Pool, ownerId: string) {
   }
 
   async function relatedIn<T extends { id?: string }>(sourceMessageId: string | null, items: T[]) {
-    if (!items.length || !sourceMessageId) return items;
+    if (!items.length) return items;
+    if (!sourceMessageId) return [];
     const { rows } = await pool.query<{ id: string; main: boolean }>(
       `WITH source AS (
          SELECT COALESCE(ct.conversation_id,m.thread_id) AS conversation,m.thread_id FROM messages m
