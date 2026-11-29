@@ -201,6 +201,8 @@ import { registerFeedback } from './feedback.ts';
 import { registerAbout } from './about/index.ts';
 import { registerBackupStatus } from './backup-status/index.ts';
 import { registerCrew } from './crew/index.ts';
+import { initializeCrew } from './crew/schema.ts';
+import { actingTrust } from './crew/evidence.ts';
 import { feedbackContext } from './feedback-context.ts';
 import { createPersonalService } from './personal.ts';
 import { createOnboardingSuggestions } from './onboarding-suggestions.ts';
@@ -856,6 +858,7 @@ async function initializeApplication(
   await mkdir(dataRoot, { recursive: true, mode: 0o700 });
   options.starting?.('database');
   await initializeDatabase();
+  await initializeCrew(pool, ownerId);
   await adapters.initialize?.();
   options.starting?.('threads');
   await initializeThreads();
@@ -2261,25 +2264,27 @@ async function initializeApplication(
         : adapters.classificationCurator
           ? ledger.curator(adapters.classificationCurator)
           : curator;
-  const trust = createTrust({
-    pool,
-    ownerId,
-    review: async (instructions, input, signal, question) => {
-      if (question) {
-        const values = question.choices.map(({ value }) => JSON.stringify(value)).join(', ');
-        instructions +=
-          question.name === 'retiredReply' || question.name === 'repeatedAction'
-            ? `\nReply with only JSON containing exactly two properties: ${JSON.stringify(question.name)} set to one of ${values}, and "probability" set to a number from 0 to 1 expressing confidence in that label.`
-            : `\nReply with only JSON with one property, ${JSON.stringify(question.name)}. Its value must be one of: ${values}.`;
-      }
-      return trustCurator.configured
-        ? trustCurator.curate({ task: 'review', instructions, input }, signal)
-        : undefined;
-    },
-    ...(adapters.trustModel === 'decision' && adapters.trustDecisions
-      ? { decisions: ledger.decisions(adapters.trustDecisions) }
-      : {}),
-  });
+  const trust = actingTrust(
+    createTrust({
+      pool,
+      ownerId,
+      review: async (instructions, input, signal, question) => {
+        if (question) {
+          const values = question.choices.map(({ value }) => JSON.stringify(value)).join(', ');
+          instructions +=
+            question.name === 'retiredReply' || question.name === 'repeatedAction'
+              ? `\nReply with only JSON containing exactly two properties: ${JSON.stringify(question.name)} set to one of ${values}, and "probability" set to a number from 0 to 1 expressing confidence in that label.`
+              : `\nReply with only JSON with one property, ${JSON.stringify(question.name)}. Its value must be one of: ${values}.`;
+        }
+        return trustCurator.configured
+          ? trustCurator.curate({ task: 'review', instructions, input }, signal)
+          : undefined;
+      },
+      ...(adapters.trustModel === 'decision' && adapters.trustDecisions
+        ? { decisions: ledger.decisions(adapters.trustDecisions) }
+        : {}),
+    }),
+  );
   async function readCalendarTarget(
     turn: TurnRef,
     args: Record<string, unknown>,

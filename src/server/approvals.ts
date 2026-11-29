@@ -1,3 +1,4 @@
+// Modified by Hesham Salama: see MODIFICATIONS.md
 import { randomUUID } from 'node:crypto';
 import { toUSVString } from 'node:util';
 import type { PoolClient } from 'pg';
@@ -30,6 +31,7 @@ import {
   type InstructionChange,
   type OwnerInstructions,
 } from './owner-instructions.ts';
+import { boundToSql, otherGroupMemberSql, sameBindingSql, visibleInSql } from './crew/bindings.ts';
 
 export interface ApprovalExecutionContext {
   threadId: string;
@@ -76,6 +78,7 @@ export interface ChatConfirmationInput {
   displayText?: string;
   channel: string;
   threadId: string;
+  conversationId?: string;
   replyToMessageId?: string;
   seenMessageId?: string;
   clientMessageId?: string;
@@ -643,6 +646,7 @@ export async function createApprovals(
              WHERE a.owner_id=$1 AND a.thread_id=$2 AND a.action=$3 AND (a.args=$4::jsonb OR ($7::boolean AND a.args-'version'=$4::jsonb-'version'))
                AND a.status='pending' AND u.status IN ('running','waiting') AND u.channel=$5
                AND a.expected_revision IS NOT DISTINCT FROM $6::integer
+               AND ${sameBindingSql('a.owner_id', 'a.turn_id', '$8::uuid', 'a.thread_id')}
              ORDER BY a.id LIMIT 1`,
             [
               ownerId,
@@ -652,6 +656,7 @@ export async function createApprovals(
               current.channel,
               expectedRevision ?? null,
               fileObservation,
+              turn.turnId,
             ],
           )
         ).rows[0];
@@ -872,8 +877,15 @@ export async function createApprovals(
            AND NOT EXISTS (SELECT 1 FROM messages n WHERE n.owner_id=$1 AND n.thread_id=$2 AND n.role='assistant' AND n.turn_id IS NULL AND n.delivered_channel=$3 AND n.hidden_at IS NULL
              AND (n.created_at,n.id)>(m.created_at,m.id)
              AND NOT EXISTS (SELECT 1 FROM messages s WHERE s.id=$4 AND s.owner_id=$1 AND s.thread_id=$2 AND date_trunc('milliseconds',s.created_at)<date_trunc('milliseconds',n.created_at)))
+           AND ${visibleInSql('m.owner_id', 'u.id', 'm.thread_id', '$5::uuid')}
            ORDER BY m.created_at DESC,m.id DESC LIMIT 1`,
-          [ownerId, input.threadId, input.channel, input.seenMessageId ?? null],
+          [
+            ownerId,
+            input.threadId,
+            input.channel,
+            input.seenMessageId ?? null,
+            input.conversationId ?? input.threadId,
+          ],
         )
       ).rows[0]?.id;
     if (!target) return undefined;
@@ -881,10 +893,18 @@ export async function createApprovals(
       await pool.query(
         chatConfirmationSql(
           `a.confirmation_message_id=COALESCE((SELECT m.reply_to_message_id FROM messages m
-         WHERE m.id=$1 AND m.owner_id=$2 AND m.thread_id=$3 AND m.role='assistant' AND m.turn_id IS NULL AND m.hidden_at IS NULL),$1)`,
+         WHERE m.id=$1 AND m.owner_id=$2 AND m.thread_id=$3 AND m.role='assistant' AND m.turn_id IS NULL AND m.hidden_at IS NULL),$1)
+         AND ${boundToSql('a.owner_id', 'a.turn_id', 'a.thread_id', '$6::uuid')}`,
           delivered,
         ),
-        [target, ownerId, input.threadId, input.channel, input.replyToMessageId ?? null],
+        [
+          target,
+          ownerId,
+          input.threadId,
+          input.channel,
+          input.replyToMessageId ?? null,
+          input.conversationId ?? input.threadId,
+        ],
       )
     ).rows[0];
   }
@@ -912,7 +932,7 @@ export async function createApprovals(
     const approval = (
       await client.query(
         `${chatConfirmationSql(
-          input.clicked ? 'a.id=$1 AND a.confirmation_message_id=$5' : 'a.id=$1',
+          `${input.clicked ? 'a.id=$1 AND a.confirmation_message_id=$5' : 'a.id=$1'} AND ${boundToSql('a.owner_id', 'a.turn_id', 'a.thread_id', '$6::uuid')}`,
           await channelsReady(),
         )} FOR UPDATE OF a`,
         [
@@ -921,6 +941,7 @@ export async function createApprovals(
           input.threadId,
           input.channel,
           input.replyToMessageId ?? null,
+          input.conversationId ?? input.threadId,
         ],
       )
     ).rows[0];
@@ -1248,11 +1269,13 @@ export async function createApprovals(
       `UPDATE approvals a SET status='expired' FROM turns u
        WHERE u.id=a.turn_id AND u.owner_id=a.owner_id AND a.owner_id=$1 AND a.status='pending'
          AND u.session_id=$2 AND u.id<>$3 AND u.status IN ('waiting','cancelled')
+         AND NOT ${otherGroupMemberSql('$1', 'u.id', '$3::uuid')}
        RETURNING a.action,u.source`,
       [ownerId, sessionId, turnId],
     );
     await client.query(
-      "UPDATE turns SET status='cancelled',finished_at=now() WHERE owner_id=$1 AND session_id=$2 AND id<>$3 AND status='waiting'",
+      `UPDATE turns SET status='cancelled',finished_at=now() WHERE owner_id=$1 AND session_id=$2 AND id<>$3 AND status='waiting'
+       AND NOT ${otherGroupMemberSql('$1', 'turns.id', '$3::uuid')}`,
       [ownerId, sessionId, turnId],
     );
     afterCommit(client, () => {

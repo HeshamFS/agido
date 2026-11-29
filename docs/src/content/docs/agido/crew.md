@@ -42,6 +42,18 @@ Each agent has these settings:
 
 Your main chat is the primary agent. Until you name it, the Crew page shows a **Main chat** card with a **Name your primary agent** button. Naming it saves a primary agent that you can rename, redescribe and recolour. It always keeps every capability, so its scope cannot be changed, and it cannot be archived. There is only one primary agent.
 
+## Which words count
+
+From the moment you create your first agent, every piece of work records which agent, place and conversation it belongs to, and that record never changes. Work that has no record does not run: it stops with "This work has no crew record, so it did not run. Nothing was sent or changed." Work from before your first agent belongs to the main chat.
+
+Each chat is its own conversation. What you write in one conversation lets only that conversation's work act:
+
+- A "yes", a reply to an approval card or a click on its buttons approves only a card from the chat you are in. A "yes" typed in another chat is an ordinary message there. WhatsApp and Telegram answers count as the main chat.
+- When an agent checks whether you asked for an action, it reads its own conversation's recent messages. Your recent messages from other chats are shown to it too, but only as limits: "never email my landlord" said in the main chat still stops every agent, while "send it" said in another chat never lets this agent act.
+- Lasting limits belong in your rules, which every agent always reads. Only your latest few messages from other chats are shown.
+
+For example, Inbox is preparing a reply in its own chat, and you write in the main chat "Inbox can send the landlord reply now." When Inbox sends, it asks you again in Inbox's chat, because that go-ahead was said elsewhere. To avoid the repeated ask, say it in that agent's own chat.
+
 ## Archive and restore
 
 **Archive** in an agent's editor removes it from the active list and shows it under **Archived**. An archived agent's name can be used again. **Restore** brings it back, unless another active agent now has its name.

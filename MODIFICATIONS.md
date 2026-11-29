@@ -9,14 +9,18 @@ This repository is a modified version of [Nod](https://github.com/n8n-io/nod) by
 - `scripts/test-integration.mjs`: on Windows, start the build through `cmd.exe` so the runner works with a pnpm shim (upstream issue n8n-io/nod#1647, PR n8n-io/nod#1648).
 - `docs/src/content/docs/deploy/server-operations.md`: documented how a backup script reports its result to Settings.
 - `docs/astro.config.mjs`: added the Agido section to the docs sidebar.
-- `src/server/composition.ts`: registered the last-backup record and its owner-only routes, the About route and the crew routes (`registerCrew`).
+- `src/server/composition.ts`: registered the last-backup record and its owner-only routes, the About route and the crew routes (`registerCrew`); starts the crew record after the database (`initializeCrew`) and tells the trust check which turn is acting (`actingTrust`).
 - `src/web/components/account-settings.tsx`: added a Backup section at the end of Settings with the last-backup card, and an About item in the Settings sidebar that opens a dialog.
 - `src/web/components/account-menu.tsx`: added the Backup settings tab.
 - `src/web/main.tsx`: loads the stylesheets of the About, Backup and Crew components with the other global styles.
 - `tests/browser.test.ts`: the Settings analytics case expects the Backup section and the About entry.
 - `src/shared/app-pages.json`: registered the Settings > Backup page and the Crew page.
 - `src/web/lib/analytics-privacy.ts`: the Backup settings page reports as Settings in analytics, and `/crew` and `/crew/<id>` report as the Crew page.
-- `src/server/db.ts`: one call at the end of `initializeDatabase()` creates the crew table.
+- `src/server/db.ts`: one call at the end of `initializeDatabase()` creates the crew tables.
+- `src/server/thread.ts`: each new turn gets its crew record in the transaction that queues it, and once crew is active a queued turn without one is failed inside the claim transaction, so no observer, model or service ever sees it; a message whose conversation and crew record disagree is refused; a message can name its chat, crew record and conversation, and continues a waiting question, question choice or task only of that conversation and, in a group, of the addressed member, whose question another member's newer turn does not close; a turn's history and recent approvals are read from its own conversation, with the restart boundary applied to agent chats too; a running turn takes in only queued messages of its own conversation that have a crew record; `cancelTurns` can stop listed turns only.
+- `src/server/owner-instructions.ts`: `recentOwnerWords` chooses the owner's words by conversation: words from other conversations can limit an action but never permit it, and get their own small window.
+- `src/server/answer-choices.ts`: in a group, another member's newer turn does not close a waiting answer choice.
+- `src/server/approvals.ts`: a chat answer or a card click approves only an approval of its own conversation; background approval cards are shared only within one agent and conversation; a new group message leaves other members' open questions open.
 - `src/web/app.tsx`: one route renders the Crew page.
 - `src/web/lib/navigation.ts`: added the Crew entry to the sidebar.
 - `src/shared/app-links.ts`: accepted `/crew/<id>` as an app page path.

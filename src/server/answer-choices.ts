@@ -1,4 +1,6 @@
+// Modified by Hesham Salama: see MODIFICATIONS.md
 import { laterSupersedingTurnSql } from './turn-chain.ts';
+import { withMemberSupersession } from './crew/bindings.ts';
 
 export const pendingAnswerChoicesSql = `m.role='assistant' AND m.answer_choices IS NOT NULL AND EXISTS (
   SELECT 1 FROM turns u JOIN threads th ON th.id=u.thread_id AND th.owner_id=u.owner_id
@@ -6,4 +8,4 @@ export const pendingAnswerChoicesSql = `m.role='assistant' AND m.answer_choices 
     AND u.status='waiting' AND u.waiting_reason='question' AND u.handoff_browser_id IS NULL
     AND m.id=(SELECT q.id FROM messages q WHERE q.turn_id=u.id AND q.owner_id=u.owner_id AND q.role='assistant'
       ORDER BY q.created_at DESC,q.id DESC LIMIT 1)
-    AND NOT ${laterSupersedingTurnSql})`;
+    AND NOT ${withMemberSupersession(laterSupersedingTurnSql, laterSupersedingTurnSql)})`;
