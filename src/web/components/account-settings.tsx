@@ -96,6 +96,10 @@ export function AccountSettings({
   const [saving, setSaving] = useState(false);
   const [review, setReview] = useState(false);
   const [about, setAbout] = useState(false);
+  const aboutButton = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (!open) setAbout(false);
+  }, [open]);
   const [error, setError] = useState('');
   const [privacyError, setPrivacyError] = useState('');
   const [removing, setRemoving] = useState(false);
@@ -390,6 +394,7 @@ export function AccountSettings({
                   </button>
                 ))}
                 <button
+                  ref={aboutButton}
                   type="button"
                   className="settings-nav-item"
                   aria-haspopup="dialog"
@@ -634,7 +639,7 @@ export function AccountSettings({
           </>
         )}
       </section>
-      <AboutDialog open={open && about} onOpenChange={setAbout} />
+      <AboutDialog open={open && about} onOpenChange={setAbout} returnFocus={aboutButton} />
       <Dialog
         open={open && review}
         onOpenChange={(next) => {

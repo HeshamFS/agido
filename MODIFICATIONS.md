@@ -12,6 +12,8 @@ This repository is a modified version of [Nod](https://github.com/n8n-io/nod) by
 - `src/server/composition.ts`: registered the last-backup record and its owner-only routes, and the About route.
 - `src/web/components/account-settings.tsx`: added a Backup section at the end of Settings with the last-backup card, and an About item in the Settings sidebar that opens a dialog.
 - `src/web/components/account-menu.tsx`: added the Backup settings tab.
+- `src/shared/app-pages.json`: registered the Settings > Backup page.
+- `src/web/lib/analytics-privacy.ts`: the Backup settings page reports as Settings in analytics.
 - `tests/thread.test.ts`: added an owner-isolation case for the last-backup record.
 
 ## Removed

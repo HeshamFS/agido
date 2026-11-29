@@ -1,4 +1,4 @@
-import { useId } from 'react';
+import { type RefObject, useId } from 'react';
 import { changelog } from '../../../shared/about/changelog';
 import { repository, type AboutResponse } from '../../../shared/about/contract';
 import { usePageData } from '../../hooks/use-page-data';
@@ -88,13 +88,21 @@ function AboutDetails() {
 export function AboutDialog({
   open,
   onOpenChange,
+  returnFocus,
 }: {
   open: boolean;
   onOpenChange(open: boolean): void;
+  returnFocus: RefObject<HTMLElement | null>;
 }) {
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="about-dialog">
+      <DialogContent
+        className="about-dialog"
+        onCloseAutoFocus={(event) => {
+          event.preventDefault();
+          returnFocus.current?.focus();
+        }}
+      >
         <DialogTitle>About Agido</DialogTitle>
         <DialogDescription>
           An independent fork of Nod by n8n under the Apache License 2.0, not affiliated with n8n.
