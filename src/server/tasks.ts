@@ -43,6 +43,7 @@ import {
 import { resemblesTaskAcknowledgement } from '../shared/task-ack.ts';
 import { bareConfirmationAnswer } from './owner-instructions.ts';
 import { crewTaskDelivery, crewTaskRules, crewTaskStart } from './crew/tasks.ts';
+import { visibleInSql } from './crew/bindings.ts';
 
 const now = z.string().trim().min(1);
 const waits = z.array(
@@ -195,7 +196,13 @@ export function createTasks(options: {
 
   async function read(
     client: Pick<PoolClient, 'query'>,
-    filter: { id?: string; closed?: boolean; thread?: string } = {},
+    filter: {
+      id?: string;
+      closed?: boolean;
+      thread?: string;
+      conversation?: string;
+      main?: boolean;
+    } = {},
   ): Promise<Task[]> {
     const rows = (
       await client.query<Row>(
@@ -204,6 +211,8 @@ export function createTasks(options: {
            FROM tasks t LEFT JOIN turns u ON u.id=t.turn_id AND u.owner_id=t.owner_id
            WHERE t.owner_id=$1 AND ($2::uuid IS NULL OR t.id=$2) AND ($3 OR t.state='open')
              AND ($4::uuid IS NULL OR u.thread_id=$4)
+             AND ($5::uuid IS NULL OR ${visibleInSql('t.owner_id', 't.turn_id', 'u.thread_id', '$5::uuid')})
+             AND (NOT $6 OR ${visibleInSql('t.owner_id', 't.turn_id', 'u.thread_id', 'u.thread_id')})
          )
          SELECT t.id,t.title,t.done_when,t.now_text,t.result,t.state,t.waiting_for,t.next_check,
            t.message_id,t.steps,t.step_index,t.revision,t.applied_revision,
@@ -234,7 +243,14 @@ export function createTasks(options: {
            WHERE offer.owner_id=$1 AND offer.suggestions IS NOT NULL
          )
          ORDER BY t.state='open' DESC,COALESCE(t.closed_at,t.updated_at) DESC,t.id`,
-        [ownerId, filter.id ?? null, filter.closed ?? false, filter.thread ?? null],
+        [
+          ownerId,
+          filter.id ?? null,
+          filter.closed ?? false,
+          filter.thread ?? null,
+          filter.conversation ?? null,
+          filter.main ?? false,
+        ],
       )
     ).rows;
     return rows.map((row) => {
@@ -1221,7 +1237,8 @@ export function createTasks(options: {
     context,
     resolveReply,
     chatCommand,
-    read: (thread?: string) => read(pool, { closed: true, thread }),
+    read: (thread?: string, conversation?: string, main?: boolean) =>
+      read(pool, { closed: true, thread, conversation, main }),
     stop,
     resumeDue,
     wakeDue,

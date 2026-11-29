@@ -1,10 +1,12 @@
 import type { PoolClient } from 'pg';
 import { archivedError, crewFailure } from './admission.ts';
-import type { TurnBinding } from './bindings.ts';
+import { unboundTurnError, type TurnBinding } from './bindings.ts';
 
 type Query = Pick<PoolClient, 'query'>;
 
 interface Acting {
+  bound: boolean;
+  activated: boolean;
   agent_id: string | null;
   place: string | null;
   conversation_id: string | null;
@@ -17,7 +19,8 @@ interface Acting {
 async function actingTurn(client: Query, ownerId: string, turnId: string) {
   return (
     await client.query<Acting>(
-      `SELECT ct.agent_id,ct.place,ct.conversation_id,ca.name,ca.is_primary,ca.archived_at IS NOT NULL AS archived,
+      `SELECT ct.turn_id IS NOT NULL AS bound,EXISTS (SELECT 1 FROM crew_activation a WHERE a.owner_id=u.owner_id) AS activated,
+         ct.agent_id,ct.place,ct.conversation_id,ca.name,ca.is_primary,ca.archived_at IS NOT NULL AS archived,
          (u.session_id=u.thread_id OR EXISTS (SELECT 1 FROM crew_sessions cs
            WHERE cs.owner_id=u.owner_id AND cs.session_id=u.session_id AND cs.kind='chat')) AS chat
        FROM turns u
@@ -46,12 +49,13 @@ export async function crewTaskRules(
   request: { action: string; id?: string; ids?: string[] },
 ) {
   const acting = await actingTurn(client, ownerId, turnId);
-  const agentId = acting?.agent_id && !acting.is_primary ? acting.agent_id : null;
-  const chat = Boolean(acting?.chat);
+  if (!acting || (acting.activated && !acting.bound)) throw crewFailure(409, unboundTurnError);
+  const agentId = acting.agent_id && !acting.is_primary ? acting.agent_id : null;
+  const chat = acting.chat;
   if (agentId) {
-    const name = acting!.name ?? 'This agent';
-    if (acting!.archived) throw crewFailure(409, archivedError(name));
-    if (acting!.place === 'group' || acting!.place === 'note')
+    const name = acting.name ?? 'This agent';
+    if (acting.archived || acting.name === null) throw crewFailure(409, archivedError(name));
+    if (acting.place === 'group' || acting.place === 'note')
       throw crewFailure(400, 'Tasks are not available in this conversation.');
     if (chat && request.action === 'stop' && !request.id)
       throw crewFailure(
@@ -59,14 +63,9 @@ export async function crewTaskRules(
         `${name} can stop only its own tasks: name the task to stop. Nothing was stopped.`,
       );
     const named = request.action === 'reply' ? (request.ids ?? []) : request.id ? [request.id] : [];
-    if (chat && (request.action === 'reply' || request.action === 'stop')) {
-      const owned = await ownedTasks(client, ownerId, agentId, named);
-      if (named.some((id) => !owned.has(id)))
-        throw crewFailure(
-          403,
-          `${name} can reply to and stop only its own tasks. Nothing was changed.`,
-        );
-    }
+    const owned = await ownedTasks(client, ownerId, agentId, named);
+    if (named.some((id) => !owned.has(id)))
+      throw crewFailure(403, `${name} can work only on its own tasks. Nothing was changed.`);
   }
   return {
     chat,
