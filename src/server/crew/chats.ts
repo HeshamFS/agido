@@ -11,7 +11,8 @@ import {
   restrictedChatError,
   uuidPattern,
 } from './admission.ts';
-import type { TurnBinding } from './bindings.ts';
+import { admitAgent } from './admission.ts';
+import { visibleInSql, type TurnBinding } from './bindings.ts';
 
 type Query = Pick<PoolClient, 'query'>;
 
@@ -87,28 +88,30 @@ export async function resolveChat(
   };
 }
 
-export async function chatTasks<T extends { id: string }>(
-  pool: Pool,
-  ownerId: string,
-  chat: CrewChat,
-  tasks: T[] | undefined,
-) {
-  if (!chat.agent || !tasks?.length) return tasks;
-  const { rows } = await pool.query<{ id: string }>(
-    `SELECT t.id FROM tasks t JOIN crew_turns ct ON ct.owner_id=t.owner_id AND ct.turn_id=t.turn_id
-     WHERE t.owner_id=$1 AND t.id=ANY($2::uuid[]) AND ct.agent_id=$3`,
-    [ownerId, tasks.map((task) => task.id), chat.agent.id],
+export async function cardInChat(client: Query, ownerId: string, chat: CrewChat, cardId: string) {
+  if (chat.binding) await admitAgent(client, ownerId, chat.binding);
+  return Boolean(
+    (
+      await client.query(
+        `SELECT 1 FROM card_interactions ci JOIN messages m ON m.id=ci.message_id AND m.owner_id=ci.owner_id
+         WHERE ci.owner_id=$1 AND ci.id=$2
+           AND ${visibleInSql('m.owner_id', 'm.turn_id', 'm.thread_id', '$3::uuid')}`,
+        [ownerId, cardId, chat.conversationId],
+      )
+    ).rowCount,
   );
-  const owned = new Set(rows.map((row) => row.id));
-  return tasks.filter((task) => owned.has(task.id));
 }
 
 export function createConversationLookup(pool: Pool, ownerId: string) {
   const known = new Map<string, string[]>();
   async function conversations(turnIds: string[]) {
-    const missing = [
-      ...new Set(turnIds.filter((id) => uuidPattern.test(id ?? '') && !known.has(id))),
-    ];
+    const found = new Map<string, string[]>();
+    const missing: string[] = [];
+    for (const id of new Set(turnIds)) {
+      const cached = known.get(id);
+      if (cached) found.set(id, cached);
+      else if (uuidPattern.test(id ?? '')) missing.push(id);
+    }
     if (missing.length) {
       const { rows } = await pool.query<{
         id: string;
@@ -122,38 +125,46 @@ export function createConversationLookup(pool: Pool, ownerId: string) {
         [ownerId, missing],
       );
       if (known.size > 5000) known.clear();
-      for (const row of rows)
-        known.set(
-          row.id,
-          conversationsOf(
-            row.conversation_id
-              ? {
-                  conversationId: row.conversation_id,
-                  originConversationId: row.origin_conversation_id,
-                }
-              : null,
-            row.thread_id,
-          ),
+      for (const row of rows) {
+        const conversations = conversationsOf(
+          row.conversation_id
+            ? {
+                conversationId: row.conversation_id,
+                originConversationId: row.origin_conversation_id,
+              }
+            : null,
+          row.thread_id,
         );
+        known.set(row.id, conversations);
+        found.set(row.id, conversations);
+      }
     }
-    return (turnId: string) => known.get(turnId);
+    return found;
   }
   const lookup = (turnIds: string[]) =>
     conversations(turnIds).catch((error: unknown) => {
       logFailure('crew_event_annotation', error);
-      return () => undefined;
+      return new Map<string, string[]>();
     });
+  async function activity<T extends { turnId: string }>(items: T[]) {
+    const found = await lookup(items.map((item) => item.turnId));
+    return items.map((item) => ({ ...item, conversations: found.get(item.turnId) ?? [] }));
+  }
   return {
-    async delta<T extends { turnId: string; threadId: string }>(event: T) {
-      const found = (await lookup([event.turnId]))(event.turnId);
-      return { ...event, conversations: found ?? [event.threadId] };
-    },
-    async activity<T extends { turnId: string }>(items: T[]) {
-      const of = await lookup(items.map((item) => item.turnId));
-      return items.map((item) => {
-        const found = of(item.turnId);
-        return found ? { ...item, conversations: found } : item;
-      });
+    activity,
+    stream() {
+      const signalled = new Set<string>();
+      return {
+        activity,
+        async delta<T extends { turnId: string }>(event: T) {
+          const found = (await lookup([event.turnId])).get(event.turnId);
+          if (found) return { ...event, conversations: found };
+          if (signalled.has(event.turnId)) return undefined;
+          if (signalled.size > 1000) signalled.clear();
+          signalled.add(event.turnId);
+          return { type: 'refresh' };
+        },
+      };
     },
   };
 }

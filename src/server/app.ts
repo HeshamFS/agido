@@ -1,6 +1,6 @@
 // Modified by Hesham Salama: see MODIFICATIONS.md
 import { presentationSchema, presentationText } from '../shared/presentation.ts';
-import { chatTasks, createConversationLookup, resolveChat } from './crew/chats.ts';
+import { cardInChat, createConversationLookup, resolveChat } from './crew/chats.ts';
 import { visibleInSql } from './crew/bindings.ts';
 import {
   answerChoicesSchema,
@@ -286,7 +286,11 @@ export interface AppDependencies {
   configuration?: () => Configuration;
   onboard?: (timeZone?: string, threadId?: string) => Promise<unknown>;
   forgetLearned?: () => Promise<void>;
-  taskLedger?: () => Promise<import('../shared/contracts.ts').Task[]>;
+  taskLedger?: (
+    thread?: string,
+    conversation?: string,
+    main?: boolean,
+  ) => Promise<import('../shared/contracts.ts').Task[]>;
   activity?: () => Promise<Activity[]>;
   planningTasks?: () => string | undefined;
   rateLimit?: boolean;
@@ -515,7 +519,7 @@ export async function createApp(dependencies: AppDependencies = {}) {
           AND ${visibleInSql('waiting.owner_id', 'waiting.id', 'waiting.thread_id', '$3::uuid')}`,
         [ownerId, thread.id, chat.conversationId],
       ),
-      dependencies.verification?.pending() ?? [],
+      dependencies.verification?.pending('web', chat.conversationId) ?? [],
       Promise.resolve(dependencies.activity?.() ?? []).then((items) =>
         conversationLookup.activity(items),
       ),
@@ -537,7 +541,9 @@ export async function createApp(dependencies: AppDependencies = {}) {
       conversationId: chat.conversationId,
       ...(cleared ? { chatClearedAt: cleared } : {}),
       ...(recovery ? { chatRecovery: recovery } : {}),
-      tasks: await chatTasks(pool, ownerId, chat, await dependencies.taskLedger?.()),
+      tasks: chat.agent
+        ? await dependencies.taskLedger?.(undefined, chat.conversationId)
+        : await dependencies.taskLedger?.(undefined, undefined, true),
       hasEarlierMessages,
       hiddenMessageCount: hiddenMessages.rows[0]!.count,
       hiddenMessageIds: hiddenMessages.rows[0]!.ids,
@@ -693,6 +699,8 @@ export async function createApp(dependencies: AppDependencies = {}) {
       });
     const result = await transaction(async (client) => {
       await lockThread(client);
+      if (!(await cardInChat(client, ownerId, chat, id)))
+        return { ok: false as const, code: 'not_found' as const, status: undefined };
       const outcome = await cardInteractions.selectInteraction(client, id, optionIds);
       if (!outcome.ok) return outcome;
       if (outcome.alreadySelected) return outcome;
@@ -800,6 +808,7 @@ export async function createApp(dependencies: AppDependencies = {}) {
             clientMessageId,
             channel: 'web',
             signal,
+            conversationId: chat.conversationId,
           });
     if (verification) return verification;
     if (input.verificationRequestId)
@@ -861,16 +870,15 @@ export async function createApp(dependencies: AppDependencies = {}) {
       'X-Accel-Buffering': 'no',
     });
     let ordered = Promise.resolve();
+    const annotate = conversationLookup.stream();
     const send = (event: ServerEvent) => {
       const payload =
         event.type === 'refresh'
           ? { type: 'refresh' }
           : event.type === 'activity' && event.ownerId === ownerId
-            ? conversationLookup
-                .activity(event.items)
-                .then((items) => ({ type: 'activity', items }))
+            ? annotate.activity(event.items).then((items) => ({ type: 'activity', items }))
             : event.type === 'delta' && event.ownerId === ownerId && event.channel === 'web'
-              ? conversationLookup.delta({
+              ? annotate.delta({
                   type: 'delta',
                   threadId: event.threadId,
                   turnId: event.turnId,
@@ -886,7 +894,7 @@ export async function createApp(dependencies: AppDependencies = {}) {
       ordered = ordered
         .then(() => data)
         .then((data) => {
-          if (!reply.raw.destroyed) reply.raw.write(`data: ${JSON.stringify(data)}\n\n`);
+          if (data && !reply.raw.destroyed) reply.raw.write(`data: ${JSON.stringify(data)}\n\n`);
         })
         .catch((error) => logFailure('event_stream_write', error));
     };
