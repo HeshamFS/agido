@@ -18,6 +18,7 @@ Agido is a personal agent you use through one chat. It is an independent fork of
 ## What Agido adds
 
 - **Backup status in Settings.** Your backup script reports each run to the server, and Settings → General shows the last result it reported: when the run finished and whether the local and off-site copies succeeded. See [Back up](/deploy/server-operations/#back-up).
+- **About in Settings.** Settings → General shows the running version, links to the licence, notices and credits, and the recent changes.
 - **A list of what leaves your install.** [What leaves your install](/agido/data-flows/) shows where you control the main outside services and what goes to n8n. [Privacy and data](/trust/privacy/) has more detail.
 
 ## Licences and credits

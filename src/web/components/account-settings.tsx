@@ -32,6 +32,7 @@ import { GeneralPreferences, QuietHours } from './settings-preferences';
 import { SettingsDraftContext, useSettingsDrafts } from './settings-drafts';
 import { ActionMenu, ActionMenuItem } from './action-menu';
 import { BrowserNotificationSettings } from './browser-notifications';
+import { About } from './about';
 import { BackupStatus } from './backup-status';
 import { useDesktopSettings } from './desktop-settings';
 import {
@@ -413,6 +414,7 @@ export function AccountSettings({
                       General
                     </h2>
                     <BackupStatus />
+                    <About />
                     <GeneralPreferences account={account} native={native} desktop={desktop} />
                   </section>
                   <section className="settings-category" aria-labelledby={`${id}-notifications`}>
