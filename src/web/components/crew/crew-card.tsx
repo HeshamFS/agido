@@ -86,7 +86,7 @@ export function CrewCard({
   );
 }
 
-export function PrimaryPlaceholder({ onName }: { onName(): void }) {
+export function PrimaryPlaceholder({ onName, disabled }: { onName(): void; disabled?: boolean }) {
   return (
     <article className="crew-card" data-accent="slate" aria-label="Main chat">
       <div className="crew-card-head">
@@ -105,7 +105,7 @@ export function PrimaryPlaceholder({ onName }: { onName(): void }) {
         <dd>All, fixed for the primary agent</dd>
       </dl>
       <div className="crew-card-actions">
-        <Button variant="outline" size="sm" onClick={onName}>
+        <Button variant="outline" size="sm" disabled={disabled} onClick={onName}>
           Name your primary agent
         </Button>
       </div>

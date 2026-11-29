@@ -72,6 +72,9 @@ export function Crew() {
         </div>
       </header>
       {(crew.error || failure) && <Notice>{failure || crew.error}</Notice>}
+      {templates.error && !templates.data && (
+        <Notice>The templates could not be loaded: {templates.error}</Notice>
+      )}
       {!data && !crew.error && <Loading />}
       {data && (
         <>
@@ -91,6 +94,7 @@ export function Crew() {
               />
             ) : (
               <PrimaryPlaceholder
+                disabled={!orchestrator}
                 onName={() => setEditor({ kind: 'create', template: orchestrator, primary: true })}
               />
             )}
@@ -136,6 +140,7 @@ export function Crew() {
                 <small>Start from an empty form</small>
               </span>
             </button>
+            {!templates.data && !templates.error && <Loading />}
             {starters.map((item) => (
               <button
                 key={item.id}

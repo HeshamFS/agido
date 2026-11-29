@@ -5,7 +5,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import pg from 'pg';
+import { execFile } from 'node:child_process';
+import { readFile, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { promisify } from 'node:util';
 import { primaryScopeError } from '../src/shared/crew/contract.ts';
+import { summarizeScope } from '../src/shared/crew/scope.ts';
+import { appPagePath } from '../src/shared/app-links.ts';
+import { analyticsRoute } from '../src/web/lib/analytics-privacy.ts';
 
 type Reply = { statusCode: number; json(): any; body: string };
 
@@ -138,7 +145,56 @@ test(
            AND (conrelid='crew_agents'::regclass OR confrelid='crew_agents'::regclass)`,
         );
         assert.equal(references.rowCount, 0);
+        const snapshotOf = async (name: string) =>
+          (
+            await db.pool.query(
+              `SELECT table_name,column_name,data_type,is_nullable,column_default
+               FROM information_schema.columns
+               WHERE table_schema=$1 AND table_name NOT LIKE 'crew\\_%'
+               ORDER BY table_name,ordinal_position`,
+              [name],
+            )
+          ).rows;
+        const baselineSchema = `${schema}_base`;
+        await admin.query(`CREATE SCHEMA ${baselineSchema}`);
+        const source = (await readFile('src/server/db.ts', 'utf8'))
+          .replace("import { ensureCrewSchema } from './crew/schema.ts';\n", '')
+          .replace('  await ensureCrewSchema(pool);\n', '')
+          .replace(
+            "from 'pg'",
+            `from '${createRequire(join(process.cwd(), 'package.json')).resolve('pg')}'`,
+          )
+          .replaceAll(
+            /from '\.\/([^']+)'/g,
+            `from '${process.cwd().replaceAll('\\', '/')}/src/server/$1'`,
+          );
+        assert.doesNotMatch(source, /ensureCrewSchema|crew\//);
+        const script = join(root, 'baseline-db.mts');
+        await writeFile(script, `${source}\nawait initializeDatabase();\nawait pool.end();\n`);
+        const baselineUrl = new URL(process.env.TEST_DATABASE_URL!);
+        baselineUrl.searchParams.set('options', `-c search_path=${baselineSchema}`);
+        await promisify(execFile)(process.execPath, ['--import', 'tsx', script], {
+          env: {
+            ...process.env,
+            DATABASE_URL: baselineUrl.href,
+            PGBOSS_SCHEMA: `${bossSchema}_base`,
+            NOD_DATA_ROOT: root,
+          },
+        });
+        const baseline = await snapshotOf(baselineSchema);
+        assert.ok(baseline.length > 20);
+        assert.equal(
+          (
+            await db.pool.query(
+              `SELECT 1 FROM information_schema.tables WHERE table_schema=$1 AND table_name='crew_agents'`,
+              [baselineSchema],
+            )
+          ).rowCount,
+          0,
+        );
+        await admin.query(`DROP SCHEMA ${baselineSchema} CASCADE`);
         const before = await snapshot();
+        assert.deepEqual(before, baseline);
         await db.initializeDatabase();
         assert.deepEqual(await snapshot(), before);
         await db.pool.query('DROP TABLE crew_agents');
@@ -146,7 +202,7 @@ test(
         await ensureCrewSchema(db.pool);
         await ensureCrewSchema(db.pool);
         assert.deepEqual(await snapshot(), without);
-        assert.deepEqual(without, before);
+        assert.deepEqual(without, baseline);
       },
     );
 
@@ -283,7 +339,7 @@ test(
         const restricted = await create({
           name: 'Restricted',
           primary: true,
-          scope: { tools: ['web'] },
+          scope: { apps: 'all', tools: ['web'], skills: 'all', mcp: 'all' },
         });
         assert.equal(restricted.statusCode, 400);
         assert.equal(restricted.json().error, primaryScopeError);
@@ -333,6 +389,7 @@ test(
         ['settings group', { scope: { tools: ['settings'] } }],
         ['computer group', { scope: { tools: ['web', 'computer'] } }],
         ['unknown voice', { voice: 'not-a-voice' }],
+        ['custom voice id', { voice: 'elevenlabs-direct:abc123' }],
         ['bad app id', { scope: { apps: ['has space'] } }],
         ['too many skills', { scope: { skills: Array.from({ length: 101 }, (_, i) => `s${i}`) } }],
         ['unknown field', { owner_id: otherOwner }],
@@ -407,6 +464,156 @@ test(
         assert.equal((await call(method, url, payload, unauthenticated)).statusCode, 401, url);
       assert.equal((await list()).agents[0].name, 'Mine');
       assert.equal((await list()).archived.length, 0);
+    });
+
+    await t.test(
+      'a scope must name all four dimensions, so nothing widens by omission',
+      async () => {
+        await clear();
+        const agent = (
+          await create({
+            name: 'Narrow',
+            scope: { apps: ['gmail'], tools: ['memory'], skills: ['letters'], mcp: [] },
+          })
+        ).json().agent;
+        const before = (await db.pool.query('SELECT * FROM crew_agents')).rows;
+        const partial = await call('PATCH', `/api/crew/agents/${agent.id}`, {
+          scope: { tools: ['web'] },
+        });
+        assert.equal(partial.statusCode, 400);
+        assert.equal((await create({ name: 'Open', scope: { tools: ['web'] } })).statusCode, 400);
+        assert.deepEqual((await db.pool.query('SELECT * FROM crew_agents')).rows, before);
+      },
+    );
+
+    await t.test(
+      'the inbox apps are read from connected apps at creation and no other reader',
+      async () => {
+        await clear();
+        let connected = [{ slug: 'gmail', name: 'Gmail' }];
+        const lean = await createApp();
+        await registerCrew(lean, {
+          pool: db.pool,
+          ownerId,
+          connectedApps: async () => connected,
+          mcpServers: async () => {
+            throw new Error('The MCP reader must not run.');
+          },
+          skills: async () => {
+            throw new Error('The skills reader must not run.');
+          },
+        });
+        try {
+          const asked = (payload: unknown) =>
+            lean.inject({
+              method: 'POST',
+              url: '/api/crew/agents',
+              headers,
+              payload: payload as never,
+            });
+          const templates = await lean.inject({ url: '/api/crew/templates', headers });
+          assert.equal(templates.statusCode, 200);
+          connected = [
+            { slug: 'gmail', name: 'Gmail' },
+            { slug: 'outlook', name: 'Outlook' },
+          ];
+          const created = await asked({
+            template: 'inbox',
+            scope: { tools: ['apps'] },
+          });
+          assert.equal(created.statusCode, 201, created.body);
+          assert.deepEqual(created.json().agent.scope.apps, ['gmail', 'outlook']);
+          assert.deepEqual(created.json().agent.scope.tools, ['apps']);
+          assert.equal(created.json().agent.scope.skills, 'all');
+        } finally {
+          await lean.close();
+        }
+      },
+    );
+
+    await t.test('an update changes only the fields it names', async () => {
+      await clear();
+      const agent = (
+        await create({
+          name: 'Parallel',
+          role: 'Role',
+          persona: 'Persona',
+          voice: 'local:af_heart',
+          model: { connectionId: randomUUID(), modelId: 'm', effort: 'low' },
+        })
+      ).json().agent;
+      for (let round = 0; round < 8; round++) {
+        const replies = await Promise.all([
+          call('PATCH', `/api/crew/agents/${agent.id}`, { persona: `Persona ${round}` }),
+          call('PATCH', `/api/crew/agents/${agent.id}`, { role: `Role ${round}` }),
+          call('PATCH', `/api/crew/agents/${agent.id}`, { accent: round % 2 ? 'sky' : 'rose' }),
+        ]);
+        for (const reply of replies) assert.equal(reply.statusCode, 200);
+        const row = (await list()).agents[0];
+        assert.equal(row.persona, `Persona ${round}`);
+        assert.equal(row.role, `Role ${round}`);
+        assert.equal(row.accent, round % 2 ? 'sky' : 'rose');
+        assert.equal(row.voice, 'local:af_heart');
+        assert.equal(row.model.modelId, 'm');
+      }
+      const cleared = await call('PATCH', `/api/crew/agents/${agent.id}`, {
+        voice: null,
+        model: null,
+      });
+      assert.equal(cleared.statusCode, 200);
+      assert.equal(cleared.json().agent.voice, null);
+      assert.equal(cleared.json().agent.model, null);
+      assert.equal(cleared.json().agent.name, 'Parallel');
+    });
+
+    await t.test('limits count characters, and the largest valid body is accepted', async () => {
+      await clear();
+      const emoji = (count: number) => '\u{1F600}'.repeat(count);
+      const ids = (prefix: string) =>
+        Array.from({ length: 100 }, (_, i) => `${prefix}${i}`.padEnd(80, 'x'));
+      const largest = {
+        name: emoji(40),
+        role: emoji(120),
+        persona: emoji(4000),
+        scope: { apps: ids('a'), tools: 'all', skills: ids('s'), mcp: ids('m') },
+      };
+      assert.ok(Buffer.byteLength(JSON.stringify(largest)) > 32 * 1024);
+      const accepted = await create(largest);
+      assert.equal(accepted.statusCode, 201, accepted.body);
+      assert.equal([...accepted.json().agent.persona].length, 4000);
+      for (const [field, value] of [
+        ['name', emoji(41)],
+        ['role', emoji(121)],
+        ['persona', emoji(4001)],
+      ] as const) {
+        const refused = await create({ ...largest, name: 'Other', [field]: value });
+        assert.equal(refused.statusCode, 400, field);
+      }
+      assert.equal((await list()).agents.length, 1);
+    });
+
+    await t.test(
+      'the scope summary names skills and mcp and says nothing only when all are empty',
+      () => {
+        assert.notEqual(
+          summarizeScope({ apps: [], tools: [], skills: ['letters'], mcp: [] }),
+          'nothing',
+        );
+        assert.match(
+          summarizeScope({ apps: [], tools: [], skills: [], mcp: ['one', 'two'] }),
+          /2 MCP/,
+        );
+        assert.equal(summarizeScope({ apps: [], tools: [], skills: [], mcp: [] }), 'nothing');
+      },
+    );
+
+    await t.test('the crew page is a known app page and a known analytics route', () => {
+      const id = randomUUID();
+      assert.equal(appPagePath('/crew'), '/crew');
+      assert.equal(appPagePath(`/crew/${id}`), `/crew/${id}`);
+      assert.equal(appPagePath('/crew/a/b'), null);
+      assert.equal(analyticsRoute('/crew'), '/crew');
+      assert.equal(analyticsRoute(`/crew/${id}`), '/crew');
     });
   },
 );

@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import {
   accents,
+  characterCount,
   nameLimit,
   personaLimit,
   roleLimit,
@@ -227,28 +228,48 @@ export function CrewEditor({
   }
 
   function save() {
-    const fields = {
-      name,
-      role,
-      persona,
-      accent,
-      voice: voice || null,
-      model,
-      ...(primary ? {} : { scope }),
+    const current = { name, role, persona, accent, voice: voice || null, model };
+    const original = {
+      name: editing?.name ?? template?.name ?? '',
+      role: editing?.role ?? template?.role ?? '',
+      persona: editing?.persona ?? template?.persona ?? '',
+      accent: editing?.accent ?? template?.accent ?? 'teal',
+      voice: editing?.voice ?? null,
+      model: editing?.model ?? null,
     };
+    const fields: Record<string, unknown> = {};
+    for (const key of Object.keys(current) as Array<keyof typeof current>)
+      if (JSON.stringify(current[key]) !== JSON.stringify(original[key]))
+        fields[key] = current[key];
+    if (!primary) {
+      const base = editing?.scope ?? template?.scope ?? allScope;
+      const changedKeys = (Object.keys(scope) as Array<keyof CrewScope>).filter(
+        (key) => JSON.stringify(scope[key]) !== JSON.stringify(base[key]),
+      );
+      if (changedKeys.length)
+        fields.scope =
+          template && !editing
+            ? Object.fromEntries(changedKeys.map((key) => [key, scope[key]]))
+            : scope;
+    }
     return run(() =>
       editing
         ? api(`/api/crew/agents/${editing.id}`, { method: 'PATCH', body: JSON.stringify(fields) })
         : api('/api/crew/agents', {
             method: 'POST',
             body: JSON.stringify({
-              ...(template ? { template: template.id } : {}),
+              ...(template ? { template: template.id } : { name }),
               ...(primary ? { primary: true } : {}),
               ...fields,
             }),
           }),
     );
   }
+
+  const over =
+    characterCount(name) > nameLimit ||
+    characterCount(role) > roleLimit ||
+    characterCount(persona) > personaLimit;
 
   const title = editing
     ? `Edit ${editing.name}`
@@ -276,29 +297,19 @@ export function CrewEditor({
           }}
         >
           <Field label="Name">
-            <Input
-              value={name}
-              maxLength={nameLimit}
-              required
-              onChange={(event) => setName(event.target.value)}
-            />
+            <Input value={name} required onChange={(event) => setName(event.target.value)} />
           </Field>
           <Field label="Role">
-            <Input
-              value={role}
-              maxLength={roleLimit}
-              onChange={(event) => setRole(event.target.value)}
-            />
+            <Input value={role} onChange={(event) => setRole(event.target.value)} />
           </Field>
           <Field label="Persona">
             <textarea
               className="input"
               value={persona}
-              maxLength={personaLimit}
               onChange={(event) => setPersona(event.target.value)}
             />
             <span className="crew-count">
-              {persona.length} / {personaLimit}
+              {characterCount(persona)} / {personaLimit}
             </span>
           </Field>
           <Field label="Colour">
@@ -369,7 +380,7 @@ export function CrewEditor({
             )}
           </div>
           <div className="crew-panel-actions">
-            <Button type="submit" disabled={busy || !name.trim()}>
+            <Button type="submit" disabled={busy || over || !name.trim()}>
               {editing ? 'Save' : 'Create agent'}
             </Button>
             {editing && !primary && (

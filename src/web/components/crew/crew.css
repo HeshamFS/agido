@@ -261,6 +261,7 @@
   font-size: var(--text-control);
 }
 .crew-scope label {
+  min-width: 0;
   display: flex;
   align-items: flex-start;
   gap: 8px;
@@ -268,6 +269,10 @@
 }
 .crew-scope label[data-disabled='true'] {
   color: var(--muted-foreground);
+}
+.crew-scope span {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .crew-scope small {
   display: block;

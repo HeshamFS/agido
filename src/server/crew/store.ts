@@ -1,4 +1,5 @@
-import type { Pool } from 'pg';
+import type { Pool, PoolClient } from 'pg';
+import { transaction } from '../transaction.ts';
 import {
   primaryArchiveError,
   primaryScopeError,
@@ -79,6 +80,16 @@ function validateScope(scope: CrewScope, primary: boolean) {
   }
 }
 
+const scopeKeys = ['apps', 'tools', 'skills', 'mcp'] as const;
+
+function createScope(sent: Partial<CrewScope> | undefined, base: CrewScope | undefined): CrewScope {
+  if (base) return { ...base, ...sent };
+  if (!sent) return allScope;
+  if (scopeKeys.some((key) => sent[key] === undefined))
+    throw failure(400, 'Send all four scope dimensions: apps, tools, skills and mcp.');
+  return sent as CrewScope;
+}
+
 function translate(error: unknown, name: string): never {
   const database = error as { code?: string; constraint?: string };
   if (database.code === '23505') {
@@ -120,7 +131,7 @@ export function createCrewStore(pool: Pool, ownerId: string, readers: CrewReader
 
   async function resolvedTemplate(template: CrewTemplate): Promise<CrewTemplate> {
     if (template.id !== 'inbox') return template;
-    const connected = new Set((await options()).apps.map((app) => app.slug));
+    const connected = new Set((await readers.connectedApps(ownerId)).map((app) => app.slug));
     return {
       ...template,
       scope: {
@@ -166,7 +177,7 @@ export function createCrewStore(pool: Pool, ownerId: string, readers: CrewReader
       : undefined;
     const name = input.name ?? template?.name;
     if (!name) throw failure(400, 'Give the agent a name.');
-    const scope = input.scope ?? (primary ? allScope : (template?.scope ?? allScope));
+    const scope = createScope(input.scope, primary ? allScope : template?.scope);
     validateScope(scope, primary);
     try {
       const result = await pool.query<AgentRow>(
@@ -191,29 +202,31 @@ export function createCrewStore(pool: Pool, ownerId: string, readers: CrewReader
   }
 
   async function update(id: string, input: UpdateAgentInput): Promise<CrewAgent> {
-    const current = await find(id);
-    if (input.scope) validateScope(input.scope, current.is_primary);
-    const name = input.name ?? current.name;
-    const model = input.model === undefined ? current.model : input.model;
+    if (!uuid.test(id)) throw failure(404, 'This agent does not exist.');
+    const changes: Array<[string, unknown]> = [];
+    for (const key of ['name', 'role', 'persona', 'accent', 'voice'] as const)
+      if (input[key] !== undefined) changes.push([key, input[key]]);
+    if (input.model !== undefined)
+      changes.push(['model', input.model ? JSON.stringify(input.model) : null]);
+    if (input.scope !== undefined) changes.push(['scope', JSON.stringify(input.scope)]);
     try {
-      const result = await pool.query<AgentRow>(
-        `UPDATE crew_agents SET name=$3,role=$4,persona=$5,accent=$6,voice=$7,model=$8,scope=$9,updated_at=now()
-         WHERE owner_id=$1 AND id=$2 RETURNING ${columns}`,
-        [
-          ownerId,
-          id,
-          name,
-          input.role ?? current.role,
-          input.persona ?? current.persona,
-          input.accent ?? current.accent,
-          input.voice === undefined ? current.voice : input.voice,
-          model ? JSON.stringify(model) : null,
-          JSON.stringify(input.scope ?? current.scope),
-        ],
-      );
-      return view(result.rows[0]);
+      return await transaction(async (client: PoolClient) => {
+        const current = await client.query<AgentRow>(
+          `SELECT ${columns} FROM crew_agents WHERE owner_id=$1 AND id=$2 FOR UPDATE`,
+          [ownerId, id],
+        );
+        if (!current.rows[0]) throw failure(404, 'This agent does not exist.');
+        if (input.scope) validateScope(input.scope, current.rows[0].is_primary);
+        const assignments = changes.map(([column], index) => `${column}=$${index + 3}`);
+        const result = await client.query<AgentRow>(
+          `UPDATE crew_agents SET ${[...assignments, 'updated_at=now()'].join(',')}
+           WHERE owner_id=$1 AND id=$2 RETURNING ${columns}`,
+          [ownerId, id, ...changes.map(([, value]) => value)],
+        );
+        return view(result.rows[0]);
+      }, pool);
     } catch (error) {
-      translate(error, name);
+      translate(error, input.name ?? '');
     }
   }
 

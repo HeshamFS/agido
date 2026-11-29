@@ -81,16 +81,25 @@ export function isAllScope(scope: CrewScope) {
 
 export function summarizeScope(scope: CrewScope, appNames = new Map<string, string>()) {
   if (isAllScope(scope)) return 'all';
-  const apps =
+  const parts = [
     scope.apps === 'all'
       ? 'all apps'
-      : scope.apps.map((slug) => appNames.get(slug) ?? slug).join(', ');
-  const tools =
+      : scope.apps.map((slug) => appNames.get(slug) ?? slug).join(', '),
     scope.tools === 'all'
       ? 'all tools'
       : scope.tools
           .map((id) => toolGroups.find((group) => group.id === id)?.label.toLowerCase() ?? id)
-          .join(', ');
-  const parts = [apps, tools].filter(Boolean);
+          .join(', '),
+    scope.skills === 'all'
+      ? 'all skills'
+      : scope.skills.length
+        ? `${scope.skills.length} ${scope.skills.length === 1 ? 'skill' : 'skills'}`
+        : '',
+    scope.mcp === 'all'
+      ? 'all MCP servers'
+      : scope.mcp.length
+        ? `${scope.mcp.length} MCP ${scope.mcp.length === 1 ? 'server' : 'servers'}`
+        : '',
+  ].filter(Boolean);
   return parts.length ? parts.join('; ') : 'nothing';
 }

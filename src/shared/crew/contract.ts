@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { isSpeechVoiceId } from '../speech.ts';
+import { speechVoices } from '../speech.ts';
 import type { ModelSelection } from '../models.ts';
 import { toolGroupIds, type CrewScope } from './scope.ts';
 import { templateIds, type TemplateId } from './templates.ts';
@@ -36,12 +36,21 @@ const groups = z
   .transform((values) => [...new Set(values)]);
 const all = z.literal('all');
 
-export const scopeSchema = z.strictObject({
-  apps: z.union([all, identifiers]).default('all'),
-  tools: z.union([all, groups]).default('all'),
-  skills: z.union([all, identifiers]).default('all'),
-  mcp: z.union([all, identifiers]).default('all'),
-});
+const scopeShape = {
+  apps: z.union([all, identifiers]),
+  tools: z.union([all, groups]),
+  skills: z.union([all, identifiers]),
+  mcp: z.union([all, identifiers]),
+};
+
+export const scopeSchema = z.strictObject(scopeShape);
+export const partialScopeSchema = z.strictObject(scopeShape).partial();
+
+export function characterCount(value: string) {
+  return Array.from(value).length;
+}
+
+const within = (limit: number) => (value: string) => characterCount(value) <= limit;
 
 export const modelSchema = z.strictObject({
   connectionId: z.uuid(),
@@ -50,11 +59,17 @@ export const modelSchema = z.strictObject({
 });
 
 const fields = {
-  name: z.string().trim().min(1).max(nameLimit),
-  role: z.string().trim().max(roleLimit),
-  persona: z.string().max(personaLimit),
+  name: z.string().trim().min(1).refine(within(nameLimit), `Use at most ${nameLimit} characters.`),
+  role: z.string().trim().refine(within(roleLimit), `Use at most ${roleLimit} characters.`),
+  persona: z.string().refine(within(personaLimit), `Use at most ${personaLimit} characters.`),
   accent: z.enum(accents),
-  voice: z.string().refine(isSpeechVoiceId, 'Choose one of the listed voices.').nullable(),
+  voice: z
+    .string()
+    .refine(
+      (value) => speechVoices.some((voice) => voice.id === value),
+      'Choose one of the listed voices.',
+    )
+    .nullable(),
   model: modelSchema.nullable(),
   scope: scopeSchema,
 };
@@ -68,7 +83,7 @@ export const createAgentSchema = z.strictObject({
   accent: fields.accent.optional(),
   voice: fields.voice.optional(),
   model: fields.model.optional(),
-  scope: fields.scope.optional(),
+  scope: partialScopeSchema.optional(),
 });
 
 export const updateAgentSchema = z.strictObject({

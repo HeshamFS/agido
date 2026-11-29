@@ -8,7 +8,7 @@ export async function registerCrew(
   options: { pool: Pool; ownerId: string } & CrewReaders,
 ) {
   const store = createCrewStore(options.pool, options.ownerId, options);
-  const bodyLimit = 32 * 1024;
+  const bodyLimit = 256 * 1024;
   const identifier = (request: { params: unknown }) => (request.params as { id: string }).id;
   app.get('/api/crew', async () => store.list());
   app.get('/api/crew/templates', async () => store.listTemplates());
