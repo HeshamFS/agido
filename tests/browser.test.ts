@@ -9077,9 +9077,12 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
         const navigation = [...document.querySelectorAll('.settings-nav-item')].filter(item => item.getAttribute('aria-haspopup') !== 'dialog');
         assert.deepEqual(navigation.map(item => item.textContent), sectionLabels);
         assert.equal(document.querySelector('.settings-nav-item[aria-haspopup="dialog"]')?.textContent, 'About');
-        for (const item of navigation.slice(1)) await act(async () => item.click());
+        for (const item of navigation.slice(1, -1)) await act(async () => item.click());
         assert.deepEqual(settings(), ['general', 'notifications', 'models', 'voice', 'memory', 'computer', 'privacy']);
+        await act(async () => navigation.at(-2).click());
+        assert.equal(settings().length, 7);
         await act(async () => navigation.at(-1).click());
+        assert.equal(navigation.at(-1).getAttribute('aria-current'), 'location');
         assert.equal(settings().length, 7);
         const scroller = document.querySelector('.settings-scroll');
         Object.defineProperties(scroller, { scrollHeight: { value: 2000 }, clientHeight: { value: 400 } });
@@ -9104,6 +9107,14 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
           assert.equal(events('$pageview').at(-1).properties.route, '/settings');
           assert.equal(events('$pageview').at(-1).properties.$current_url, 'https://app.example/settings');
         }
+        window.history.replaceState(null, '', '/usage');
+        capturePageview('/usage');
+        const beforeBackup = events('$pageview').length;
+        window.history.replaceState(null, '', '/settings/backup');
+        capturePageview('/settings/backup');
+        assert.equal(events('$pageview').length, beforeBackup + 1);
+        assert.equal(events('$pageview').at(-1).properties.route, '/settings');
+        assert.equal(events('$pageview').at(-1).properties.$current_url, 'https://app.example/settings');
         window.history.replaceState(null, '', '/apps');
         await act(async () => root.render(createElement(Apps, { onAsk() {} })));
         await settle(() => document.querySelectorAll('[role="tab"]').length === 2);
