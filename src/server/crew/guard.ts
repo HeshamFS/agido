@@ -3,14 +3,17 @@ import { conversationsOf, visibleIn } from '../../shared/crew/visibility.ts';
 import { admitAgent } from './admission.ts';
 import { unboundTurnError } from './bindings.ts';
 
-export const agentMemoryActions = [
-  'memory_find',
-  'memory_read',
-  'memory_learn',
-  'history_search',
-] as const;
+const primaryOnlyActions: Array<[(action: string) => boolean, string]> = [
+  [(action) => action.startsWith('schedule_'), 'Schedules'],
+  [(action) => action === 'limits_update', 'Spending limits'],
+  [(action) => action === 'models_get' || action === 'model_select', 'Model settings'],
+  [(action) => action.startsWith('notification_preferences_'), 'Notification preferences'],
+  [(action) => action === 'memory_control' || action === 'memory_forget', 'Memory controls'],
+];
 
-const agentManageActions = new Set<string>(agentMemoryActions);
+export function primaryOnlyGroup(action: string) {
+  return primaryOnlyActions.find(([matches]) => matches(action))?.[1];
+}
 
 export function createCrewGuard(pool: Pool, ownerId: string) {
   async function boundAgent(turnId: string) {
@@ -43,8 +46,8 @@ export function createCrewGuard(pool: Pool, ownerId: string) {
   return {
     async manage(turn: { turnId: string }, action: string) {
       const name = await boundAgent(turn.turnId);
-      if (name && !agentManageActions.has(action) && !action.startsWith('skill_'))
-        throw refusal(name, 'Schedules and settings', action);
+      const group = primaryOnlyGroup(action);
+      if (name && group) throw refusal(name, group, action);
     },
     async integration(turn: { turnId: string }, action: string) {
       if (!action.startsWith('COMPUTER_') && !action.startsWith('LOCAL_FILES_')) {
