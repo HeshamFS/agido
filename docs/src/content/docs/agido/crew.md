@@ -42,29 +42,29 @@ Each agent has these settings:
 
 A scope can only remove options. It never lets an agent skip an approval: everything an agent does inside its scope still needs your words, a rule, a schedule instruction or your yes, as in the main chat. Each of the four parts is either **All** or a list you tick:
 
-- **Apps**: the connected accounts the agent may use, such as Gmail but not Outlook. Apps share one apps tool, and each action is checked by the app it belongs to.
+- **Apps**: the connected accounts the agent may use, such as Gmail but not Outlook. Apps share one apps tool, and each action is checked by the app and account it belongs to. When the agent lists or searches apps it sees only the apps in its scope, and a tool search must name one of its accounts.
 - **Tool groups**: what kind of work the agent may do (below).
 - **Skills**: the built-in guides and the procedures learned from your tasks that the agent may read. The few core guides every agent needs are always available.
-- **MCP servers**: the connected MCP servers whose tools the agent may call.
+- **MCP servers**: the connected MCP servers whose tools the agent may call. Agido does not even load the tool lists of the other servers for its turns.
 
-| Tool group               | Lets the agent                                                                                                  |
-| ------------------------ | --------------------------------------------------------------------------------------------------------------- |
-| Web                      | Search the web and read public pages, and watch a public page for changes                                       |
-| Browser                  | Use its own browser tab                                                                                         |
-| Sign-in                  | Sign in to sites with your saved logins                                                                         |
-| Payments                 | Pay with a saved card, which always asks you first                                                              |
-| Apps                     | Use the connected apps in its scope and connect the apps in its scope                                           |
-| Workspace                | Run code, make files and audio in the shared workspace, share files with you, and watch a workspace file        |
-| Memory                   | Read memory and past messages, and save what you tell it                                                        |
-| Helpers                  | Start short helpers for research in parallel; a helper has its agent's scope                                    |
-| Schedules and settings   | Make and change schedules, limits, models, settings, notification preferences and memory controls; primary only |
-| Computer and local files | Use your own computer and files in the desktop app; primary only                                                |
+| Tool group               | Lets the agent                                                                                                                                                                |
+| ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Web                      | Search the web and read public pages, and watch a public page for changes                                                                                                     |
+| Browser                  | Use its own browser tab                                                                                                                                                       |
+| Sign-in                  | Sign in to sites with your saved logins                                                                                                                                       |
+| Payments                 | Pay with a saved card, which always asks you first                                                                                                                            |
+| Apps                     | Use the connected apps in its scope and connect the apps in its scope                                                                                                         |
+| Workspace                | Run code, make files and audio in the shared workspace, share files with you (also as links in a reply), and watch a workspace file                                           |
+| Memory                   | Read memory and past messages, and save what you tell it                                                                                                                      |
+| Helpers                  | Start short helpers for research in parallel; a helper has its agent's scope                                                                                                  |
+| Schedules and settings   | Make and change schedules, limits, models, settings, notification preferences and memory controls; primary only. Any agent can still choose a model for a new task of its own |
+| Computer and local files | Use your own computer and files in the desktop app; primary only                                                                                                              |
 
 Every agent can always message you, ask you a question, react to a message and work with its own tasks.
 
 An agent is not offered anything outside its scope, so it usually tells you it cannot do something and suggests an agent that can. If it tries anyway, the action is refused before anything runs, with a message such as "This needs the browser, which is outside Inbox's scope. Nothing was opened or sent." The same happens for an app ("This needs Outlook, ...") or a skill. **Schedules and settings** and **Computer and local files** belong to the primary agent only, and no other agent is offered or allowed them. Schedules and settings also covers memory controls, notification preferences and prepared proactive work. Other agents can use only the Nod actions they need to chat: finding, reading and learning memory, searching history, skills, checking channels and usage, and bug reports; any other Nod action is refused.
 
-Work that runs later is checked again against the agent's scope at that moment. If you remove Gmail from Inbox while a Gmail send waits for your approval, approving it later sends nothing, and the card shows "Gmail is no longer in Inbox's scope. Nothing was sent." A task cannot set a web-page check without **Web** or a workspace-file check without **Workspace**, and a check set earlier stops running once its group leaves the scope. A change to a scope also applies to the agent's next reply and to work that was already waiting in its queue.
+Work that runs later is checked again against the agent's scope at that moment. If you remove Gmail from Inbox while a Gmail send waits for your approval, approving it later sends nothing, and the card shows "Gmail is no longer in Inbox's scope. Nothing was sent." A task cannot set a web-page check without **Web** or a workspace-file check without **Workspace**, and a check set earlier stops running once its group leaves the scope. A change to a scope also applies to the agent's next reply, to work that was already waiting in its queue, and to the next step of a reply that is running, including its helpers and a payment code you type later. Saving a narrower scope waits until the agent's actions already under way have finished, so no action starts under the old scope after you save. A scope that cannot be read is treated as allowing nothing.
 
 An archived agent's work, and work in places that cannot show an approval card, never creates one: it is refused with "This needs your approval: ask in Writer's own chat."
 
