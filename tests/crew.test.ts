@@ -906,6 +906,8 @@ async function turnBindingCases(
       'INSERT INTO crew_sessions(session_id,owner_id,agent_id,kind) VALUES($1,$2,$3,$4)',
       [id, ownerId, agentId, kind],
     );
+    if (kind === 'chat' && agentId)
+      await pool.query('UPDATE crew_agents SET session_id=$2 WHERE id=$1', [agentId, id]);
     return id;
   };
   let executed = 0;
@@ -2389,7 +2391,9 @@ async function agentChatCases(
   const { createTasks } = await import('../src/server/tasks.ts');
   const { createCrewGuard } = await import('../src/server/crew/guard.ts');
   const { personaLine } = await import('../src/runtime/crew/index.ts');
-  const { restrictedChatError } = await import('../src/server/crew/admission.ts');
+  const { restrictedChatError, staleChatError } = await import('../src/server/crew/admission.ts');
+  const { unboundTurnError } = await import('../src/server/crew/bindings.ts');
+  const { events } = await import('../src/server/events.ts');
   const { primaryControlsError } = await import('../src/server/crew/chats.ts');
   const thread = await import('../src/server/thread.ts');
   const { ownerId, port } = await import('../src/server/config.ts');
@@ -2513,6 +2517,12 @@ async function agentChatCases(
     { channels: false },
   );
   t.after(() => application.app.close());
+  const contexts = new Map<string, RuntimeContext>();
+  const runtimeTurn = application.runtime.runTurn.bind(application.runtime);
+  application.runtime.runTurn = async (context) => {
+    contexts.set(context.turnId, context);
+    return runtimeTurn(context);
+  };
   const request = async (method: 'GET' | 'POST' | 'PATCH', url: string, payload?: unknown) =>
     (await application.app.inject({
       method,
@@ -2763,7 +2773,45 @@ async function agentChatCases(
           [hunting.json().turnId as string, jobChat],
         ]);
         for (const id of conversations.keys()) await finished(id);
+        const unknown = randomUUID();
+        const before = clients.map((wire) => wire.length);
+        events.emit('event', {
+          type: 'delta',
+          ownerId,
+          channel: 'web',
+          threadId: (await thread.activeThread()).id,
+          turnId: unknown,
+          text: 'Synthetic unknown text',
+          streamId: 'synthetic-unknown-stream',
+        });
+        events.emit('event', {
+          type: 'activity',
+          ownerId,
+          items: [
+            {
+              turnId: unknown,
+              taskId: null,
+              title: null,
+              step: null,
+              site: null,
+              since: new Date().toISOString(),
+              doing: 'model',
+              quietSince: new Date().toISOString(),
+            },
+          ],
+        });
         await delay(200);
+        for (const [index, wire] of clients.entries()) {
+          const after = wire.slice(before[index]);
+          assert.ok(!JSON.stringify(after).includes('Synthetic unknown text'));
+          assert.ok(after.some((event) => event.type === 'refresh'));
+          const unknownItems = after
+            .filter((event) => event.type === 'activity')
+            .flatMap((event) => event.items as Array<Record<string, any>>)
+            .filter((item) => item.turnId === unknown);
+          assert.ok(unknownItems.length > 0);
+          for (const item of unknownItems) assert.deepEqual(item.conversations, []);
+        }
         for (const wire of clients) {
           const deltas = wire.filter(
             (event) => event.type === 'delta' && conversations.has(event.turnId),
@@ -2960,7 +3008,7 @@ async function agentChatCases(
     assert.ok(!results.list!.text.includes(jobTask.task.id));
     for (const key of ['reply', 'stop', 'stopAll'])
       assert.ok(results[key]!.error, `${key} was refused`);
-    assert.match(results.reply!.error!, /only its own tasks/);
+    assert.match(results.reply!.error!, /only on its own tasks/);
     assert.deepEqual(await taskOf(jobTask.child.session_id), before);
     assert.equal(
       (
@@ -3015,6 +3063,241 @@ async function agentChatCases(
     assert.ok(!worked.update?.error, JSON.stringify(worked));
     assert.ok(!worked.finish?.error, JSON.stringify(worked));
     assert.equal((await taskOf(writerTask.child.session_id)).state, 'done');
+  });
+
+  await t.test('each chat lists only the tasks of its own conversation', async () => {
+    const listed = async (url: string) =>
+      ((await request('GET', url)).json().tasks as Array<{ id: string }>).map((task) => task.id);
+    const main = await listed('/api/state');
+    assert.ok(!main.includes(writerTask.task.id));
+    assert.ok(!main.includes(jobTask.task.id));
+    const writing = await listed(`/api/state?agentId=${writer}`);
+    assert.ok(writing.includes(writerTask.task.id));
+    assert.ok(!writing.includes(jobTask.task.id));
+    assert.deepEqual(await listed(`/api/state?agentId=${jobHunter}`), [jobTask.task.id]);
+  });
+
+  await t.test('another agent’s task cannot be updated or finished', async () => {
+    const before = await taskOf(jobTask.child.session_id);
+    const results: Record<string, { text: string; error?: string }> = {};
+    behaviours.set('Synthetic foreign task edits', async (entry) => {
+      results[`${entry.place}-update`] = await tool(entry, 'task', {
+        action: 'update',
+        id: jobTask.task.id,
+        now: 'Hijacked',
+      });
+      results[`${entry.place}-finish`] = await tool(entry, 'task', {
+        action: 'finish',
+        id: jobTask.task.id,
+        status: 'done',
+        result: 'Hijacked.',
+      });
+    });
+    const asked = await send('Synthetic foreign task edits', writer);
+    await finished(asked.json().turnId);
+    const own = await send('Synthetic foreign task edits from the task', writer, {
+      replyToMessageId: writerTask.task.message_id,
+    });
+    await finished(own.json().turnId);
+    for (const key of ['chat-update', 'chat-finish', 'task-update', 'task-finish'])
+      assert.ok(results[key]?.error, `${key} was refused`);
+    assert.deepEqual(await taskOf(jobTask.child.session_id), before);
+  });
+
+  await t.test('an unbound turn cannot use the task tool after activation', async () => {
+    const threadId = (await thread.activeThread()).id;
+    const unbound = randomUUID();
+    await pool.query(
+      `INSERT INTO turns(id,owner_id,thread_id,session_id,source,prompt,status,channel,started_at)
+       VALUES($1,$2,$3,$3,'user','Synthetic unbound task call','running','web',now())`,
+      [unbound, ownerId, threadId],
+    );
+    await assert.rejects(
+      createTasks({ pool, ownerId }).execute(
+        { threadId, turnId: unbound },
+        { action: 'list' },
+        null,
+      ),
+      (error: Error) => error.message === unboundTurnError,
+    );
+    await pool.query("UPDATE turns SET status='cancelled' WHERE id=$1", [unbound]);
+  });
+
+  await t.test('a card of another conversation cannot be selected', async () => {
+    const pending = await seedWaiting(inbox, 'pick the synthetic option');
+    const card = randomUUID();
+    const threadId = (await thread.activeThread()).id;
+    await pool.query(
+      `INSERT INTO card_interactions(id,owner_id,thread_id,message_id,turn_id,session_id,options,status)
+       VALUES($1,$2,$3,$4,$5,$6,'[{"id":"a","label":"A"}]','open')`,
+      [card, ownerId, threadId, pending.card, pending.turnId, (await sessionOf(inbox))!],
+    );
+    for (const extra of [{ agentId: writer }, {}]) {
+      const selected = await request('POST', `/api/interactions/${card}/select`, {
+        optionIds: ['a'],
+        ...extra,
+      });
+      assert.equal(selected.statusCode, 404, selected.body);
+      assert.ok(!selected.body.includes('alreadySelected'));
+    }
+    assert.deepEqual(
+      (
+        await pool.query('SELECT status,selected_option_ids FROM card_interactions WHERE id=$1', [
+          card,
+        ])
+      ).rows[0],
+      { status: 'open', selected_option_ids: null },
+    );
+    await pool.query("UPDATE approvals SET status='expired' WHERE id=$1", [pending.approval]);
+    await pool.query("UPDATE turns SET status='cancelled' WHERE id=$1", [pending.turnId]);
+  });
+
+  await t.test('a security code typed in another chat never reaches a payment', async () => {
+    const threadId = (await thread.activeThread()).id;
+    const inboxChat = (await sessionOf(inbox))!;
+    const waiting = randomUUID();
+    await pool.query(
+      `INSERT INTO turns(id,owner_id,thread_id,session_id,source,prompt,status,waiting_reason,channel,started_at)
+       VALUES($1,$2,$3,$4,'user','Synthetic checkout','waiting','credentials','web',now())`,
+      [waiting, ownerId, threadId, inboxChat],
+    );
+    await pool.query(
+      "INSERT INTO crew_turns(turn_id,owner_id,agent_id,place,conversation_id) VALUES($1,$2,$3,'chat',$4)",
+      [waiting, ownerId, inbox, inboxChat],
+    );
+    const payment = randomUUID();
+    await pool.query(
+      `INSERT INTO vault_payments(id,owner_id,thread_id,turn_id,origin,amount_minor,currency,card_id,fields,document,destinations)
+       VALUES($1,$2,$3,$4,'https://shop.example',1200,'EUR','synthetic-card','{}','','[]')`,
+      [payment, ownerId, threadId, waiting],
+    );
+    const pendingIn = async (agentId: string) =>
+      (
+        (await request('GET', `/api/state?agentId=${agentId}`)).json()
+          .verificationRequests as Array<{
+          id: string;
+        }>
+      ).map((item) => item.id);
+    assert.deepEqual(await pendingIn(inbox), [payment]);
+    assert.deepEqual(await pendingIn(writer), []);
+    const typed = await send('123', writer);
+    assert.equal(typed.statusCode, 409, typed.body);
+    assert.match(typed.body, /another chat/);
+    assert.equal(
+      (
+        await pool.query(
+          'SELECT count(*)::int AS n FROM chat_verification_submissions WHERE request_id=$1',
+          [payment],
+        )
+      ).rows[0].n,
+      0,
+    );
+    assert.equal(
+      (await pool.query('SELECT status FROM vault_payments WHERE id=$1', [payment])).rows[0].status,
+      'pending',
+    );
+    await pool.query("UPDATE vault_payments SET status='cancelled' WHERE id=$1", [payment]);
+    await pool.query("UPDATE turns SET status='cancelled' WHERE id=$1", [waiting]);
+  });
+
+  await t.test('the production dispatchers refuse primary-only actions for agents', async () => {
+    behaviours.set('Synthetic dispatcher hold', held);
+    const writing = await send('Synthetic dispatcher hold for Writer', writer);
+    const main = await send('Synthetic dispatcher hold for the primary');
+    await running(writing.json().turnId);
+    await running(main.json().turnId);
+    const writerContext = contexts.get(writing.json().turnId)!;
+    const primaryContext = contexts.get(main.json().turnId)!;
+    const counts = async () =>
+      (
+        await pool.query(
+          'SELECT (SELECT count(*)::int FROM schedules) AS schedules,(SELECT count(*)::int FROM approvals) AS approvals',
+        )
+      ).rows[0];
+    const before = await counts();
+    for (const action of [
+      'schedule_create',
+      'limits_update',
+      'notification_preferences_update',
+      'memory_control',
+      'memory_forget',
+    ])
+      await assert.rejects(
+        writerContext.manage(action, { title: 'Synthetic', monthlyUsd: 5 }),
+        /primary agent only/,
+        action,
+      );
+    for (const action of ['COMPUTER_SCREENSHOT', 'LOCAL_FILES_READ'])
+      await assert.rejects(
+        writerContext.integration(action, { path: '/tmp/synthetic' }, writerContext.signal),
+        /primary agent only/,
+        action,
+      );
+    await writerContext.manage('skill_overlays', { name: 'connected-apps' });
+    await assert.rejects(
+      writerContext.manage('skill_read', { name: 'synthetic-missing-skill' }),
+      (error: Error) => !/primary agent only/.test(error.message),
+    );
+    await assert.rejects(
+      primaryContext.integration('COMPUTER_SCREENSHOT', {}, primaryContext.signal),
+      (error: Error) => !/primary agent only/.test(error.message),
+    );
+    assert.deepEqual(await counts(), before);
+    gate(writing.json().turnId).release();
+    gate(main.json().turnId).release();
+    await finished(writing.json().turnId);
+    await finished(main.json().turnId);
+  });
+
+  await t.test('a send resolved before Start fresh is refused after it', async () => {
+    const oldChat = (await sessionOf(writer))!;
+    const freshChat = randomUUID();
+    const inOldChat = async () =>
+      (
+        await pool.query(
+          'SELECT count(*)::int AS n FROM crew_turns WHERE owner_id=$1 AND conversation_id=$2',
+          [ownerId, oldChat],
+        )
+      ).rows[0].n as number;
+    const oldCount = await inOldChat();
+    const { lockKey } = await import('../src/server/locks.ts');
+    const holder = await pool.connect();
+    try {
+      await holder.query('BEGIN');
+      await lockKey(holder, `thread:${ownerId}`);
+      const sent = send('Synthetic stale send', writer);
+      await until(
+        async () =>
+          (
+            await pool.query(
+              "SELECT 1 FROM pg_stat_activity WHERE wait_event_type='Lock' AND query LIKE '%nod_locks%'",
+            )
+          ).rowCount,
+        (count) => Boolean(count),
+        'the send to wait for the thread lock',
+      );
+      await holder.query(
+        "INSERT INTO crew_sessions(session_id,owner_id,agent_id,kind) VALUES($1,$2,$3,'chat')",
+        [freshChat, ownerId, writer],
+      );
+      await holder.query('UPDATE crew_agents SET session_id=$2 WHERE id=$1', [writer, freshChat]);
+      await holder.query('COMMIT');
+      const refused = await sent;
+      assert.equal(refused.statusCode, 409, refused.body);
+      assert.equal(refused.json().error ?? refused.json().message, staleChatError);
+    } finally {
+      holder.release();
+      await pool.query('UPDATE crew_agents SET session_id=$2 WHERE id=$1', [writer, oldChat]);
+    }
+    assert.equal(
+      (
+        await pool.query(
+          "SELECT count(*)::int AS n FROM messages WHERE text='Synthetic stale send'",
+        )
+      ).rows[0].n,
+      0,
+    );
+    assert.equal(await inOldChat(), oldCount);
   });
 
   await t.test('the primary keeps the main chat, its persona and its controls', async () => {
@@ -3201,6 +3484,10 @@ async function agentChatCases(
     const newChat = (await sessionOf(writer))!;
     assert.notEqual(newChat, oldChat);
     assert.equal(reset.json().conversationId, newChat);
+    const freshTasks = (
+      (await request('GET', `/api/state?agentId=${writer}`)).json().tasks as Array<{ id: string }>
+    ).map((task) => task.id);
+    for (const task of [dormant, asking, writerTask]) assert.ok(!freshTasks.includes(task.task.id));
     assert.equal((await approvalStatus(taskApproval)).status, 'expired');
     assert.equal((await approvalStatus(chatApproval.approval)).status, 'expired');
     for (const task of [dormant, asking]) {
@@ -3278,6 +3565,48 @@ async function agentChatCases(
     assert.ok(retry?.error, JSON.stringify(retry));
     assert.equal((await taskOf(task.child.session_id)).state, 'cancelled');
     assert.equal(await queuedIn(task.child.session_id), 0);
+  });
+
+  await t.test('an archived agent’s inferred or queued work never runs', async () => {
+    const { transaction } = await import('../src/server/transaction.ts');
+    const archivist = await create({ name: 'Archivist', role: 'Synthetic role' });
+    const chat = (await request('GET', `/api/state?agentId=${archivist}`)).json()
+      .conversationId as string;
+    const threadId = (await thread.activeThread()).id;
+    const seed = async (status: string, prompt: string) => {
+      const id = randomUUID();
+      await pool.query(
+        `INSERT INTO turns(id,owner_id,thread_id,session_id,source,prompt,status,waiting_reason,channel,created_at)
+         VALUES($1,$2,$3,$4,'user',$5,$6,CASE WHEN $6='waiting' THEN 'question' END,'web',now())`,
+        [id, ownerId, threadId, chat, prompt, status],
+      );
+      await pool.query(
+        "INSERT INTO crew_turns(turn_id,owner_id,agent_id,place,conversation_id) VALUES($1,$2,$3,'chat',$4)",
+        [id, ownerId, archivist, chat],
+      );
+      return id;
+    };
+    const waiting = await seed('waiting', 'Synthetic archived question');
+    await pool.query('UPDATE crew_agents SET archived_at=now() WHERE id=$1', [archivist]);
+    await assert.rejects(
+      thread.enqueueTurn('Synthetic inferred resume', {
+        source: 'resume',
+        sessionId: chat,
+        parentTurnId: waiting,
+      }),
+      (error: { statusCode?: number }) => error.statusCode === 409,
+    );
+    assert.equal(
+      (await pool.query("SELECT 1 FROM turns WHERE prompt='Synthetic inferred resume'")).rowCount,
+      0,
+    );
+    const queued = await seed('queued', 'Synthetic archived queued work');
+    await transaction((client) => thread.wakeThreadAt(client, new Date()), pool);
+    const stopped = await finished(queued, 'the archived agent’s queued turn');
+    assert.equal(stopped.status, 'failed');
+    assert.match(stopped.error ?? '', /Archivist is archived/);
+    assert.ok(!opened.some((entry) => entry.turnId === queued));
+    await pool.query("UPDATE turns SET status='cancelled' WHERE id=$1", [waiting]);
   });
 
   await t.test('the quiesce script closes agent tasks and retires their checks', async () => {

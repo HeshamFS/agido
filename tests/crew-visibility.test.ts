@@ -3,7 +3,10 @@ import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import type { Activity } from '../src/shared/contracts.ts';
 import { conversationsOf, visibleIn } from '../src/shared/crew/visibility.ts';
-import { activityIn } from '../src/web/lib/crew-chat.ts';
+import { activityIn, conversationStream } from '../src/web/lib/crew-chat.ts';
+import { initialStreamState, streamReducer } from '../src/web/lib/streams.ts';
+import { createCrewRuntime } from '../src/server/crew/runtime.ts';
+import type { Pool } from 'pg';
 
 test('live events show only in the conversation their turn is bound to', () => {
   const thread = randomUUID();
@@ -45,12 +48,53 @@ test('live events show only in the conversation their turn is bound to', () => {
     item('unannotated'),
   ];
   assert.deepEqual(
-    activityIn(items, writer, thread).map((entry) => entry.turnId),
+    activityIn(items, writer).map((entry) => entry.turnId),
     ['writer'],
   );
   assert.deepEqual(
-    activityIn(items, thread, thread).map((entry) => entry.turnId),
-    ['main', 'unannotated'],
+    activityIn(items, thread).map((entry) => entry.turnId),
+    ['main'],
   );
-  assert.deepEqual(activityIn(items, writerFresh, thread), []);
+  assert.deepEqual(activityIn(items, writerFresh), []);
+});
+
+test('a fresh agent conversation keeps no buffered text from the retired one', () => {
+  const thread = randomUUID();
+  const agent = randomUUID();
+  const retired = randomUUID();
+  const fresh = randomUUID();
+  let state = streamReducer(initialStreamState, {
+    type: 'thread',
+    threadId: conversationStream(thread, agent, retired),
+  });
+  state = streamReducer(state, {
+    type: 'delta',
+    threadId: conversationStream(thread, agent, retired),
+    turnId: randomUUID(),
+    text: 'Synthetic retired text',
+    streamId: 'synthetic-stream',
+  });
+  assert.equal(Object.keys(state.active).length, 1);
+  state = streamReducer(state, {
+    type: 'persisted',
+    threadId: conversationStream(thread, agent, fresh),
+    streamIds: [],
+  });
+  assert.deepEqual(state.active, {});
+  assert.equal(conversationStream(thread, undefined, thread), thread);
+});
+
+test('recalled messages are dropped when the turn has no source message', async () => {
+  const runtime = createCrewRuntime(
+    {
+      query: async () => {
+        throw new Error('No query is expected.');
+      },
+    } as unknown as Pool,
+    'synthetic-owner',
+  );
+  assert.deepEqual(
+    await runtime.relatedIn(null, [{ id: randomUUID(), role: 'user', text: 'Synthetic' }]),
+    [],
+  );
 });

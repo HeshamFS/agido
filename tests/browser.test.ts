@@ -8881,7 +8881,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
       };
       const activity = {
         turnId: 'synthetic-turn', taskId: null, title: null, step: null, site: null,
-        since: '2026-10-26T12:00:00Z',
+        since: '2026-10-26T12:00:00Z', conversations: ['synthetic-thread'],
       };
       try {
         await render({ requestedMessage: { id: 'synthetic-send', text: 'Synthetic request' },
