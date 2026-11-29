@@ -14,6 +14,7 @@ This repository is a modified version of [Nod](https://github.com/n8n-io/nod) by
 - `src/web/components/account-menu.tsx`: added the Backup settings tab.
 - `src/web/main.tsx`: loads the stylesheets of the About, Backup and Crew components with the other global styles.
 - `tests/browser.test.ts`: the Settings analytics case expects the Backup section and the About entry.
+- `tests/channel-delivery.test.ts`, `tests/channels.test.ts`: the hand-made test databases also create the crew tables, which turn claims and pending answer choices read.
 - `src/shared/app-pages.json`: registered the Settings > Backup page and the Crew page.
 - `src/web/lib/analytics-privacy.ts`: the Backup settings page reports as Settings in analytics, and `/crew` and `/crew/<id>` report as the Crew page.
 - `src/server/db.ts`: one call at the end of `initializeDatabase()` creates the crew tables.
