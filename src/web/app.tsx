@@ -288,7 +288,7 @@ function Workspace({
               <Apps key={session.user!.id} configuration={state?.configuration} onAsk={askInChat} />
             )}
             {path === '/channels' && <Channels />}
-            {path === '/crew' && <Crew />}
+            {path === '/crew' && <Crew primaryUnread={unread.count} />}
             {path.startsWith('/crew/') && (
               <AgentChat key={path} id={path.slice('/crew/'.length)} ownerId={session.user!.id} />
             )}

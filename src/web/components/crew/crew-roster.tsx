@@ -1,8 +1,17 @@
 import type { CrewResponse } from '../../../shared/crew/contract';
 import { usePageData } from '../../hooks/use-page-data';
 import { CrewAvatar } from './crew-card';
+import { StatusBadge } from './crew-status';
 
-export function CrewRoster({ path, onNavigate }: { path: string; onNavigate(path: string): void }) {
+export function CrewRoster({
+  path,
+  onNavigate,
+  primaryUnread = 0,
+}: {
+  path: string;
+  onNavigate(path: string): void;
+  primaryUnread?: number;
+}) {
   const { data } = usePageData<CrewResponse>('/api/crew');
   if (!data?.agents.length) return null;
   const entries = [
@@ -39,6 +48,11 @@ export function CrewRoster({ path, onNavigate }: { path: string; onNavigate(path
             >
               <CrewAvatar agent={agent} />
               <span className="crew-roster-name">{agent.name}</span>
+              <StatusBadge
+                compact
+                status={agent.isPrimary ? data.primaryStatus : data.status[agent.id]}
+                unread={agent.isPrimary ? primaryUnread : undefined}
+              />
             </a>
           </li>
         ))}

@@ -6,6 +6,7 @@ import type {
 } from '../../../shared/crew/contract';
 import type { CrewTemplate } from '../../../shared/crew/templates';
 import { CrewAvatar, CrewCard, PrimaryPlaceholder } from '../../components/crew/crew-card';
+import { CostLine } from '../../components/crew/crew-status';
 import { CrewEditor, type EditorTarget } from '../../components/crew/crew-editor';
 import { PageTitle } from '../../components/page-title';
 import {
@@ -22,7 +23,7 @@ import { usePageData } from '../../hooks/use-page-data';
 import { api, errorMessage } from '../../lib/api';
 import '../../components/crew/crew.css';
 
-export function Crew() {
+export function Crew({ primaryUnread = 0 }: { primaryUnread?: number }) {
   const crew = usePageData<CrewResponse>('/api/crew');
   const templates = usePageData<CrewTemplatesResponse>('/api/crew/templates');
   const options = usePageData<CrewOptionsResponse>('/api/crew/options');
@@ -88,6 +89,8 @@ export function Crew() {
             {data.primary ? (
               <CrewCard
                 agent={data.primary}
+                status={data.primaryStatus}
+                unread={primaryUnread}
                 models={models.data}
                 appNames={appNames}
                 onEdit={() => setEditor({ kind: 'edit', agent: data.primary! })}
@@ -95,6 +98,8 @@ export function Crew() {
             ) : (
               <PrimaryPlaceholder
                 disabled={!orchestrator}
+                status={data.primaryStatus}
+                unread={primaryUnread}
                 onName={() => setEditor({ kind: 'create', template: orchestrator, primary: true })}
               />
             )}
@@ -102,12 +107,16 @@ export function Crew() {
               <CrewCard
                 key={agent.id}
                 agent={agent}
+                status={data.status[agent.id]}
                 models={models.data}
                 appNames={appNames}
                 onEdit={() => setEditor({ kind: 'edit', agent })}
               />
             ))}
           </div>
+          <p className="crew-untied">
+            <CostLine prefix="Not tied to an agent this month" cost={data.untied} />
+          </p>
           {data.archived.length > 0 && (
             <>
               <h2 className="crew-section-title">Archived</h2>
@@ -116,6 +125,7 @@ export function Crew() {
                   <CrewCard
                     key={agent.id}
                     agent={agent}
+                    status={data.status[agent.id]}
                     models={models.data}
                     appNames={appNames}
                     busy={busy}

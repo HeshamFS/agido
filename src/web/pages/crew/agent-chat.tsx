@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import type { CrewAgent, CrewOptionsResponse, CrewResponse } from '../../../shared/crew/contract';
 import { CrewAvatar } from '../../components/crew/crew-card';
 import { CrewEditor } from '../../components/crew/crew-editor';
+import { StatusBadge } from '../../components/crew/crew-status';
 import { ChatSkeleton } from '../../components/startup';
 import {
   Button,
@@ -73,6 +74,7 @@ export function AgentChat({ id, ownerId }: { id: string; ownerId: string }) {
           <h1>{agent.name}</h1>
           {agent.role && <p>{agent.role}</p>}
         </div>
+        {!archived && <StatusBadge status={data?.status[agent.id]} />}
         <div className="agent-chat-actions">
           {!archived && (
             <>
@@ -111,6 +113,7 @@ export function AgentChat({ id, ownerId }: { id: string; ownerId: string }) {
         agent={agent}
         readOnly={archived}
         onRefresh={(refresh) => setRefreshChat(() => refresh)}
+        onSeen={() => crew.refresh()}
       />
       <Dialog open={confirming} onOpenChange={setConfirming}>
         <DialogContent>
@@ -149,11 +152,13 @@ function AgentConversation({
   agent,
   readOnly,
   onRefresh,
+  onSeen,
 }: {
   ownerId: string;
   agent: CrewAgent;
   readOnly: boolean;
   onRefresh(refresh: () => Promise<void>): void;
+  onSeen(): void;
 }) {
   const { state, streams, error, connected, refresh, conversationId } = useAppState(
     ownerId,
@@ -162,6 +167,19 @@ function AgentConversation({
   const [actions, setActions] = useState<HTMLDivElement | null>(null);
   const chatAgent = useMemo(() => ({ id: agent.id, name: agent.name }), [agent.id, agent.name]);
   useEffect(() => onRefresh(refresh), [refresh]);
+  const latest = state?.messages.at(-1)?.id;
+  useEffect(() => {
+    if (!state) return;
+    const mark = () => {
+      if (document.visibilityState !== 'visible') return;
+      void post('/api/crew/seen', { targetId: agent.id })
+        .then(onSeen)
+        .catch(() => {});
+    };
+    mark();
+    document.addEventListener('visibilitychange', mark);
+    return () => document.removeEventListener('visibilitychange', mark);
+  }, [agent.id, latest, state === null]);
   return (
     <div className="chat-route agent-chat-route">
       <div className="agent-chat-tools" ref={setActions} />

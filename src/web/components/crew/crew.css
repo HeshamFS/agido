@@ -427,3 +427,64 @@
     font-size: 14px;
   }
 }
+.crew-status {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: var(--radius-full);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+}
+.crew-status[data-state='needs_you'] {
+  background: var(--warning-soft);
+  color: var(--warning);
+  box-shadow: inset 0 0 0 1px var(--warning);
+}
+.crew-status[data-state='working'] {
+  background: var(--success-soft);
+  color: var(--success);
+  box-shadow: inset 0 0 0 1px var(--success);
+}
+.crew-status[data-state='unread'] {
+  background: var(--primary);
+  color: var(--primary-foreground);
+}
+.crew-roster .crew-status {
+  margin-left: auto;
+}
+.crew-roster .crew-status[data-state='working'] {
+  width: 10px;
+  min-width: 10px;
+  height: 10px;
+  padding: 0;
+}
+.sidebar-collapsed .crew-roster-link {
+  position: relative;
+}
+.sidebar-collapsed .crew-roster .crew-status {
+  position: absolute;
+  top: 0;
+  right: 2px;
+  margin: 0;
+}
+.crew-card-head .crew-status {
+  margin-left: auto;
+  align-self: flex-start;
+}
+.agent-chat-title .crew-status {
+  margin-top: 6px;
+}
+.crew-cost {
+  overflow-wrap: anywhere;
+}
+.crew-untied {
+  margin: 16px 0 0;
+  color: var(--text-secondary);
+  font-size: var(--text-control);
+}
