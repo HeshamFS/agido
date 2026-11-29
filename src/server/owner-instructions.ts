@@ -204,7 +204,7 @@ export async function recentOwnerWords(
     reply_withdrawn: boolean | null;
   }>(
     `WITH cleared AS (SELECT COALESCE((SELECT chat_cleared_at FROM threads WHERE id=$2 AND owner_id=$1),'-infinity'::timestamptz) AS at),
-     visible AS NOT MATERIALIZED (SELECT m.id,m.created_at,m.role,${crew.inside('m')} AS inside FROM messages m
+     visible AS NOT MATERIALIZED (SELECT m.id,m.created_at,${crew.inside('m')} AS inside FROM messages m
          WHERE m.owner_id=$1 AND m.thread_id=$2 AND m.hidden_at IS NULL
            AND (m.role='user' OR (m.role='assistant' AND m.turn_id IS NOT NULL))
            AND (m.text<>'' OR m.presentation IS NOT NULL)${

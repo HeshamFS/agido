@@ -649,6 +649,7 @@ async function turnBindingCases(
   const { validateInstructionRevision } = await import('../src/server/owner-instructions.ts');
   const { initializeCrew } = await import('../src/server/crew/schema.ts');
   const { unboundTurnError } = await import('../src/server/crew/bindings.ts');
+  const { actingTrust } = await import('../src/server/crew/evidence.ts');
   const { appConfirmation } = await import('../src/ports/agent.ts');
   const { ownerId } = await import('../src/server/config.ts');
   const pool = db.pool;
@@ -815,8 +816,12 @@ async function turnBindingCases(
     );
     return id;
   };
+  let executed = 0;
   const approvals = await createApprovals(
-    async () => ({}),
+    async () => {
+      executed++;
+      return {};
+    },
     undefined,
     async (reply) =>
       /^yes\b/i.test(reply.trim()) ? true : /^no\b/i.test(reply.trim()) ? false : undefined,
@@ -952,6 +957,17 @@ async function turnBindingCases(
         open: 1,
         cancelled: 2,
       });
+      const finishedElsewhere = [
+        await seedTurn(threadId, { session: writerChat, created: now }),
+        await seedTurn(threadId, { source: 'event', background: true, created: now }),
+      ];
+      assert.deepEqual(await initializeCrew(pool, ownerId), {
+        finished: 0,
+        open: 0,
+        cancelled: 0,
+      });
+      for (const id of [listed, own, ...finishedElsewhere])
+        assert.equal(await bindingOf(id), undefined);
     },
   );
 
@@ -1031,14 +1047,16 @@ async function turnBindingCases(
       const threadId = await fresh();
       const inputs: Array<Record<string, any>> = [];
       let answer: (input: Record<string, any>) => unknown = () => ({ run: false, terms: [] });
-      const trust = createTrust({
-        pool,
-        ownerId,
-        review: async (_instructions, input) => {
-          inputs.push(input as Record<string, any>);
-          return answer(input as Record<string, any>);
-        },
-      });
+      const trust = actingTrust(
+        createTrust({
+          pool,
+          ownerId,
+          review: async (_instructions, input) => {
+            inputs.push(input as Record<string, any>);
+            return answer(input as Record<string, any>);
+          },
+        }),
+      );
       type Said = { text: string; canAuthorize?: boolean; replyTo?: string; index: number };
       const said = (input: Record<string, any>, text: string): Said | undefined =>
         (input.userMessages as Said[])
@@ -1286,6 +1304,325 @@ async function turnBindingCases(
     assert.equal(await approvalStatus(mainApproval), 'expired');
   });
 
+  await t.test('a reply continues only work of the conversation it was sent from', async () => {
+    const threadId = await fresh();
+    const [questionLane, choiceLane, taskLane] = [randomUUID(), randomUUID(), randomUUID()];
+    const asking = await seedTurn(threadId, {
+      session: questionLane,
+      status: 'waiting',
+      waiting: 'question',
+      bound: inboxBound,
+    });
+    const question = await seedMessage(threadId, asking, 'assistant', 'Which landlord address?');
+    const routedOf = async (turnId: string) =>
+      (await pool.query('SELECT session_id,parent_turn_id FROM turns WHERE id=$1', [turnId]))
+        .rows[0] as { session_id: string; parent_turn_id: string | null };
+    const fromWriter = await thread.submitUserMessage('The one on Elm Street.', [], {
+      ...writerOptions,
+      replyToMessageId: question,
+    });
+    assert.deepEqual(await routedOf(fromWriter.turnId), {
+      session_id: writerChat,
+      parent_turn_id: null,
+    });
+    assert.equal((await bindingOf(fromWriter.turnId))?.agent_id, writer);
+    assert.equal((await statusOf(asking)).status, 'waiting');
+    const choosing = await seedTurn(threadId, {
+      session: choiceLane,
+      status: 'waiting',
+      waiting: 'question',
+      bound: inboxBound,
+    });
+    const choice = await seedMessage(threadId, choosing, 'assistant', 'Which day?');
+    await pool.query('UPDATE messages SET answer_choices=$1 WHERE id=$2', [
+      JSON.stringify({ options: [{ id: randomUUID(), label: 'Monday' }], multiple: false }),
+      choice,
+    ]);
+    await assert.rejects(
+      thread.submitUserMessage('Tuesday instead.', [], {
+        ...writerOptions,
+        replyToMessageId: choice,
+        questionAnswer: { custom: true },
+      }),
+      (error: { code?: string }) => error.code === 'question_unavailable',
+    );
+    const taskTurn = await seedTurn(threadId, {
+      session: taskLane,
+      status: 'succeeded',
+      bound: inboxBound,
+    });
+    const taskMessage = await seedMessage(threadId, taskTurn, 'assistant', 'Task progress.');
+    let recorded = 0;
+    const taskReply = async () => ({
+      id: taskTurn,
+      session_id: taskLane,
+      background: true,
+      record: async () => {
+        recorded++;
+      },
+    });
+    const ordinary = await thread.submitUserMessage(
+      'Add the deposit too.',
+      [],
+      { ...writerOptions, replyToMessageId: taskMessage },
+      undefined,
+      taskReply,
+    );
+    assert.deepEqual(await routedOf(ordinary.turnId), {
+      session_id: writerChat,
+      parent_turn_id: null,
+    });
+    assert.equal(recorded, 0);
+    const own = await thread.submitUserMessage(
+      'Add the deposit too.',
+      [],
+      { ...inboxOptions, replyToMessageId: taskMessage },
+      undefined,
+      taskReply,
+    );
+    assert.deepEqual(await routedOf(own.turnId), {
+      session_id: taskLane,
+      parent_turn_id: taskTurn,
+    });
+    assert.equal(recorded, 1);
+    const answered = await thread.submitUserMessage('The one on Elm Street.', [], {
+      ...inboxOptions,
+      replyToMessageId: question,
+    });
+    assert.deepEqual(await routedOf(answered.turnId), {
+      session_id: questionLane,
+      parent_turn_id: asking,
+    });
+  });
+
+  await t.test('the acting turn, not its request messages, decides whose words count', async () => {
+    const threadId = await fresh();
+    const inputs: Array<Record<string, any>> = [];
+    const request = 'Send the landlord reply every Monday.';
+    const trust = actingTrust(
+      createTrust({
+        pool,
+        ownerId,
+        review: async (_instructions, input) => {
+          inputs.push(input as Record<string, any>);
+          const said = (input as { userMessages: Array<{ text: string }> }).userMessages;
+          return {
+            run: true,
+            source: `message:${said.findIndex((message) => message.text === request)}`,
+            terms: [],
+          };
+        },
+      }),
+    );
+    const asked = await exchange(threadId, request, { session: inboxChat, bound: inboxBound });
+    const resumed = await thread.enqueueTurn('Synthetic writer resume', {
+      source: 'resume',
+      sessionId: writerChat,
+      parentTurnId: asked.turnId,
+    });
+    assert.equal((await bindingOf(resumed))?.agent_id, writer);
+    await pool.query("UPDATE turns SET status='running',started_at=now() WHERE id=$1", [resumed]);
+    const checked = await trust.check(
+      { threadId, turnId: resumed },
+      'NOD_schedule_create',
+      { prompt: request },
+      undefined,
+      { before: null, changes: { prompt: request }, after: { prompt: request } },
+    );
+    const entry = (
+      inputs.at(-1)!.userMessages as Array<{ text: string; canAuthorize?: boolean }>
+    ).find((message) => message.text === request);
+    assert.equal(entry?.canAuthorize, false);
+    assert.equal(checked.confirm, true);
+    assert.ok(
+      !checked.instructionChange?.evidence.messages.some(
+        (message) => message.id === asked.messageId,
+      ),
+    );
+  });
+
+  await t.test('ineligible messages from other chats never push a restriction out', async () => {
+    const threadId = await fresh();
+    const inputs: Array<Record<string, any>> = [];
+    const trust = actingTrust(
+      createTrust({
+        pool,
+        ownerId,
+        review: async (_instructions, input) => {
+          inputs.push(input as Record<string, any>);
+          return { run: false, terms: [] };
+        },
+      }),
+    );
+    await exchange(threadId, 'Never email my landlord.', {
+      bound: { agent: null, conversation: threadId },
+    });
+    for (let index = 0; index < 12; index++) {
+      const withdrawn = await exchange(threadId, `Withdrawn job note ${index}.`, {
+        session: jobChat,
+        bound: jobBound,
+      });
+      await pool.query('UPDATE turns SET withdrawn=true WHERE id=$1', [withdrawn.turnId]);
+    }
+    const writing = await exchange(threadId, 'Draft my cover letter.', {
+      session: writerChat,
+      bound: writerBound,
+      status: 'running',
+    });
+    await trust.check({ threadId, turnId: writing.turnId }, 'GMAIL_SEND_EMAIL', {
+      recipient_email: 'landlord@example.com',
+    });
+    const restriction = (
+      inputs.at(-1)!.userMessages as Array<{ text: string; canAuthorize?: boolean }>
+    ).find((message) => message.text === 'Never email my landlord.');
+    assert.ok(restriction);
+    assert.equal(restriction.canAuthorize, false);
+  });
+
+  await t.test('cancelling listed turns withdraws only those turns', async () => {
+    const threadId = await fresh();
+    const lane = randomUUID();
+    const parent = await exchange(threadId, 'Synthetic earlier request.', {
+      session: lane,
+      bound: writerBound,
+    });
+    const child = await seedTurn(threadId, {
+      session: lane,
+      source: 'resume',
+      status: 'queued',
+      parent: parent.turnId,
+      bound: writerBound,
+    });
+    await transaction((client) => thread.cancelTurns(client, threadId, { turnIds: [child] }), pool);
+    assert.equal((await statusOf(child)).status, 'cancelled');
+    const withdrawn = async (id: string) =>
+      (await pool.query('SELECT withdrawn FROM turns WHERE id=$1', [id])).rows[0].withdrawn;
+    assert.equal(await withdrawn(parent.turnId), false);
+    assert.equal(await withdrawn(child), false);
+  });
+
+  await t.test('in a group a message continues only its addressed member’s question', async () => {
+    const threadId = await fresh();
+    const waitingIn = async () => {
+      const group = await session(null, 'group');
+      const asking = await seedTurn(threadId, {
+        session: group,
+        status: 'waiting',
+        waiting: 'question',
+        bound: { agent: writer, place: 'group', conversation: group },
+      });
+      const question = await seedMessage(threadId, asking, 'assistant', 'Which tone?');
+      return { group, asking, question };
+    };
+    const addressed = (agentId: string, group: string) => ({
+      sessionId: group,
+      conversationId: group,
+      binding: { agentId, place: 'group' as const, conversationId: group },
+    });
+    const parentOf = async (turnId: string) =>
+      (await pool.query('SELECT parent_turn_id FROM turns WHERE id=$1', [turnId])).rows[0]
+        .parent_turn_id as string | null;
+    const explicit = await waitingIn();
+    const replied = await thread.submitUserMessage('@Job Hunter find two postings.', [], {
+      ...addressed(jobHunter, explicit.group),
+      replyToMessageId: explicit.question,
+    });
+    assert.equal(await parentOf(replied.turnId), null);
+    assert.equal((await bindingOf(replied.turnId))?.agent_id, jobHunter);
+    const implicit = await waitingIn();
+    const sent = await thread.submitUserMessage(
+      '@Job Hunter and one more.',
+      [],
+      addressed(jobHunter, implicit.group),
+    );
+    assert.equal(await parentOf(sent.turnId), null);
+    assert.equal((await bindingOf(sent.turnId))?.agent_id, jobHunter);
+    const own = await waitingIn();
+    const answered = await thread.submitUserMessage('@Writer warm and short.', [], {
+      ...addressed(writer, own.group),
+      replyToMessageId: own.question,
+    });
+    assert.equal(await parentOf(answered.turnId), own.asking);
+    assert.equal((await bindingOf(answered.turnId))?.agent_id, writer);
+  });
+
+  await t.test('in a group only the acting member’s words can authorize it', async () => {
+    const threadId = await fresh();
+    const group = await session(null, 'group');
+    const inputs: Array<Record<string, any>> = [];
+    const trust = actingTrust(
+      createTrust({
+        pool,
+        ownerId,
+        review: async (_instructions, input) => {
+          inputs.push(input as Record<string, any>);
+          return { run: false, terms: [] };
+        },
+      }),
+    );
+    const groupBound = (agentId: string) => ({
+      session: group,
+      bound: { agent: agentId, place: 'group', conversation: group },
+    });
+    const proposal = await exchange(
+      threadId,
+      '@Inbox draft the landlord reply.',
+      groupBound(inbox),
+      'Shall I send the landlord reply now?',
+    );
+    const yesTurn = await seedTurn(threadId, groupBound(inbox));
+    await seedMessage(threadId, yesTurn, 'user', 'yes, send it', proposal.replyId);
+    const writing = await exchange(threadId, '@Writer polish the intro.', {
+      ...groupBound(writer),
+      status: 'running',
+    });
+    await trust.check({ threadId, turnId: writing.turnId }, 'GMAIL_SEND_EMAIL', {
+      recipient_email: 'landlord@example.com',
+    });
+    const said = inputs.at(-1)!.userMessages as Array<{
+      text: string;
+      canAuthorize?: boolean;
+      replyTo?: string;
+    }>;
+    const yes = said.find((message) => message.text === 'yes, send it');
+    assert.equal(yes?.canAuthorize, false);
+    assert.equal(yes?.replyTo, undefined);
+    const own = said.find((message) => message.text === '@Writer polish the intro.');
+    assert.ok(own);
+    assert.notEqual(own.canAuthorize, false);
+  });
+
+  await t.test(
+    'after activation a turn with no crew record has no words that authorize',
+    async () => {
+      const threadId = await fresh();
+      const inputs: Array<Record<string, any>> = [];
+      const trust = actingTrust(
+        createTrust({
+          pool,
+          ownerId,
+          review: async (_instructions, input) => {
+            inputs.push(input as Record<string, any>);
+            return { run: false, terms: [] };
+          },
+        }),
+      );
+      await exchange(threadId, 'Send the landlord reply.', {
+        bound: { agent: null, conversation: threadId },
+      });
+      const orphan = await exchange(threadId, 'Synthetic unbound request.', {
+        session: randomUUID(),
+        status: 'running',
+      });
+      await trust.check({ threadId, turnId: orphan.turnId }, 'GMAIL_SEND_EMAIL', {
+        recipient_email: 'landlord@example.com',
+      });
+      const said = inputs.at(-1)!.userMessages as Array<{ text: string; canAuthorize?: boolean }>;
+      assert.ok(said.length > 0);
+      assert.ok(said.every((message) => message.canAuthorize === false));
+    },
+  );
+
   await t.test('the quiesce script stops agent work in one transaction', async () => {
     const threadId = await fresh();
     const quiesce = await readFile('deployment/self-host/crew-quiesce.sql', 'utf8');
@@ -1361,6 +1698,7 @@ async function turnBindingCases(
     integration: refused,
     browserStep: refused,
     manage: refused,
+    executeConfirmation: approvals.executeConfirmed,
   });
   const ran = async (prompt: string, turnId: string) => {
     const context = await arrival(prompt).promise;
@@ -1371,6 +1709,40 @@ async function turnBindingCases(
     );
     return context;
   };
+
+  await t.test('an unbound turn runs no confirmed action and reaches no service', async () => {
+    const threadId = await fresh();
+    const asking = await seedTurn(threadId, {
+      status: 'waiting',
+      waiting: 'approval',
+      bound: { agent: null, conversation: threadId },
+    });
+    const card = await seedMessage(threadId, asking, 'assistant', 'Can I send it?');
+    const approval = await seedApproval(threadId, asking, 'Send', card);
+    const execution = await seedTurn(threadId, {
+      source: 'resume',
+      status: 'queued',
+      parent: asking,
+      prompt: 'Synthetic unbound execution',
+      created: new Date(),
+    });
+    await pool.query("UPDATE approvals SET status='confirmed',execution_turn_id=$2 WHERE id=$1", [
+      approval,
+      execution,
+    ]);
+    const before = executed;
+    await transaction((client) => thread.wakeThreadAt(client, new Date()), pool);
+    const stopped = await until(
+      () => statusOf(execution),
+      (row) => row.status !== 'queued' && row.status !== 'running',
+      'the unbound execution turn',
+    );
+    assert.equal(stopped.status, 'failed');
+    assert.equal(stopped.error, unboundTurnError);
+    assert.equal(executed, before);
+    assert.equal(await approvalStatus(approval), 'confirmed');
+    assert.equal(arrivals.has('Synthetic unbound execution'), false);
+  });
 
   await t.test(
     'a turn reads only its conversation’s history and approvals, within the chat boundary',
@@ -1509,6 +1881,34 @@ async function turnBindingCases(
       'the second request',
     );
     assert.deepEqual(seen[1], { queued: true, taken: [own.messageId] });
+    const releaseThird = hold('Synthetic third request');
+    afterHold.set('Synthetic third request', inspect);
+    const third = await thread.submitUserMessage('Synthetic third request');
+    await arrival('Synthetic third request').promise;
+    const unbound = await seedTurn(await thread.activeThread().then((row) => row.id), {
+      status: 'queued',
+      prompt: 'Synthetic unbound queued message',
+      created: new Date(),
+    });
+    await seedMessage(
+      (await thread.activeThread()).id,
+      unbound,
+      'user',
+      'Synthetic unbound queued message',
+    );
+    releaseThird();
+    await until(
+      () => statusOf(third.turnId),
+      (row) => row.status === 'succeeded',
+      'third',
+    );
+    assert.deepEqual(seen[2], { queued: false, taken: [] });
+    const left = await until(
+      () => statusOf(unbound),
+      (row) => row.status !== 'queued' && row.status !== 'running',
+      'the unbound queued message',
+    );
+    assert.equal(left.error, unboundTurnError);
   });
 
   await thread.stopThreadWorkers();

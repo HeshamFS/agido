@@ -97,11 +97,15 @@ export async function initializeCrew(pool: Pool, ownerId: string) {
          ON CONFLICT (turn_id) DO NOTHING`,
         [ownerId, ...values],
       );
-    const finished = await legacy("u.status NOT IN ('queued','running','waiting')");
-    const open = await legacy(
-      "u.status IN ('queued','running','waiting') AND (u.session_id=u.thread_id OR u.created_at<$2)",
+    const mainChatWork = `(u.session_id=u.thread_id OR u.created_at<$2)
+      AND NOT EXISTS (SELECT 1 FROM crew_sessions cs WHERE cs.owner_id=u.owner_id AND cs.session_id=u.session_id)`;
+    const finished = await legacy(
+      `u.status NOT IN ('queued','running','waiting') AND ${mainChatWork}`,
       [activation.activated_at],
     );
+    const open = await legacy(`u.status IN ('queued','running','waiting') AND ${mainChatWork}`, [
+      activation.activated_at,
+    ]);
     const cancelled = await client.query<{ id: string }>(
       `UPDATE turns u SET status='cancelled',finished_at=now()
        WHERE ${unbound} AND u.status IN ('queued','running','waiting') RETURNING u.id`,

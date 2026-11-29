@@ -90,6 +90,8 @@ import { createCardInteractions } from './card-interactions.ts';
 import {
   bindTurn,
   chatSessionSql,
+  continuesIn,
+  requireTurnBinding,
   sameBindingSql,
   turnConversationSql,
   visibleInSql,
@@ -954,6 +956,18 @@ export async function submitUserMessage(
     }
     await messageIntakeSignal(stop, { ...options, threadId: thread.id }, client);
     await assertReplyTarget(client, thread.id, options.replyToMessageId);
+    const routed = async <T extends { id: string }>(target: T | undefined | null | false | '') =>
+      target &&
+      (await continuesIn(
+        client,
+        ownerId,
+        target.id,
+        thread.id,
+        options.conversationId ?? thread.id,
+        options.binding,
+      ))
+        ? target
+        : undefined;
     let choiceQuestion: { id: string; session_id: string; background: boolean } | undefined;
     if (options.questionAnswer !== undefined) {
       const submitted = questionAnswerSchema.parse(options.questionAnswer);
@@ -963,14 +977,16 @@ export async function submitUserMessage(
         (options.prompt !== undefined && options.prompt !== text)
       )
         throw httpError('Answer the question with the text you want to send.', 400);
-      const question = (
-        await client.query(
-          `SELECT u.id,u.session_id,u.background,m.answer_choices FROM messages m
+      const question = await routed(
+        (
+          await client.query(
+            `SELECT u.id,u.session_id,u.background,m.answer_choices FROM messages m
           JOIN turns u ON u.id=m.turn_id AND u.owner_id=m.owner_id
           WHERE m.id=$1 AND m.owner_id=$2 AND m.thread_id=$3 AND ${pendingAnswerChoicesSql}`,
-          [options.replyToMessageId, ownerId, thread.id],
-        )
-      ).rows[0];
+            [options.replyToMessageId, ownerId, thread.id],
+          )
+        ).rows[0],
+      );
       if (!question)
         throw Object.assign(httpError('This question is no longer waiting for an answer.', 409), {
           code: 'question_unavailable',
@@ -1020,31 +1036,34 @@ export async function submitUserMessage(
     );
     const messageId = options.clientMessageId ?? randomUUID();
     const turnId = randomUUID();
-    const taskTarget =
+    const taskTarget = await routed(
       live &&
-      options.replyToMessageId &&
-      (await taskReply?.(client, thread.id, options.replyToMessageId));
+        options.replyToMessageId &&
+        (await taskReply?.(client, thread.id, options.replyToMessageId)),
+    );
     const question = live
       ? taskTarget ||
         choiceQuestion ||
         confirmed?.waiting ||
-        (
-          await client.query(
-            `SELECT u.id,u.session_id,u.background FROM turns u JOIN messages m ON m.turn_id=u.id AND m.owner_id=u.owner_id
+        (await routed(
+          (
+            await client.query(
+              `SELECT u.id,u.session_id,u.background FROM turns u JOIN messages m ON m.turn_id=u.id AND m.owner_id=u.owner_id
        WHERE u.owner_id=$1 AND u.thread_id=$2 AND (u.channel=$3 OR $4::uuid IS NOT NULL) AND u.status='waiting' AND u.waiting_reason='question'
          AND m.role='assistant' AND (($4::uuid IS NOT NULL AND m.id=$4) OR ($4::uuid IS NULL AND u.session_id=$5))
          AND m.id=(SELECT q.id FROM messages q WHERE q.turn_id=u.id AND q.owner_id=u.owner_id AND q.role='assistant' ORDER BY q.created_at DESC,q.id DESC LIMIT 1)
          AND NOT ${laterSupersedingTurnSql}
        ORDER BY m.created_at DESC,m.id DESC LIMIT 1`,
-            [
-              ownerId,
-              thread.id,
-              channel,
-              options.replyToMessageId ?? null,
-              options.sessionId ?? thread.id,
-            ],
-          )
-        ).rows[0]
+              [
+                ownerId,
+                thread.id,
+                channel,
+                options.replyToMessageId ?? null,
+                options.sessionId ?? thread.id,
+              ],
+            )
+          ).rows[0],
+        ))
       : undefined;
     const sessionId = question?.session_id ?? options.sessionId ?? thread.id;
     const coalesce =
@@ -1194,7 +1213,7 @@ export async function cancelTurns(
     await withdraw(
       client,
       candidates.rows.flatMap(({ id, live }) => (live && stopped.has(id) ? [id] : [])),
-      true,
+      !scope.turnIds,
     );
   }
   const taskIds = (
@@ -2551,6 +2570,7 @@ async function executeTurn(turn: any, dependencies: ThreadDependencies) {
   };
   const shared: Artifact[] = [];
   try {
+    await requireTurnBinding(pool, ownerId, turnId);
     if (turn.source_id && (await dependencies.skipTurn?.(turn.source_id))) {
       await current((client) => finishTurn(client, turnId, 'cancelled'));
       outcome = 'skipped';

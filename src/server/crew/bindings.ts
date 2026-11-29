@@ -1,6 +1,6 @@
 import type { Pool, PoolClient } from 'pg';
 import { ToolFailureError } from '../../ports/agent.ts';
-import type { CrewPlace } from '../../shared/crew/visibility.ts';
+import { visibleIn, type CrewPlace } from '../../shared/crew/visibility.ts';
 
 export interface TurnBinding {
   agentId: string | null;
@@ -136,8 +136,40 @@ export const visibleInSql = (owner: string, turn: string, thread: string, conver
 export const boundToSql = (owner: string, turn: string, thread: string, conversation: string) =>
   `${turnConversationSql(owner, turn, thread)}=${conversation}`;
 
+const boundSql = (owner: string, turn: string) =>
+  `(EXISTS (SELECT 1 FROM crew_turns ct WHERE ct.owner_id=${owner} AND ct.turn_id=${turn})
+    OR NOT EXISTS (SELECT 1 FROM crew_activation ca WHERE ca.owner_id=${owner}))`;
+
 export const sameBindingSql = (owner: string, turn: string, other: string, thread: string) =>
-  `(${turnAgentSql(owner, turn)} IS NOT DISTINCT FROM ${turnAgentSql(owner, other)} AND ${turnConversationSql(owner, turn, thread)}=${turnConversationSql(owner, other, thread)})`;
+  `(${boundSql(owner, turn)} AND ${boundSql(owner, other)}
+    AND ${turnAgentSql(owner, turn)} IS NOT DISTINCT FROM ${turnAgentSql(owner, other)}
+    AND ${turnConversationSql(owner, turn, thread)}=${turnConversationSql(owner, other, thread)})`;
+
+export async function continuesIn(
+  client: Query,
+  ownerId: string,
+  turnId: string,
+  threadId: string,
+  conversationId: string,
+  incoming?: TurnBinding,
+) {
+  const row = (
+    await client.query<{
+      agent_id: string | null;
+      conversation_id: string;
+      origin_conversation_id: string | null;
+    }>(
+      'SELECT agent_id,conversation_id,origin_conversation_id FROM crew_turns WHERE owner_id=$1 AND turn_id=$2',
+      [ownerId, turnId],
+    )
+  ).rows[0];
+  const binding = row && {
+    conversationId: row.conversation_id,
+    originConversationId: row.origin_conversation_id,
+  };
+  if (!visibleIn(binding, threadId, conversationId)) return false;
+  return incoming?.place !== 'group' || (row?.agent_id ?? null) === incoming.agentId;
+}
 
 export const otherGroupMemberSql = (owner: string, turn: string, other: string) =>
   `EXISTS (SELECT 1 FROM crew_turns theirs JOIN crew_turns mine ON mine.owner_id=theirs.owner_id AND mine.turn_id=${other}
