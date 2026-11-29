@@ -8,6 +8,7 @@ This repository is a modified version of [Nod](https://github.com/n8n-io/nod) by
 - `README.md`: added a note that this repository is an independent fork and that the README was changed.
 - `scripts/test-integration.mjs`: on Windows, start the build through `cmd.exe` so the runner works with a pnpm shim (upstream issue n8n-io/nod#1647, PR n8n-io/nod#1648).
 - `docs/src/content/docs/deploy/server-operations.md`: documented how a backup script reports its result to Settings.
+- `docs/astro.config.mjs`: added the Agido section to the docs sidebar.
 - `src/server/composition.ts`: registered the last-backup record and its owner-only routes.
 - `src/web/components/account-settings.tsx`: added the last-backup card to Settings → General.
 - `tests/thread.test.ts`: added an owner-isolation case for the last-backup record.
