@@ -3401,9 +3401,17 @@ async function agentChatCases(
     const counts = async () =>
       (
         await pool.query(
-          'SELECT (SELECT count(*)::int FROM schedules) AS schedules,(SELECT count(*)::int FROM approvals) AS approvals',
+          `SELECT (SELECT count(*)::int FROM schedules) AS schedules,(SELECT count(*)::int FROM approvals) AS approvals,
+             (SELECT count(*)::int FROM proactive_closures) AS closures,
+             (SELECT md5(COALESCE(string_agg(to_jsonb(i)::text,'' ORDER BY i.id::text),'')) FROM proactive_issues i) AS issues`,
         )
       ).rows[0];
+    const prepared = randomUUID();
+    await pool.query(
+      `INSERT INTO proactive_issues(id,owner_id,identity,proposal,sources,policy)
+       VALUES($1,$2,'synthetic-prepared','{}'::jsonb,'[]'::jsonb,'synthetic')`,
+      [prepared, ownerId],
+    );
     const before = await counts();
     for (const action of [
       'schedule_create',
@@ -3411,12 +3419,23 @@ async function agentChatCases(
       'notification_preferences_update',
       'memory_control',
       'memory_forget',
+      'prepared_list',
+      'prepared_update',
     ])
       await assert.rejects(
-        writerContext.manage(action, { title: 'Synthetic', monthlyUsd: 5 }),
+        writerContext.manage(action, {
+          title: 'Synthetic',
+          monthlyUsd: 5,
+          id: prepared,
+          state: 'dismissed',
+        }),
         /primary agent only/,
         action,
       );
+    await assert.rejects(
+      writerContext.manage('synthetic_future_action', {}),
+      /not one an agent can use/,
+    );
     for (const action of ['COMPUTER_SCREENSHOT', 'LOCAL_FILES_READ'])
       await assert.rejects(
         writerContext.integration(action, { path: '/tmp/synthetic' }, writerContext.signal),
@@ -3424,9 +3443,9 @@ async function agentChatCases(
         action,
       );
     await writerContext.manage('skill_overlays', { name: 'connected-apps' });
-    for (const action of ['channels_get', 'usage_get'])
+    for (const action of ['channels_get', 'usage_get', 'skill_save', 'skill_patch', 'memory_find'])
       await writerContext.manage(action, {}).catch((error: Error) => {
-        assert.doesNotMatch(error.message, /primary agent only/, action);
+        assert.doesNotMatch(error.message, /primary agent only|not one an agent can use/, action);
       });
     await assert.rejects(
       writerContext.manage('skill_read', { name: 'synthetic-missing-skill' }),

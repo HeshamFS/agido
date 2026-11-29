@@ -36,7 +36,7 @@ Each agent has these settings:
 - **Colour**: one of eight, used for the avatar and the card.
 - **Voice**: stored now and used once agent voices arrive.
 - **Model**: the default model, or one you choose for this agent.
-- **Scope**: the apps, tool groups, skills and MCP servers the agent may use. A scope can only remove options. **Schedules and settings** and **Computer and local files** belong to the primary agent only, and no other agent is offered or allowed them. Other scope limits are saved and shown now and enforced in the next update; until then only agents with scope **All** can chat.
+- **Scope**: the apps, tool groups, skills and MCP servers the agent may use. A scope can only remove options. **Schedules and settings** and **Computer and local files** belong to the primary agent only, and no other agent is offered or allowed them. Schedules and settings also covers memory controls, notification preferences and prepared proactive work. Other agents can use only the Nod actions they need to chat: finding, reading and learning memory, searching history, skills, checking channels and usage, and bug reports; any other Nod action is refused. Other scope limits are saved and shown now and enforced in the next update; until then only agents with scope **All** can chat.
 
 ## The primary agent
 

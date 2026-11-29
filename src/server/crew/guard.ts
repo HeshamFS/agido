@@ -1,7 +1,23 @@
 import type { Pool, PoolClient } from 'pg';
 import { conversationsOf, visibleIn } from '../../shared/crew/visibility.ts';
+import { logFailure } from '../failure-log.ts';
 import { admitAgent } from './admission.ts';
 import { unboundTurnError } from './bindings.ts';
+
+const agentActions = new Set([
+  'memory_find',
+  'memory_read',
+  'memory_learn',
+  'history_search',
+  'skill_read',
+  'skill_overlays',
+  'skill_save',
+  'skill_patch',
+  'channels_get',
+  'usage_get',
+  'bug_report_draft',
+  'bug_report_send',
+]);
 
 const primaryOnlyActions: Array<[(action: string) => boolean, string]> = [
   [(action) => action.startsWith('schedule_'), 'Schedules'],
@@ -9,12 +25,15 @@ const primaryOnlyActions: Array<[(action: string) => boolean, string]> = [
   [(action) => action === 'models_get' || action === 'model_select', 'Model settings'],
   [(action) => action.startsWith('notification_preferences_'), 'Notification preferences'],
   [(action) => action === 'memory_control' || action === 'memory_forget', 'Memory controls'],
+  [(action) => action.startsWith('prepared_'), 'Prepared work'],
 ];
+
+export const unknownActionError = (name: string) =>
+  `${name} cannot run this action: it is not one an agent can use in this version. Nothing was run or changed.`;
 
 export function primaryOnlyGroup(action: string) {
   return primaryOnlyActions.find(([matches]) => matches(action))?.[1];
 }
-
 export function createCrewGuard(pool: Pool, ownerId: string) {
   async function boundAgent(turnId: string) {
     const row = (
@@ -46,8 +65,12 @@ export function createCrewGuard(pool: Pool, ownerId: string) {
   return {
     async manage(turn: { turnId: string }, action: string) {
       const name = await boundAgent(turn.turnId);
+      if (!name || agentActions.has(action)) return;
       const group = primaryOnlyGroup(action);
-      if (name && group) throw refusal(name, group, action);
+      if (group) throw refusal(name, group, action);
+      const error = new Error(unknownActionError(name));
+      logFailure('crew_manage_refused', error, { actionLength: action.length });
+      throw error;
     },
     async integration(turn: { turnId: string }, action: string) {
       if (!action.startsWith('COMPUTER_') && !action.startsWith('LOCAL_FILES_')) {
