@@ -92,8 +92,7 @@ import {
   chatSessionSql,
   continuesIn,
   memberScopeSql,
-  unboundTurnIds,
-  unboundTurnError,
+  refusedTurns,
   withMemberSupersession,
   sameBindingSql,
   turnConversationSql,
@@ -1961,24 +1960,23 @@ async function claimTurns(threadId: string) {
        ORDER BY created_at,id FOR UPDATE`,
       [threadId, ownerId],
     );
-    const refused = new Set(
-      await unboundTurnIds(
-        client,
-        ownerId,
-        rows.map((row) => row.id as string),
-      ),
+    const refused = await refusedTurns(
+      client,
+      ownerId,
+      rows.map((row) => row.id as string),
     );
     if (refused.size) {
-      await client.query(
-        "UPDATE turns SET status='failed',error=$3,finished_at=now() WHERE id=ANY($1::uuid[]) AND owner_id=$2 AND status='queued'",
-        [[...refused], ownerId, unboundTurnError],
-      );
       for (const row of rows.filter((row) => refused.has(row.id))) {
-        await insertEvent(client, row.id, 'failed', unboundTurnError);
+        const error = refused.get(row.id)!;
+        await client.query(
+          "UPDATE turns SET status='failed',error=$3,finished_at=now() WHERE id=$1 AND owner_id=$2 AND status='queued'",
+          [row.id, ownerId, error],
+        );
+        await insertEvent(client, row.id, 'failed', error);
         await insertAssistantMessage(
           client,
           { threadId, turnId: row.id },
-          unboundTurnError,
+          error,
           [],
           `failure:${row.id}`,
         );

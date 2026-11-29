@@ -1,6 +1,6 @@
 import type { Pool, PoolClient } from 'pg';
 import { conversationsOf, visibleIn, type CrewPlace } from '../../shared/crew/visibility.ts';
-import { admitAgent } from './admission.ts';
+import { admitAgent, archivedError } from './admission.ts';
 
 export interface TurnBinding {
   agentId: string | null;
@@ -71,7 +71,6 @@ export async function bindTurn(
   explicit?: TurnBinding,
 ) {
   let binding = explicit;
-  if (binding?.agentId) await admitAgent(client, ownerId, binding.agentId);
   if (!binding) {
     const facts = (
       await client.query<BindingFacts>(
@@ -91,6 +90,7 @@ export async function bindTurn(
     if (!facts) throw new Error('The crew record could not be written: the turn does not exist.');
     binding = derivedBinding(facts);
   }
+  await admitAgent(client, ownerId, binding, Boolean(explicit));
   await client.query(
     `INSERT INTO crew_turns(turn_id,owner_id,agent_id,place,conversation_id,origin_conversation_id,chain_id,seq)
      VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,
@@ -108,15 +108,26 @@ export async function bindTurn(
   return binding;
 }
 
-export async function unboundTurnIds(client: Query, ownerId: string, turnIds: string[]) {
-  if (!turnIds.length) return [];
-  const { rows } = await client.query<{ id: string }>(
-    `SELECT id FROM unnest($2::uuid[]) AS id
-     WHERE EXISTS (SELECT 1 FROM crew_activation WHERE owner_id=$1)
-       AND NOT EXISTS (SELECT 1 FROM crew_turns ct WHERE ct.owner_id=$1 AND ct.turn_id=id)`,
+export async function refusedTurns(client: Query, ownerId: string, turnIds: string[]) {
+  if (!turnIds.length) return new Map<string, string>();
+  const { rows } = await client.query<{ id: string; unbound: boolean; archived: string | null }>(
+    `SELECT queued.turn AS id,
+       NOT EXISTS (SELECT 1 FROM crew_turns ct WHERE ct.owner_id=$1 AND ct.turn_id=queued.turn) AS unbound,
+       (SELECT ca.name FROM crew_turns ct JOIN crew_agents ca ON ca.owner_id=ct.owner_id AND ca.id=ct.agent_id
+         WHERE ct.owner_id=$1 AND ct.turn_id=queued.turn AND ca.archived_at IS NOT NULL) AS archived
+     FROM unnest($2::uuid[]) AS queued(turn)
+     WHERE EXISTS (SELECT 1 FROM crew_activation WHERE owner_id=$1)`,
     [ownerId, turnIds],
   );
-  return rows.map((row) => row.id);
+  const refused = new Map<string, string>();
+  for (const row of rows)
+    if (row.unbound) refused.set(row.id, unboundTurnError);
+    else if (row.archived !== null)
+      refused.set(
+        row.id,
+        `${archivedError(row.archived)} This work was stopped. Nothing was sent or changed.`,
+      );
+  return refused;
 }
 export function withMemberSupersession(sql: string, superseding: string) {
   if (!sql.includes(superseding) || !superseding.endsWith(')'))
@@ -163,6 +174,7 @@ export async function continuesIn(
   conversationId: string,
   incoming?: TurnBinding,
 ) {
+  if (incoming?.place === 'chat') await admitAgent(client, ownerId, incoming);
   const row = (
     await client.query<{
       agent_id: string | null;
