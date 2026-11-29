@@ -114,6 +114,7 @@ export function AgentChat({ id, ownerId }: { id: string; ownerId: string }) {
         <AgentConversation
           ownerId={ownerId}
           agent={agent}
+          readOnly={archived}
           onRefresh={(refresh) => setRefreshChat(() => refresh)}
         />
       ) : (
@@ -154,10 +155,12 @@ export function AgentChat({ id, ownerId }: { id: string; ownerId: string }) {
 function AgentConversation({
   ownerId,
   agent,
+  readOnly,
   onRefresh,
 }: {
   ownerId: string;
   agent: CrewAgent;
+  readOnly: boolean;
   onRefresh(refresh: () => Promise<void>): void;
 }) {
   const { state, streams, error, connected, refresh, conversationId } = useAppState(
@@ -180,6 +183,7 @@ function AgentConversation({
           connected={connected}
           refresh={refresh}
           toolbarActions={actions}
+          readOnly={readOnly}
         />
       ) : error ? (
         <div className="initial-loading">

@@ -217,7 +217,7 @@ function Workspace({
               : state?.turns[0]?.status === 'waiting' ||
                   state?.tasks?.some((task) => task.status === 'needs_you')
                 ? 'waiting'
-                : activityIn(state?.activity, state?.threadId ?? '', state?.threadId ?? '').some(
+                : activityIn(state?.activity, state?.threadId ?? '').some(
                       (item) => !item.background,
                     )
                   ? 'working'

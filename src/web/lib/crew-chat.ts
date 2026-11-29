@@ -11,18 +11,18 @@ export function agentPath(path: string, agentId?: string) {
   return `${path}${path.includes('?') ? '&' : '?'}agentId=${encodeURIComponent(agentId)}`;
 }
 
-export function eventConversations(conversations: unknown, threadId: string) {
-  return Array.isArray(conversations) ? (conversations as string[]) : [threadId];
+export function eventConversations(conversations: unknown) {
+  return Array.isArray(conversations) ? (conversations as string[]) : [];
 }
 
-export function activityIn(
-  items: Activity[] | undefined,
-  conversationId: string,
-  threadId: string,
-) {
+export function conversationStream(threadId: string, agentId?: string, conversationId?: string) {
+  return agentId && conversationId ? `${threadId}:${conversationId}` : threadId;
+}
+
+export function activityIn(items: Activity[] | undefined, conversationId: string) {
   return (items ?? []).filter((item) =>
     visibleIn(
-      eventConversations((item as Activity & { conversations?: unknown }).conversations, threadId),
+      eventConversations((item as Activity & { conversations?: unknown }).conversations),
       conversationId,
     ),
   );

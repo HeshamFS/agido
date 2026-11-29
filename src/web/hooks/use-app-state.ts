@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useReducer, useRef, useState } from 'react';
 import type { Activity, AppState } from '../../shared/contracts';
 import { visibleIn } from '../../shared/crew/visibility';
-import { agentPath, eventConversations } from '../lib/crew-chat';
+import { agentPath, conversationStream, eventConversations } from '../lib/crew-chat';
 import { api, errorMessage, post } from '../lib/api';
 import { initialStreamState, streamReducer } from '../lib/streams';
 import { pageDataCache } from '../lib/page-data-cache';
@@ -32,31 +32,38 @@ export function useAppState(accountId?: string, agentId?: string) {
     stateRequestDone.current = null;
     nextRefresh.current = null;
   }, []);
-  const advanceThread = useCallback((next: string) => {
-    if (next === threadId.current) return;
-    if (threadId.current) {
-      retiredThreads.current.add(threadId.current);
-      const [oldest] = retiredThreads.current;
-      if (retiredThreads.current.size > 20 && oldest) retiredThreads.current.delete(oldest);
-      requestVersion.current++;
-    }
-    threadId.current = next;
-    dispatchStream({ type: 'thread', threadId: next });
-    setState((current) =>
-      current && current.threadId !== next
-        ? {
-            ...current,
-            threadId: next,
-            messages: [],
-            hiddenMessageCount: 0,
-            hiddenMessageIds: [],
-            turns: [],
-            activity: [],
-            chatRecovery: undefined,
-          }
-        : current,
-    );
-  }, []);
+  const streamKey = useCallback(
+    (thread: string) => conversationStream(thread, agentId, conversation.current),
+    [agentId],
+  );
+  const advanceThread = useCallback(
+    (next: string) => {
+      if (next === threadId.current) return;
+      if (threadId.current) {
+        retiredThreads.current.add(threadId.current);
+        const [oldest] = retiredThreads.current;
+        if (retiredThreads.current.size > 20 && oldest) retiredThreads.current.delete(oldest);
+        requestVersion.current++;
+      }
+      threadId.current = next;
+      dispatchStream({ type: 'thread', threadId: streamKey(next) });
+      setState((current) =>
+        current && current.threadId !== next
+          ? {
+              ...current,
+              threadId: next,
+              messages: [],
+              hiddenMessageCount: 0,
+              hiddenMessageIds: [],
+              turns: [],
+              activity: [],
+              chatRecovery: undefined,
+            }
+          : current,
+      );
+    },
+    [streamKey],
+  );
   const refresh = useCallback((): Promise<void> => {
     if (!active.current) return Promise.resolve();
     if (stateRequest.current) {
@@ -89,7 +96,7 @@ export function useAppState(accountId?: string, agentId?: string) {
         advanceThread(next.threadId);
         dispatchStream({
           type: 'persisted',
-          threadId: next.threadId,
+          threadId: streamKey(next.threadId),
           streamIds: next.messages.flatMap((message) =>
             message.streamId ? [message.streamId] : [],
           ),
@@ -114,7 +121,7 @@ export function useAppState(accountId?: string, agentId?: string) {
     })();
     stateRequestDone.current = request;
     return request;
-  }, [advanceThread, agentId]);
+  }, [advanceThread, agentId, streamKey]);
 
   const resetConversation = useCallback(
     (expectedThreadId: string, forget = false) => {
@@ -202,14 +209,14 @@ export function useAppState(accountId?: string, agentId?: string) {
             }
             if (
               !visibleIn(
-                eventConversations(data.conversations, data.threadId),
+                eventConversations(data.conversations),
                 conversation.current || (agentId ? undefined : data.threadId),
               )
             )
               return;
             dispatchStream({
               type: 'delta',
-              threadId: data.threadId,
+              threadId: streamKey(data.threadId),
               turnId: data.turnId,
               text: typeof data.text === 'string' ? data.text : '',
               ...(typeof data.streamId === 'string' ? { streamId: data.streamId } : {}),
@@ -229,7 +236,7 @@ export function useAppState(accountId?: string, agentId?: string) {
       cancelStateRead();
       closeEvents();
     };
-  }, [refresh, advanceThread, cancelStateRead, accountId, agentId]);
+  }, [refresh, advanceThread, cancelStateRead, accountId, agentId, streamKey]);
 
   useEffect(() => {
     feedbackClient.savedMessages = state ? state.messages.length : null;

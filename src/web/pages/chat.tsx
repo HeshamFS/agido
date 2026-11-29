@@ -341,9 +341,11 @@ export function Chat({
   onReset,
   agent,
   conversationId,
+  readOnly = false,
 }: {
   agent?: ChatAgent;
   conversationId?: string;
+  readOnly?: boolean;
   turnTraces?: boolean;
   onReset?(threadId: string): Promise<unknown>;
   ownerId: string;
@@ -772,7 +774,7 @@ export function Chat({
           : item.message,
       ),
   ];
-  const live = activityIn(state.activity, conversationId ?? state.threadId, state.threadId);
+  const live = activityIn(state.activity, conversationId ?? state.threadId);
   const working = live.some((item) => !item.background);
   const lastMessage = allMessages.at(-1);
   const beforeLast = allMessages.at(-2);
@@ -2475,7 +2477,9 @@ export function Chat({
                           : undefined
                       }
                       taskStopped={approvalTask(message)?.status === 'cancelled'}
-                      answersDisabled={sending || !state.configuration.llmReady || welcoming}
+                      answersDisabled={
+                        readOnly || sending || !state.configuration.llmReady || welcoming
+                      }
                       onRetry={
                         message.role === 'assistant' &&
                         message.retryable &&
@@ -2850,6 +2854,7 @@ export function Chat({
             </Notice>
           )}
           <div
+            hidden={readOnly}
             onInputCapture={() => {
               unreadPositioned.current = currentUnreadVisit.current;
             }}
