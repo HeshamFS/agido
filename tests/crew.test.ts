@@ -1205,6 +1205,53 @@ async function turnBindingCases(
     assert.equal((await resumesOf(legacy.turnId)).length, 1);
   });
 
+  await t.test('an unquoted yes never reaches past a newer message of another chat', async () => {
+    const threadId = await fresh();
+    const pending = await exchange(threadId, 'Reply to the landlord.', {
+      session: inboxChat,
+      bound: inboxBound,
+      status: 'waiting',
+      waiting: 'approval',
+    });
+    const card = await seedMessage(
+      threadId,
+      pending.turnId,
+      'assistant',
+      'Can I send the landlord reply?',
+    );
+    const approval = await seedApproval(threadId, pending.turnId, 'Send reply', card);
+    await exchange(
+      threadId,
+      'Draft my cover letter.',
+      { session: writerChat, bound: writerBound },
+      'Here is a first draft.',
+    );
+    await thread.submitUserMessage('yes', [], writerOptions, approvals.chat);
+    assert.equal(await approvalStatus(approval), 'pending');
+    await thread.submitUserMessage('yes', [], inboxOptions, approvals.chat);
+    assert.equal(await approvalStatus(approval), 'confirmed');
+  });
+
+  await t.test('a message that names two conversations is refused', async () => {
+    const threadId = await fresh();
+    await assert.rejects(
+      thread.submitUserMessage('Synthetic split message', [], {
+        ...writerOptions,
+        conversationId: inboxChat,
+      }),
+      (error: { statusCode?: number }) => error.statusCode === 400,
+    );
+    assert.equal(
+      (
+        await pool.query(
+          "SELECT 1 FROM turns WHERE thread_id=$1 AND prompt='Synthetic split message'",
+          [threadId],
+        )
+      ).rowCount,
+      0,
+    );
+  });
+
   await t.test('two agents never share one background approval card', async () => {
     const threadId = await fresh();
     const background = (bound: Bound) =>
@@ -1870,6 +1917,18 @@ async function turnBindingCases(
       );
       await pool.query('UPDATE threads SET chat_restarted_at=$1 WHERE id=$2', [tick(), threadId]);
       await exchange(threadId, 'Writer after restart.', writerSession, 'Writer new reply.');
+      await exchange(
+        threadId,
+        'Inbox after restart.',
+        { session: inboxChat, bound: inboxBound },
+        'Inbox reply after restart.',
+      );
+      await exchange(
+        threadId,
+        'Main chat after restart.',
+        { bound: { agent: null, conversation: threadId } },
+        'Main reply after restart.',
+      );
       const inboxTurn = await seedTurn(threadId, { session: inboxChat, bound: inboxBound });
       const writerTurn = await seedTurn(threadId, writerSession);
       await seedApproval(threadId, inboxTurn, 'Inbox approval');

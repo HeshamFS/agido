@@ -883,6 +883,12 @@ export async function submitUserMessage(
 ): Promise<SubmitUserMessageResult> {
   const stop = options.stopSignal ?? stopSignal();
   validateSource(options.sourceId, options.channel);
+  if (
+    options.binding &&
+    options.conversationId !== undefined &&
+    options.binding.conversationId !== options.conversationId
+  )
+    throw httpError('This message names two different conversations, so it was not sent.', 400);
   const channel = options.channel ?? 'web';
   const confirmation = {
     text,
