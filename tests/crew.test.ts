@@ -1734,6 +1734,60 @@ async function turnBindingCases(
     assert.notEqual(own.canAuthorize, false);
   });
 
+  await t.test('a task started from a group counts only its own member’s group words', async () => {
+    const threadId = await fresh();
+    const group = await session(null, 'group');
+    const inputs: Array<Record<string, any>> = [];
+    const trust = actingTrust(
+      createTrust({
+        pool,
+        ownerId,
+        review: async (_instructions, input) => {
+          inputs.push(input as Record<string, any>);
+          return { run: false, terms: [] };
+        },
+      }),
+    );
+    const inGroup = (agentId: string) => ({
+      session: group,
+      bound: { agent: agentId, place: 'group', conversation: group },
+    });
+    const proposal = await exchange(
+      threadId,
+      '@Inbox draft the landlord reply.',
+      inGroup(inbox),
+      'Shall I send the landlord reply now?',
+    );
+    const yesTurn = await seedTurn(threadId, inGroup(inbox));
+    await seedMessage(threadId, yesTurn, 'user', 'yes, send it', proposal.replyId);
+    const asked = await exchange(threadId, '@Writer draft the letter as a task.', inGroup(writer));
+    const taskOf = (parent: string) =>
+      seedTurn(threadId, {
+        session: randomUUID(),
+        source: 'task',
+        background: true,
+        status: 'running',
+        parent,
+        bound: { agent: writer, place: 'task', conversation: writerChat, origin: group },
+      });
+    type Said = { text: string; canAuthorize?: boolean; replyTo?: string };
+    const check = async (turnId: string) => {
+      await trust.check({ threadId, turnId }, 'GMAIL_SEND_EMAIL', {
+        recipient_email: 'landlord@example.com',
+      });
+      const said = inputs.at(-1)!.userMessages as Said[];
+      return (text: string) => said.find((message) => message.text === text);
+    };
+    const own = await check(await taskOf(asked.turnId));
+    assert.equal(own('yes, send it')?.canAuthorize, false);
+    assert.equal(own('yes, send it')?.replyTo, undefined);
+    assert.ok(own('@Writer draft the letter as a task.'));
+    assert.notEqual(own('@Writer draft the letter as a task.')?.canAuthorize, false);
+    const borrowed = await check(await taskOf(yesTurn));
+    assert.equal(borrowed('yes, send it')?.canAuthorize, false);
+    assert.equal(borrowed('@Writer draft the letter as a task.')?.canAuthorize, false);
+  });
+
   await t.test(
     'after activation a turn with no crew record has no words that authorize',
     async () => {

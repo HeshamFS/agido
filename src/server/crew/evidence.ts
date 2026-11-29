@@ -75,7 +75,7 @@ export async function ownerWordsScope(
   const inside = (binding: Binding) =>
     (binding.conversation_id === scope.conversation_id ||
       binding.conversation_id === scope.origin_conversation_id) &&
-    (!group || binding.agent_id === scope.agent_id);
+    ((!group && binding.place !== 'group') || binding.agent_id === scope.agent_id);
   return [
     scope.conversation_id,
     scope.origin_conversation_id,
@@ -92,7 +92,7 @@ export function ownerWordsSql(first: number) {
   return {
     inside: (message: string) =>
       `(NOT ${mixed}::boolean AND COALESCE((SELECT (ct.conversation_id=${conversation}::uuid OR ct.conversation_id IS NOT DISTINCT FROM ${origin}::uuid)
-         AND (NOT ${group}::boolean OR ct.agent_id IS NOT DISTINCT FROM ${agent}::uuid)
+         AND ((NOT ${group}::boolean AND ct.place<>'group') OR ct.agent_id IS NOT DISTINCT FROM ${agent}::uuid)
          FROM crew_turns ct WHERE ct.owner_id=${message}.owner_id AND ct.turn_id=${message}.turn_id),
        ${message}.thread_id=${conversation}::uuid OR ${message}.thread_id IS NOT DISTINCT FROM ${origin}::uuid))`,
     others: `(SELECT v.id FROM visible v JOIN messages o ON o.id=v.id,cleared
