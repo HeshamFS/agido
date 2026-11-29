@@ -6,7 +6,7 @@ import { formatCalendarDate, useDateFormat } from '../../lib/date-format';
 import { Button, Loading, Notice } from '../ui';
 import './about.css';
 
-const commit = /^[0-9a-f]{40}$/;
+const commit = /^[0-9a-f]{40}$/i;
 
 function Version({ version }: { version: string | null }) {
   if (!version) return <>a development build</>;
@@ -14,8 +14,8 @@ function Version({ version }: { version: string | null }) {
   return (
     <>
       commit{' '}
-      <a href={`${repository}/commit/${version}`} target="_blank" rel="noreferrer">
-        <code>{version.slice(0, 8)}</code>
+      <a href={`${repository}/commit/${version.toLowerCase()}`} target="_blank" rel="noreferrer">
+        <code>{version.slice(0, 8).toLowerCase()}</code>
       </a>
     </>
   );
@@ -44,7 +44,16 @@ export function About() {
             Credits
           </a>
         </p>
-      ) : loading ? (
+      ) : null}
+      {data && error ? (
+        <Notice>
+          {error}
+          <Button variant="ghost" size="sm" onClick={() => void refresh()}>
+            Try again
+          </Button>
+        </Notice>
+      ) : null}
+      {data ? null : loading ? (
         <Loading />
       ) : (
         <Notice>

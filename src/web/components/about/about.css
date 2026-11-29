@@ -1,3 +1,6 @@
+.about .field-hint {
+  overflow-wrap: anywhere;
+}
 .about .field-hint a {
   color: var(--link);
   text-decoration: underline;
