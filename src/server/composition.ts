@@ -864,7 +864,11 @@ async function initializeApplication(
   options.starting?.('database');
   await initializeDatabase();
   await initializeCrew(pool, ownerId);
-  const crewGuard = createCrewGuard(pool, ownerId, { apps: () => integrations.connectedApps() });
+  const crewGuard = createCrewGuard(pool, ownerId, {
+    apps: () => integrations.connectedApps(),
+    coreSkills: () => skillLibrary.core ?? [],
+    appOf: (action, connectionId) => integrations.actionApp(action, connectionId),
+  });
   await adapters.initialize?.();
   options.starting?.('threads');
   await initializeThreads();
@@ -2442,6 +2446,7 @@ async function initializeApplication(
     fill: (input, signal) => computer.fillCard(input, signal),
     resume: resumeAfterPayment,
     record: (turn, entry, client) => vaultAccess.record(turn, entry, client),
+    admit: (turnId, run) => crewGuard.hold(turnId, 'payments', 'a payment', run),
   });
   const ownerMessageAccepted = () => {
     const capture = snapshotAnalytics(captureAnalytics);
@@ -2650,7 +2655,7 @@ async function initializeApplication(
         sourceId.startsWith('proactivity:') && !(await proactivity.canRun()),
       accountProfile,
       connectedApps: integrations.connectedApps,
-      mcpServers: discovered.servers,
+      mcpServers: crewGuard.mcpServers(discovered.servers),
       memoryContext: memory.context,
       recall: async (prompt, before, sourceMessageId) =>
         crewRuntime.relatedIn(
@@ -3000,7 +3005,10 @@ async function initializeApplication(
           return result;
         }
         if (action === 'skill_overlays') {
-          const overlays = await learnedSkills.overlayFor(String(args.name));
+          const overlays = await crewGuard.overlays(
+            turn,
+            await learnedSkills.overlayFor(String(args.name)),
+          );
           if (overlays?.length) {
             let used = turnUsedSkills.get(turn.turnId);
             if (!used) {

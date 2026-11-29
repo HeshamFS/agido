@@ -9,16 +9,19 @@ import {
   outOfScope,
   primaryOnly,
   primaryOnlyGroups,
+  readScope,
   unmappedNeed,
   type CrewScope,
   type ToolGroup,
 } from '../../shared/crew/scope.ts';
+import { archivedRefusal, skillAllowed, toolRefusal } from '../../shared/crew/tools.ts';
 import { conversationsOf, visibleIn, type CrewPlace } from '../../shared/crew/visibility.ts';
-import type { RuntimeContext } from '../../ports/agent.ts';
+import type { ConnectedMcpServer, RuntimeContext } from '../../ports/agent.ts';
 import type { RuntimeAgent } from '../../shared/crew/runtime.ts';
 import type { ThreadDependencies } from '../thread.ts';
 import { admitAgent } from './admission.ts';
 import { unboundTurnError } from './bindings.ts';
+import { sharedScope } from './scope-gate.ts';
 
 const memoryActions = new Set(['memory_find', 'memory_read', 'memory_learn', 'history_search']);
 
@@ -52,9 +55,12 @@ export function primaryOnlyGroup(action: string) {
 
 export interface CrewGuardReaders {
   apps?(): Promise<Array<{ slug: string; name: string; connectionId?: string }>>;
+  coreSkills?(): readonly string[];
+  appOf?(action: string, connectionId?: string): Promise<string>;
 }
 
 interface Acting {
+  id: string;
   name: string;
   scope: CrewScope;
   place: CrewPlace;
@@ -62,7 +68,10 @@ interface Acting {
 }
 
 type Need =
-  null | 'unmapped' | { group: ToolGroup; app?: true; connection?: string } | { mcp: string };
+  | null
+  | 'unmapped'
+  | { group: ToolGroup; app?: true; connection?: string; search?: true }
+  | { mcp: string };
 
 const settingsActions = new Set([
   'NOD_limits_update',
@@ -78,8 +87,12 @@ const nodActions = new Map<string, ToolGroup | null>([
   ['NOD_vault_allow', 'sign_in'],
   ['NOD_memory_save', 'memory'],
   ['NOD_workspace_command', 'workspace'],
-  ['NOD_model_select', null],
   ['NOD_bug_report_send', null],
+]);
+
+const wakeGroups = new Map<unknown, ToolGroup>([
+  ['url_change', 'web'],
+  ['file_exists', 'workspace'],
 ]);
 
 export function actionNeed(action: string, args: Record<string, unknown>): Need {
@@ -89,9 +102,10 @@ export function actionNeed(action: string, args: Record<string, unknown>): Need 
   if (action === 'CONNECTED_HTTP' || action === 'CONNECTED_CLI')
     return { group: 'apps', connection: String(args.connectionId ?? '') };
   if (action === 'SEARCH_TOOLS')
-    return typeof args.connectionId === 'string'
-      ? { group: 'apps', connection: args.connectionId }
-      : { group: 'apps' };
+    return args.connectionId === undefined
+      ? { group: 'apps', search: true }
+      : { group: 'apps', connection: String(args.connectionId) };
+  if (action === 'NOD_model_select') return args.scope === 'task' ? null : { group: 'settings' };
   if (action.startsWith('NOD_')) {
     if (action.startsWith('NOD_schedule_') || settingsActions.has(action))
       return { group: 'settings' };
@@ -105,7 +119,10 @@ export function actionNeed(action: string, args: Record<string, unknown>): Need 
 export const approvalPlaceError = (name: string) =>
   `This needs your approval: ask in ${name}'s own chat.`;
 
-const notRun = (message: string) => Object.assign(new Error(message), { notRun: true });
+export const scopeRefusal = (message: string) =>
+  Object.assign(new Error(message), { notRun: true, scopeRefusal: true });
+
+const reason = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 const bounded = (value: string) => value.replace(/[^A-Za-z0-9_]/g, '').slice(0, 64);
 
@@ -113,6 +130,8 @@ const titled = (action: string) => {
   const head = action.split('_')[0]!.toLowerCase();
   return head ? `${head.charAt(0).toUpperCase()}${head.slice(1)}` : 'this app';
 };
+
+const approvalPlace = (agent: Acting) => agent.archived || ['group', 'note'].includes(agent.place);
 
 export function createCrewGuard(pool: Pool, ownerId: string, readers: CrewGuardReaders = {}) {
   async function acting(turnId: string): Promise<Acting | undefined> {
@@ -123,7 +142,7 @@ export function createCrewGuard(pool: Pool, ownerId: string, readers: CrewGuardR
         place: CrewPlace | null;
         name: string | null;
         is_primary: boolean | null;
-        scope: CrewScope | null;
+        scope: unknown;
         archived: boolean | null;
         activated: boolean;
       }>(
@@ -139,23 +158,25 @@ export function createCrewGuard(pool: Pool, ownerId: string, readers: CrewGuardR
     if (!row.bound && row.activated) throw new Error(unboundTurnError);
     if (!row.agent_id || row.is_primary) return undefined;
     return {
+      id: row.agent_id,
       name: row.name ?? 'This agent',
-      scope: row.scope!,
+      scope: readScope(row.scope),
       place: row.place ?? 'legacy',
-      archived: Boolean(row.archived),
+      archived: Boolean(row.archived ?? true),
     };
   }
 
   async function taskAgent(taskId: string): Promise<Acting | undefined> {
     const row = (
       await pool.query<{
+        id: string;
         name: string;
         is_primary: boolean;
-        scope: CrewScope;
+        scope: unknown;
         place: CrewPlace;
         archived: boolean;
       }>(
-        `SELECT ca.name,ca.is_primary,ca.scope,ct.place,ca.archived_at IS NOT NULL AS archived
+        `SELECT ca.id,ca.name,ca.is_primary,ca.scope,ct.place,ca.archived_at IS NOT NULL AS archived
          FROM tasks t
          JOIN crew_turns ct ON ct.owner_id=t.owner_id AND ct.turn_id=t.turn_id
          JOIN crew_agents ca ON ca.owner_id=ct.owner_id AND ca.id=ct.agent_id
@@ -163,30 +184,47 @@ export function createCrewGuard(pool: Pool, ownerId: string, readers: CrewGuardR
         [ownerId, taskId],
       )
     ).rows[0];
-    return row && !row.is_primary ? row : undefined;
+    return row && !row.is_primary ? { ...row, scope: readScope(row.scope) } : undefined;
   }
 
-  async function appNamed(action: string, args: Record<string, unknown>, allowed: string[]) {
-    const apps = (await readers.apps?.()) ?? [];
-    const connection =
-      typeof args.connectionId === 'string'
-        ? apps.find((app) => app.connectionId === args.connectionId)
-        : undefined;
-    const slug = [...new Set([...apps.map((app) => app.slug), ...allowed])]
+  const apps = async () => (await readers.apps?.()) ?? [];
+  const core = () => readers.coreSkills?.() ?? [];
+
+  async function appRefusal(
+    agent: Acting,
+    action: string,
+    args: Record<string, unknown>,
+    say: (need: string) => string,
+  ) {
+    const known = await apps();
+    const allowed = agent.scope.apps === 'all' ? [] : agent.scope.apps;
+    if (readers.appOf) {
+      const account = known.find((app) => app.connectionId === args.connectionId);
+      if (args.connectionId !== undefined && typeof args.connectionId !== 'string')
+        return say('an account that is not one of its apps');
+      const owner = await readers
+        .appOf(action, args.connectionId as string | undefined)
+        .catch(() => undefined);
+      if (owner === undefined)
+        return say(
+          account?.name ??
+            (args.connectionId === undefined
+              ? titled(action)
+              : 'an account that is not one of its apps'),
+        );
+      return allowed.includes(owner)
+        ? undefined
+        : say(known.find((app) => app.slug === owner)?.name ?? titled(action));
+    }
+    const slug = [...new Set([...known.map((app) => app.slug), ...allowed])]
       .sort((left, right) => right.length - left.length)
       .find((candidate) => action.startsWith(`${candidate.toUpperCase()}_`));
-    return {
-      allowed:
-        slug !== undefined && allowed.includes(slug) && (!connection || connection.slug === slug),
-      name:
-        (connection && connection.slug !== slug ? connection.name : undefined) ??
-        apps.find((app) => app.slug === slug)?.name ??
-        titled(action),
-    };
-  }
-
-  async function connectionNamed(connectionId: string) {
-    return (await readers.apps?.())?.find((app) => app.connectionId === connectionId);
+    const name = known.find((app) => app.slug === slug)?.name ?? titled(action);
+    if (slug === undefined || !allowed.includes(slug)) return say(name);
+    if (args.connectionId === undefined) return undefined;
+    const connection = known.find((app) => app.connectionId === args.connectionId);
+    if (!connection) return say('an account that is not one of its apps');
+    return connection.slug === slug ? undefined : say(connection.name);
   }
 
   async function refusal(
@@ -197,8 +235,7 @@ export function createCrewGuard(pool: Pool, ownerId: string, readers: CrewGuardR
   ): Promise<string | undefined> {
     const say = (need: string) =>
       late ? noLongerInScope(need, agent.name) : outOfScope(need, agent.name);
-    if (agent.archived)
-      return `${agent.name} is archived, so it cannot run ${bounded(action)}. Nothing was opened or sent.`;
+    if (agent.archived) return archivedRefusal(agent.name, bounded(action));
     const need = actionNeed(action, args);
     if (need && need !== 'unmapped' && 'group' in need && primaryOnlyGroups.includes(need.group))
       return primaryOnly(need.group, agent.name, action);
@@ -209,39 +246,71 @@ export function createCrewGuard(pool: Pool, ownerId: string, readers: CrewGuardR
     }
     if ('mcp' in need) {
       if (listed(agent.scope.mcp, need.mcp)) return undefined;
-      return say((await connectionNamed(need.mcp))?.name ?? 'this MCP server');
+      return say(
+        (await apps()).find((app) => app.connectionId === need.mcp)?.name ?? 'this MCP server',
+      );
     }
     if (!groupAllowed(agent.scope, need.group)) return say(groupNeed(need.group));
     if (agent.scope.apps === 'all') return undefined;
-    if (need.app) {
-      const app = await appNamed(action, args, agent.scope.apps);
-      return app.allowed ? undefined : say(app.name);
-    }
+    if (need.search)
+      return `SEARCH_TOOLS needs the connectionId of an account in ${agent.name}'s scope. Nothing was searched.`;
+    if (need.app) return appRefusal(agent, action, args, say);
     if (need.connection !== undefined) {
-      const app = await connectionNamed(need.connection);
+      const app = (await apps()).find((entry) => entry.connectionId === need.connection);
       return listed(agent.scope.apps, app?.slug) ? undefined : say(app?.name ?? 'this connection');
     }
     return undefined;
   }
 
-  async function refuseAction(turn: { turnId: string }, action: string, args = {}) {
-    const agent = await acting(turn.turnId);
-    const refused = agent && (await refusal(agent, action, args));
-    if (refused) throw notRun(refused);
-    return agent;
+  async function admitted<T>(
+    turnId: string,
+    check: (agent: Acting) => Promise<string | undefined> | string | undefined,
+    run: () => Promise<T>,
+  ): Promise<T> {
+    const first = await acting(turnId);
+    if (!first) return run();
+    return sharedScope(first.id, async () => {
+      const agent = await acting(turnId);
+      const refused = agent && (await check(agent));
+      if (refused) throw scopeRefusal(refused);
+      return run();
+    });
   }
 
-  async function refuseGroup(turn: { turnId: string }, group: ToolGroup, action: string) {
-    const agent = await acting(turn.turnId);
-    if (!agent) return;
-    if (agent.archived)
-      throw notRun(
-        `${agent.name} is archived, so it cannot run ${action}. Nothing was opened or sent.`,
+  const groupCheck = (group: ToolGroup, action: string) => (agent: Acting) =>
+    agent.archived
+      ? archivedRefusal(agent.name, action)
+      : groupAllowed(agent.scope, group)
+        ? undefined
+        : outOfScope(groupNeed(group), agent.name);
+
+  function skillCheck(agent: Acting, name: string, guide = false) {
+    if (listed(agent.scope.skills, name) || (guide && core().includes(name))) return undefined;
+    return outOfScope(`the ${name} skill`, agent.name);
+  }
+
+  function manageCheck(agent: Acting, action: string, args: Record<string, unknown>) {
+    if (!agentActions.has(action)) {
+      const group = primaryOnlyGroup(action);
+      if (group)
+        return `${group} are for the primary agent only in this version, so ${agent.name} cannot run ${action}. Nothing was run or changed.`;
+      logFailure('crew_manage_refused', new Error(unknownActionError(agent.name)), {
+        actionLength: action.length,
+      });
+      return unknownActionError(agent.name);
+    }
+    if (agent.archived) return archivedRefusal(agent.name, action);
+    if (memoryActions.has(action)) return groupCheck('memory', action)(agent);
+    const name = String(args.name ?? '');
+    if (action === 'skill_overlays') return skillCheck(agent, name, true);
+    if (action === 'skill_read' || action === 'skill_patch') return skillCheck(agent, name);
+    if (action === 'skill_save')
+      return (
+        skillCheck(agent, name) ??
+        (typeof args.overlayFor === 'string' ? skillCheck(agent, args.overlayFor, true) : undefined)
       );
-    if (!groupAllowed(agent.scope, group)) throw notRun(outOfScope(groupNeed(group), agent.name));
+    return undefined;
   }
-
-  const wakeGroup = (kind: string): ToolGroup => (kind === 'url_change' ? 'web' : 'workspace');
 
   async function manage(
     turn: { turnId: string },
@@ -249,40 +318,28 @@ export function createCrewGuard(pool: Pool, ownerId: string, readers: CrewGuardR
     args: Record<string, unknown> = {},
   ) {
     const agent = await acting(turn.turnId);
-    if (!agent) return;
-    if (!agentActions.has(action)) {
-      const group = primaryOnlyGroup(action);
-      if (group)
-        throw notRun(
-          `${group} are for the primary agent only in this version, so ${agent.name} cannot run ${action}. Nothing was run or changed.`,
-        );
-      const error = notRun(unknownActionError(agent.name));
-      logFailure('crew_manage_refused', error, { actionLength: action.length });
-      throw error;
-    }
-    if (memoryActions.has(action)) return refuseGroup(turn, 'memory', action);
-    if (action === 'skill_read' && !listed(agent.scope.skills, String(args.name ?? '')))
-      throw notRun(outOfScope(`the ${String(args.name ?? '')} skill`, agent.name));
+    const refused = agent && manageCheck(agent, action, args);
+    if (refused) throw scopeRefusal(refused);
   }
 
-  async function connections(
-    turn: { turnId: string },
-    action: 'list' | 'discover' | 'connect' | 'propose',
-    service: string | undefined,
-  ) {
-    await refuseGroup(turn, 'apps', `manage_apps ${action}`);
-    const agent = await acting(turn.turnId);
-    if (!agent || action === 'list' || action === 'discover' || listed(agent.scope.apps, service))
-      return;
-    const named = service && (await readers.apps?.())?.find((app) => app.slug === service)?.name;
-    throw notRun(outOfScope(named || (service ? titled(service) : 'a new app'), agent.name));
+  function wakeCheck(agent: Acting, kind: unknown, late = false) {
+    if (agent.archived) return archivedRefusal(agent.name, 'a planned check');
+    const group = wakeGroups.get(kind);
+    if (!group)
+      return isAllScope(agent.scope)
+        ? undefined
+        : outOfScope('a planned check of a kind that has no scope group yet', agent.name);
+    if (groupAllowed(agent.scope, group)) return undefined;
+    return late
+      ? noLongerInScope(groupNeed(group), agent.name)
+      : outOfScope(groupNeed(group), agent.name);
   }
 
-  async function task(turn: { turnId: string }, input: unknown) {
-    const request = input as { action?: unknown; wakeCheck?: { kind?: unknown } | null };
-    if (request?.action !== 'update' || typeof request.wakeCheck?.kind !== 'string') return;
-    await refuseGroup(turn, wakeGroup(request.wakeCheck.kind), `a ${request.wakeCheck.kind} check`);
-  }
+  type Inventory = Array<{ slug: string; name: string; connectionId?: string }>;
+  const inventory = (agent: Acting, known: Inventory) =>
+    groupAllowed(agent.scope, 'apps')
+      ? known.filter((app) => listed(agent.scope.apps, app.slug))
+      : [];
 
   type Guarded = Pick<
     ThreadDependencies,
@@ -293,44 +350,125 @@ export function createCrewGuard(pool: Pool, ownerId: string, readers: CrewGuardR
     | 'requestPayment'
     | 'connections'
     | 'task'
+    | 'replyFiles'
   >;
 
   function dispatchers<D extends Guarded>(dependencies: D): D {
     const { requestPayment, connections: manageApps, task: runTask } = dependencies;
     return {
       ...dependencies,
-      integration: async (turn, action, args, options) => {
-        await refuseAction(turn, action, args);
-        return dependencies.integration(turn, action, args, options);
-      },
-      manage: async (turn, action, args, provenance) => {
-        await manage(turn, action, args);
-        return dependencies.manage(turn, action, args, provenance);
-      },
-      browserStep: async (turn, request, signal, admit) => {
-        await refuseGroup(turn, 'browser', 'a browser step');
-        return dependencies.browserStep(turn, request, signal, admit);
-      },
-      requestCredential: async (turn, input, admit) => {
-        await refuseGroup(turn, 'sign_in', 'a sign-in');
-        return dependencies.requestCredential(turn, input, admit);
-      },
+      integration: (turn, action, args, options) =>
+        admitted(
+          turn.turnId,
+          (agent) => refusal(agent, action, args),
+          () => dependencies.integration(turn, action, args, options),
+        ),
+      manage: (turn, action, args, provenance) =>
+        admitted(
+          turn.turnId,
+          (agent) => manageCheck(agent, action, args),
+          () => dependencies.manage(turn, action, args, provenance),
+        ),
+      browserStep: (turn, request, signal, admit) =>
+        admitted(turn.turnId, groupCheck('browser', 'a browser step'), () =>
+          dependencies.browserStep(turn, request, signal, admit),
+        ),
+      requestCredential: (turn, input, admit) =>
+        admitted(turn.turnId, groupCheck('sign_in', 'a sign-in'), () =>
+          dependencies.requestCredential(turn, input, admit),
+        ),
       ...(requestPayment && {
-        requestPayment: async (turn, input, show, admit) => {
-          await refuseGroup(turn, 'payments', 'a payment');
-          return requestPayment(turn, input, show, admit);
-        },
+        requestPayment: (turn, input, show, admit) =>
+          admitted(turn.turnId, groupCheck('payments', 'a payment'), () =>
+            requestPayment(turn, input, show, admit),
+          ),
       }),
       ...(manageApps && {
-        connections: async (action, service, turn, ...rest) => {
-          if (turn) await connections(turn, action, service);
-          return manageApps(action, service, turn, ...rest);
+        connections: async (action, service, turn, proposal, newAccount, query, connectionId) => {
+          if (!turn)
+            return manageApps(action, service, turn, proposal, newAccount, query, connectionId);
+          const first = await acting(turn.turnId);
+          if (!first || (first.scope.apps === 'all' && action !== 'propose'))
+            return admitted(turn.turnId, groupCheck('apps', `manage_apps ${action}`), () =>
+              manageApps(action, service, turn, proposal, newAccount, query, connectionId),
+            );
+          const parsed =
+            action === 'propose'
+              ? (structuredClone(proposal ?? {}) as { service?: unknown; connectionId?: unknown })
+              : undefined;
+          return admitted(
+            turn.turnId,
+            async (agent) => {
+              const refused = groupCheck('apps', `manage_apps ${action}`)(agent);
+              if (
+                refused ||
+                agent.scope.apps === 'all' ||
+                action === 'list' ||
+                action === 'discover'
+              )
+                return refused;
+              const known = await apps();
+              const target =
+                action === 'propose'
+                  ? typeof parsed?.service === 'string'
+                    ? parsed.service.trim().toLowerCase()
+                    : undefined
+                  : service;
+              if (action === 'propose' && service !== undefined && service !== target)
+                return `The proposal names ${String(target)}, not ${service}. Nothing was proposed.`;
+              if (!listed(agent.scope.apps, target))
+                return outOfScope(
+                  known.find((app) => app.slug === target)?.name ??
+                    (target ? titled(target) : 'a new app'),
+                  agent.name,
+                );
+              const account =
+                action === 'propose' ? parsed?.connectionId : (connectionId as unknown);
+              if (account === undefined) return undefined;
+              const named = known.find((app) => app.connectionId === account);
+              return named && named.slug === target
+                ? undefined
+                : outOfScope(named?.name ?? 'an account that is not one of its apps', agent.name);
+            },
+            async () => {
+              const agent = await acting(turn.turnId);
+              if (
+                agent &&
+                agent.scope.apps !== 'all' &&
+                (action === 'list' || action === 'discover')
+              ) {
+                const allowed = inventory(agent, await apps());
+                return action === 'list'
+                  ? allowed
+                  : { services: allowed, total: allowed.length, hasMore: false };
+              }
+              return manageApps(
+                action,
+                service,
+                turn,
+                parsed ?? proposal,
+                newAccount,
+                query,
+                connectionId,
+              );
+            },
+          );
         },
       }),
+      replyFiles: async (turnId: string) => {
+        const agent = await acting(turnId);
+        return agent && groupCheck('workspace', 'share_file')(agent);
+      },
       ...(runTask && {
-        task: async (turn, input, ...rest) => {
-          await task(turn, input);
-          return runTask(turn, input, ...rest);
+        task: (turn, input, ...rest) => {
+          const request = input as { wakeCheck?: { kind?: unknown } | null } | undefined;
+          return request?.wakeCheck
+            ? admitted(
+                turn.turnId,
+                (agent) => wakeCheck(agent, request.wakeCheck?.kind),
+                () => runTask(turn, input, ...rest),
+              )
+            : runTask(turn, input, ...rest);
         },
       }),
     };
@@ -344,7 +482,9 @@ export function createCrewGuard(pool: Pool, ownerId: string, readers: CrewGuardR
       action: string,
       args: Record<string, unknown> = {},
     ) {
-      await refuseAction(turn, action, args);
+      const agent = await acting(turn.turnId);
+      const refused = agent && (await refusal(agent, action, args));
+      if (refused) throw scopeRefusal(refused);
     },
     trust<
       T extends {
@@ -362,10 +502,12 @@ export function createCrewGuard(pool: Pool, ownerId: string, readers: CrewGuardR
         args: Record<string, unknown>,
         ...rest: never[]
       ) => {
-        const agent = await refuseAction(turn, action, args);
+        const agent = await acting(turn.turnId);
+        const refused = agent && (await refusal(agent, action, args));
+        if (refused) throw scopeRefusal(refused);
         const verdict = await trust.check(turn, action, args, ...rest);
-        if (agent && verdict.confirm && (agent.archived || ['group', 'note'].includes(agent.place)))
-          throw notRun(approvalPlaceError(agent.name));
+        if (agent && verdict.confirm && approvalPlace(agent))
+          throw scopeRefusal(approvalPlaceError(agent.name));
         return verdict;
       }) as T['check'];
       return { ...trust, check };
@@ -375,8 +517,7 @@ export function createCrewGuard(pool: Pool, ownerId: string, readers: CrewGuardR
     ) {
       return async (proposal: P, signal?: AbortSignal) => {
         const agent = await acting(proposal.turn.turnId);
-        if (agent && (agent.archived || ['group', 'note'].includes(agent.place)))
-          throw notRun(approvalPlaceError(agent.name));
+        if (agent && approvalPlace(agent)) throw scopeRefusal(approvalPlaceError(agent.name));
         return describe(proposal, signal);
       };
     },
@@ -384,12 +525,20 @@ export function createCrewGuard(pool: Pool, ownerId: string, readers: CrewGuardR
       execute: (action: string, args: Record<string, unknown>, context: C) => Promise<R>,
     ) {
       return async (action: string, args: Record<string, unknown>, context: C) => {
-        const refused = await acting(context.turnId).then(
-          (agent) => agent && refusal(agent, action, args, true),
-          (error: unknown) => (error instanceof Error ? error.message : String(error)),
-        );
-        if (refused) throw notRun(refused);
-        return execute(action, args, context);
+        let checking = true;
+        try {
+          return await admitted(
+            context.turnId,
+            (agent) => refusal(agent, action, args, true),
+            () => {
+              checking = false;
+              return execute(action, args, context);
+            },
+          );
+        } catch (error) {
+          if (!checking || (error as { notRun?: boolean }).notRun) throw error;
+          throw scopeRefusal(reason(error));
+        }
       };
     },
     wakeCheck<C extends { kind: string }, R>(
@@ -397,11 +546,27 @@ export function createCrewGuard(pool: Pool, ownerId: string, readers: CrewGuardR
     ) {
       return async (threadId: string, taskId: string, check: C) => {
         const agent = await taskAgent(taskId);
-        const group = wakeGroup(check.kind);
-        if (agent && (agent.archived || !groupAllowed(agent.scope, group)))
-          throw new Error(noLongerInScope(groupNeed(group), agent.name));
+        const refused = agent && wakeCheck(agent, check.kind, true);
+        if (refused) throw new Error(refused);
         return evaluate(threadId, taskId, check);
       };
+    },
+    hold<T>(turnId: string, group: ToolGroup, action: string, run: () => Promise<T>) {
+      return admitted(turnId, groupCheck(group, action), run);
+    },
+    mcpServers(load: (only?: (connectionId: string) => boolean) => Promise<ConnectedMcpServer[]>) {
+      return async (turnId?: string) => {
+        const agent = turnId ? await acting(turnId) : undefined;
+        if (!agent) return load();
+        if (agent.archived) return [];
+        return load((connectionId) => listed(agent.scope.mcp, connectionId));
+      };
+    },
+    async overlays<T extends { name: string }>(turn: { turnId: string }, items: T[] | undefined) {
+      const agent = await acting(turn.turnId);
+      if (!agent || !items) return items;
+      const kept = items.filter((item) => listed(agent.scope.skills, item.name));
+      return kept.length ? kept : undefined;
     },
     context(
       agent: RuntimeAgent | undefined,
@@ -412,21 +577,36 @@ export function createCrewGuard(pool: Pool, ownerId: string, readers: CrewGuardR
     ): Partial<RuntimeContext> {
       if (!agent || agent.primary) return {};
       const { scope } = agent;
-      const turn = { turnId: context.turnId };
+      const turnId = context.turnId;
       const { publish, createAudio } = context;
+      const current = async () => {
+        const now = await acting(turnId);
+        return now ? { ...agent, ...now, primary: false } : agent;
+      };
       return {
-        connectedApps: context.connectedApps?.filter((app) => listed(scope.apps, app.slug)),
+        connectedApps: groupAllowed(scope, 'apps')
+          ? context.connectedApps?.filter((app) => listed(scope.apps, app.slug))
+          : [],
         mcpServers: context.mcpServers?.filter((server) => listed(scope.mcp, server.connectionId)),
         learnedSkills: context.learnedSkills?.filter((skill) => listed(scope.skills, skill.name)),
-        publish: async (path, name) => {
-          await refuseGroup(turn, 'workspace', 'share_file');
-          return publish(path, name);
+        currentAgent: current,
+        authorizeTool: async (name, params) => {
+          const now = await current();
+          const refused =
+            toolRefusal(now, name) ??
+            (name === 'skills' &&
+            (params as { action?: unknown })?.action === 'read' &&
+            !String((params as { name?: unknown }).name ?? '').startsWith('mcp__') &&
+            !skillAllowed(now, String((params as { name?: unknown }).name ?? ''), core())
+              ? outOfScope(`the ${String((params as { name?: unknown }).name)} skill`, now.name)
+              : undefined);
+          if (refused) throw scopeRefusal(refused);
         },
+        publish: (path, name) =>
+          admitted(turnId, groupCheck('workspace', 'share_file'), () => publish(path, name)),
         ...(createAudio && {
-          createAudio: async (text: string) => {
-            await refuseGroup(turn, 'workspace', 'create_audio');
-            return createAudio(text);
-          },
+          createAudio: (text: string) =>
+            admitted(turnId, groupCheck('workspace', 'create_audio'), () => createAudio(text)),
         }),
       };
     },

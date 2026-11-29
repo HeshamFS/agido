@@ -1,3 +1,4 @@
+// Modified by Hesham Salama: see MODIFICATIONS.md
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { bundledApps, appAccessPath, type BundledApp } from './app-catalog.ts';
 import { appRequestUrl, appRequestHeaders } from './app-requests.ts';
@@ -1505,7 +1506,7 @@ export async function createDiscoveredConnections(
     );
     return { accounts };
   }
-  async function servers(): Promise<ConnectedMcpServer[]> {
+  async function servers(only?: (connectionId: string) => boolean): Promise<ConnectedMcpServer[]> {
     const rows = (
       await pool.query<AccountRow>(
         'SELECT * FROM discovered_connections WHERE owner_id=$1 AND NOT reconnect_required ORDER BY created_at',
@@ -1514,7 +1515,7 @@ export async function createDiscoveredConnections(
     ).rows;
     const loaded = await Promise.all(
       rows.flatMap((row) =>
-        row.paths.flatMap((path) =>
+        (only && !only(row.id) ? [] : row.paths).flatMap((path) =>
           path.kind === 'mcp'
             ? [
                 catalog(row, path, AbortSignal.timeout(20_000), true).then(

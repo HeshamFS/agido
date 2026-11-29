@@ -1,3 +1,4 @@
+// Modified by Hesham Salama: see MODIFICATIONS.md
 import { createHash, randomBytes } from 'node:crypto';
 import { basename } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -2908,6 +2909,8 @@ export async function createIntegrations(pool: Pool, options: IntegrationOptions
   }
 
   return {
+    actionApp: (action: string, connectionId?: string) =>
+      actionToolkit(configuredOwner, action, connectionId),
     registerRoutes,
     abandonSetup,
     resumeWritingStyle,

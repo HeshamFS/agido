@@ -346,7 +346,8 @@ export interface ThreadDependencies {
   connectedApps?: () => Promise<NonNullable<RuntimeContext['connectedApps']>>;
   localFiles?: boolean;
   computerUse?: boolean;
-  mcpServers?: () => Promise<NonNullable<RuntimeContext['mcpServers']>>;
+  mcpServers?: (turnId?: string) => Promise<NonNullable<RuntimeContext['mcpServers']>>;
+  replyFiles?: (turnId: string) => Promise<string | undefined>;
   memoryContext?: () => Promise<RuntimeContext['memory']>;
   recall?: (
     text: string,
@@ -2265,7 +2266,7 @@ async function loadTurnContext(turn: any, dependencies: ThreadDependencies) {
     turn.background
       ? dependencies.connectedApps?.()
       : dependencies.connectedApps?.().catch(() => undefined),
-    dependencies.mcpServers?.().catch(() => undefined),
+    dependencies.mcpServers?.(turn.id).catch(() => undefined),
     dependencies.stoppedOutcomes?.(turn.id),
     turn.session_id === threadId
       ? pool.query<{ at: Date | null }>(
@@ -2587,10 +2588,13 @@ async function executeTurn(turn: any, dependencies: ThreadDependencies) {
         const files = new Map(attachments.map((file) => [file.id, file]));
         const references = replyFileReferences(text);
         const replacements: Array<{ start: number; end: number; artifact: Artifact }> = [];
+        let withheld: string | undefined;
         for (const reference of references) {
           const path = posix.resolve(`/workspace/${threadId}`, reference.path);
           let artifact = created.get(path) ?? published.get(path);
           if (!artifact) {
+            withheld ??= await dependencies.replyFiles?.(turnId);
+            if (withheld) continue;
             const read = dependencies.readArtifact;
             if (!read) throw new Error('Workspace file delivery is unavailable.');
             await client.query('SAVEPOINT reply_file');
@@ -2617,6 +2621,10 @@ async function executeTurn(turn: any, dependencies: ThreadDependencies) {
           replacements.push({ ...reference, artifact });
         }
         if (files.size) plain = false;
+        if (withheld)
+          text = `${text}
+
+${withheld}`;
         for (const { start, end, artifact } of replacements.reverse()) {
           const label = artifact.name.replace(/([\\`*_<>\[\]])/g, '\\$1');
           text = `${text.slice(0, start)}[${label}](${artifact.url})${text.slice(end)}`;

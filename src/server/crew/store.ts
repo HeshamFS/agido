@@ -19,6 +19,7 @@ import {
   type CrewScope,
 } from '../../shared/crew/scope.ts';
 import { templates, type CrewTemplate } from '../../shared/crew/templates.ts';
+import { exclusiveScope } from './scope-gate.ts';
 import type { ModelSelection } from '../../shared/models.ts';
 
 export interface CrewReaders {
@@ -213,8 +214,8 @@ export function createCrewStore(pool: Pool, ownerId: string, readers: CrewReader
     if (input.model !== undefined)
       changes.push(['model', input.model ? JSON.stringify(input.model) : null]);
     if (input.scope !== undefined) changes.push(['scope', JSON.stringify(input.scope)]);
-    try {
-      return await transaction(async (client: PoolClient) => {
+    const save = () =>
+      transaction(async (client: PoolClient) => {
         const current = await client.query<AgentRow>(
           `SELECT ${columns} FROM crew_agents WHERE owner_id=$1 AND id=$2 FOR UPDATE`,
           [ownerId, id],
@@ -229,6 +230,8 @@ export function createCrewStore(pool: Pool, ownerId: string, readers: CrewReader
         );
         return view(result.rows[0]);
       }, pool);
+    try {
+      return await (input.scope === undefined ? save() : exclusiveScope(id, save));
     } catch (error) {
       translate(error, input.name ?? '');
     }
