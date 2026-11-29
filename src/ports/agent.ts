@@ -1,3 +1,4 @@
+// Modified by Hesham Salama: see MODIFICATIONS.md
 import type { Presentation } from '../shared/presentation.ts';
 import type { AnswerChoices } from '../shared/answer-choices.ts';
 import type { ProviderUsageEvent } from './provider-usage.ts';
@@ -105,6 +106,7 @@ export interface RuntimeContext {
       canContinue?: () => boolean,
     ): Promise<boolean | unknown[]>;
   };
+  agent?: import('../shared/crew/runtime.ts').RuntimeAgent;
   threadId: string;
   turnId: string;
   sessionId: string;

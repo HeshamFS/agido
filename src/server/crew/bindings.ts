@@ -1,5 +1,6 @@
 import type { Pool, PoolClient } from 'pg';
-import { visibleIn, type CrewPlace } from '../../shared/crew/visibility.ts';
+import { conversationsOf, visibleIn, type CrewPlace } from '../../shared/crew/visibility.ts';
+import { admitAgent, archivedError } from './admission.ts';
 
 export interface TurnBinding {
   agentId: string | null;
@@ -89,6 +90,7 @@ export async function bindTurn(
     if (!facts) throw new Error('The crew record could not be written: the turn does not exist.');
     binding = derivedBinding(facts);
   }
+  await admitAgent(client, ownerId, binding, Boolean(explicit));
   await client.query(
     `INSERT INTO crew_turns(turn_id,owner_id,agent_id,place,conversation_id,origin_conversation_id,chain_id,seq)
      VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,
@@ -106,15 +108,26 @@ export async function bindTurn(
   return binding;
 }
 
-export async function unboundTurnIds(client: Query, ownerId: string, turnIds: string[]) {
-  if (!turnIds.length) return [];
-  const { rows } = await client.query<{ id: string }>(
-    `SELECT id FROM unnest($2::uuid[]) AS id
-     WHERE EXISTS (SELECT 1 FROM crew_activation WHERE owner_id=$1)
-       AND NOT EXISTS (SELECT 1 FROM crew_turns ct WHERE ct.owner_id=$1 AND ct.turn_id=id)`,
+export async function refusedTurns(client: Query, ownerId: string, turnIds: string[]) {
+  if (!turnIds.length) return new Map<string, string>();
+  const { rows } = await client.query<{ id: string; unbound: boolean; archived: string | null }>(
+    `SELECT queued.turn AS id,
+       NOT EXISTS (SELECT 1 FROM crew_turns ct WHERE ct.owner_id=$1 AND ct.turn_id=queued.turn) AS unbound,
+       (SELECT ca.name FROM crew_turns ct JOIN crew_agents ca ON ca.owner_id=ct.owner_id AND ca.id=ct.agent_id
+         WHERE ct.owner_id=$1 AND ct.turn_id=queued.turn AND ca.archived_at IS NOT NULL) AS archived
+     FROM unnest($2::uuid[]) AS queued(turn)
+     WHERE EXISTS (SELECT 1 FROM crew_activation WHERE owner_id=$1)`,
     [ownerId, turnIds],
   );
-  return rows.map((row) => row.id);
+  const refused = new Map<string, string>();
+  for (const row of rows)
+    if (row.unbound) refused.set(row.id, unboundTurnError);
+    else if (row.archived !== null)
+      refused.set(
+        row.id,
+        `${archivedError(row.archived)} This work was stopped. Nothing was sent or changed.`,
+      );
+  return refused;
 }
 export function withMemberSupersession(sql: string, superseding: string) {
   if (!sql.includes(superseding) || !superseding.endsWith(')'))
@@ -134,6 +147,66 @@ const bindingOf = (owner: string, turn: string) =>
 
 export const turnConversationSql = (owner: string, turn: string, thread: string) =>
   `COALESCE((SELECT ct.conversation_id ${bindingOf(owner, turn)}),${thread})`;
+
+export const turnConversationsSql = (owner: string, turn: string, thread: string) =>
+  `ARRAY[${turnConversationSql(owner, turn, thread)},(SELECT ct.origin_conversation_id ${bindingOf(owner, turn)})]`;
+
+export const replyVisibleSql = (message: string, conversations: string) =>
+  `EXISTS (SELECT 1 FROM unnest(${conversations}) AS reader(conversation)
+    WHERE reader.conversation IS NOT NULL
+      AND ${visibleInSql(`${message}.owner_id`, `${message}.turn_id`, `${message}.thread_id`, 'reader.conversation')})`;
+
+export async function turnConversations(
+  client: Query,
+  ownerId: string,
+  turnId: string,
+  threadId: string,
+) {
+  const row = (
+    await client.query<{ conversation_id: string; origin_conversation_id: string | null }>(
+      'SELECT conversation_id,origin_conversation_id FROM crew_turns WHERE owner_id=$1 AND turn_id=$2',
+      [ownerId, turnId],
+    )
+  ).rows[0];
+  return conversationsOf(
+    row
+      ? { conversationId: row.conversation_id, originConversationId: row.origin_conversation_id }
+      : null,
+    threadId,
+  );
+}
+
+export async function withoutForeignReply<
+  T extends {
+    replyToMessageId?: string;
+    replyQuote?: string;
+    approvalAnswer?: unknown;
+    questionAnswer?: unknown;
+    cardChoice?: boolean;
+    conversationId?: string;
+    binding?: TurnBinding;
+  },
+>(client: Query, ownerId: string, options: T): Promise<T> {
+  if (
+    !options.replyToMessageId ||
+    options.approvalAnswer ||
+    options.questionAnswer !== undefined ||
+    options.cardChoice
+  )
+    return options;
+  const conversation = options.binding?.conversationId ?? options.conversationId;
+  const target = (
+    await client.query<{ visible: boolean }>(
+      `SELECT ${visibleInSql('m.owner_id', 'm.turn_id', 'm.thread_id', conversation ? '$3::uuid' : 'm.thread_id')} AS visible
+       FROM messages m WHERE m.owner_id=$1 AND m.id=$2`,
+      conversation
+        ? [ownerId, options.replyToMessageId, conversation]
+        : [ownerId, options.replyToMessageId],
+    )
+  ).rows[0];
+  if (!target || target.visible) return options;
+  return { ...options, replyToMessageId: undefined, replyQuote: undefined };
+}
 
 export const turnAgentSql = (owner: string, turn: string) =>
   `(SELECT ct.agent_id ${bindingOf(owner, turn)})`;
@@ -161,6 +234,7 @@ export async function continuesIn(
   conversationId: string,
   incoming?: TurnBinding,
 ) {
+  if (incoming?.place === 'chat') await admitAgent(client, ownerId, incoming);
   const row = (
     await client.query<{
       agent_id: string | null;
@@ -175,7 +249,7 @@ export async function continuesIn(
     conversationId: row.conversation_id,
     originConversationId: row.origin_conversation_id,
   };
-  if (!visibleIn(binding, threadId, conversationId)) return false;
+  if (!visibleIn(conversationsOf(binding, threadId), conversationId)) return false;
   return incoming?.place !== 'group' || (row?.agent_id ?? null) === incoming.agentId;
 }
 

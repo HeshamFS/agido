@@ -3,6 +3,8 @@ import { type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState }
 import { ArrowLeft } from './components/icons';
 import { Chat } from './pages/chat';
 import { Crew } from './pages/crew';
+import { AgentChat } from './pages/crew/agent-chat';
+import { activityIn } from './lib/crew-chat';
 import { Usage } from './pages/usage';
 import { Vault } from './pages/vault';
 import { Apps } from './pages/apps';
@@ -215,7 +217,9 @@ function Workspace({
               : state?.turns[0]?.status === 'waiting' ||
                   state?.tasks?.some((task) => task.status === 'needs_you')
                 ? 'waiting'
-                : state?.activity?.some((item) => !item.background)
+                : activityIn(state?.activity, state?.threadId ?? '').some(
+                      (item) => !item.background,
+                    )
                   ? 'working'
                   : undefined
           }
@@ -284,7 +288,10 @@ function Workspace({
               <Apps key={session.user!.id} configuration={state?.configuration} onAsk={askInChat} />
             )}
             {path === '/channels' && <Channels />}
-            {(path === '/crew' || path.startsWith('/crew/')) && <Crew />}
+            {path === '/crew' && <Crew />}
+            {path.startsWith('/crew/') && (
+              <AgentChat key={path} id={path.slice('/crew/'.length)} ownerId={session.user!.id} />
+            )}
             {path === '/tasks' && (
               <Scheduled onAsk={askInChat} activity={connected ? state?.activity : undefined} />
             )}

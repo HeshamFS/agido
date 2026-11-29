@@ -1,3 +1,4 @@
+// Modified by Hesham Salama: see MODIFICATIONS.md
 import type { FastifyInstance } from 'fastify';
 import type { Pool, PoolClient } from 'pg';
 import { randomUUID } from 'node:crypto';
@@ -41,6 +42,8 @@ import {
 } from './turn-chain.ts';
 import { resemblesTaskAcknowledgement } from '../shared/task-ack.ts';
 import { bareConfirmationAnswer } from './owner-instructions.ts';
+import { crewTaskDelivery, crewTaskRules, crewTaskStart } from './crew/tasks.ts';
+import { visibleInSql } from './crew/bindings.ts';
 
 const now = z.string().trim().min(1);
 const waits = z.array(
@@ -193,7 +196,12 @@ export function createTasks(options: {
 
   async function read(
     client: Pick<PoolClient, 'query'>,
-    filter: { id?: string; closed?: boolean; thread?: string } = {},
+    filter: {
+      id?: string;
+      closed?: boolean;
+      thread?: string;
+      conversation?: string;
+    } = {},
   ): Promise<Task[]> {
     const rows = (
       await client.query<Row>(
@@ -202,6 +210,7 @@ export function createTasks(options: {
            FROM tasks t LEFT JOIN turns u ON u.id=t.turn_id AND u.owner_id=t.owner_id
            WHERE t.owner_id=$1 AND ($2::uuid IS NULL OR t.id=$2) AND ($3 OR t.state='open')
              AND ($4::uuid IS NULL OR u.thread_id=$4)
+             AND ($5::uuid IS NULL OR ${visibleInSql('t.owner_id', 't.turn_id', 'u.thread_id', '$5::uuid')})
          )
          SELECT t.id,t.title,t.done_when,t.now_text,t.result,t.state,t.waiting_for,t.next_check,
            t.message_id,t.steps,t.step_index,t.revision,t.applied_revision,
@@ -232,7 +241,13 @@ export function createTasks(options: {
            WHERE offer.owner_id=$1 AND offer.suggestions IS NOT NULL
          )
          ORDER BY t.state='open' DESC,COALESCE(t.closed_at,t.updated_at) DESC,t.id`,
-        [ownerId, filter.id ?? null, filter.closed ?? false, filter.thread ?? null],
+        [
+          ownerId,
+          filter.id ?? null,
+          filter.closed ?? false,
+          filter.thread ?? null,
+          filter.conversation ?? null,
+        ],
       )
     ).rows;
     return rows.map((row) => {
@@ -467,6 +482,7 @@ export function createTasks(options: {
       channel: task.channel,
       channelSourceId: task.channel_source_id,
       client,
+      binding: await crewTaskDelivery(client, ownerId, task.turn_id),
     });
     const claimed = await client.query(
       'UPDATE turns SET message_id=$1 WHERE id=$2 AND owner_id=$3 AND message_id IS NULL RETURNING id',
@@ -524,23 +540,23 @@ export function createTasks(options: {
     sourcePrompt?: string,
   ) {
     const request = input.parse(raw);
-    if (request.action === 'list') return { tasks: await read(client) };
+    const crew = await crewTaskRules(client, ownerId, turn.turnId, request);
+    if (request.action === 'list') return { tasks: await crew.visible(await read(client)) };
     const current = (
       await client.query('SELECT * FROM turns WHERE id=$1 AND owner_id=$2', [turn.turnId, ownerId])
     ).rows[0];
     if (request.action === 'reply') {
-      if (current.task_id || current.session_id !== turn.threadId || !sourceMessageId)
+      if (current.task_id || !crew.chat || !sourceMessageId)
         throw failure('Only the main chat can send owner updates to tasks.');
       const ids = new Set(request.ids);
       if (request.retry && ids.size !== 1) throw failure('A retry must name one task.');
       for (const id of ids)
         await deliver(client, id, sourceMessageId, turn.turnId, request.retry, sourcePrompt);
-      return { tasks: await read(client) };
+      return { tasks: await crew.visible(await read(client)) };
     }
     if (request.action === 'stop') {
       if (current.task_id) throw failure('Use finish to close your own task.');
-      if (current.session_id !== turn.threadId || !sourceMessageId)
-        throw failure('Only the main chat can stop tasks.');
+      if (!crew.chat || !sourceMessageId) throw failure('Only the main chat can stop tasks.');
       if (!request.id) {
         const cancelled = await cancelTurns(
           client,
@@ -584,7 +600,7 @@ export function createTasks(options: {
         if (existing) return (await read(client, { id: existing.id, closed: true }))[0];
       }
       id = randomUUID();
-      const independent = current.proactive || current.session_id === turn.threadId;
+      const independent = current.proactive || crew.chat;
       if (request.model && (current.proactive || !independent || !sourceMessageId))
         throw failure('Only a task you start from chat can have its own model.');
       const model = request.model && validateModel(request.model);
@@ -666,6 +682,9 @@ export function createTasks(options: {
             background: true,
             startAfter,
             client,
+            binding: current.proactive
+              ? undefined
+              : await crewTaskStart(client, ownerId, turn.turnId, id),
           },
         );
         await client.query('UPDATE turns SET message_id=$1,task_revision=1 WHERE id=$2', [
@@ -1215,7 +1234,9 @@ export function createTasks(options: {
     context,
     resolveReply,
     chatCommand,
-    read: (thread?: string) => read(pool, { closed: true, thread }),
+    read: (thread?: string, conversation?: string) =>
+      read(pool, { closed: true, thread, conversation }),
+    stop,
     resumeDue,
     wakeDue,
     registerRoutes,

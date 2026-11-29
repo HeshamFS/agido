@@ -1,3 +1,4 @@
+// Modified by Hesham Salama: see MODIFICATIONS.md
 import {
   forwardRef,
   useEffect,
@@ -95,6 +96,8 @@ interface ComposerProps {
   ): Promise<ComposerSendResult>;
   onStop?(): void;
   stopping?: boolean;
+  voiceNotes?: boolean;
+  stopLabel?: string;
 }
 
 export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Composer(
@@ -114,6 +117,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     replyPreviewPending = false,
     retryReplyPreview,
     privateReply = false,
+    voiceNotes = true,
+    stopLabel = 'Stop all work',
   },
   ref,
 ) {
@@ -806,6 +811,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     const key = (event: KeyboardEvent) => {
       if (
         !active ||
+        !voiceNotes ||
         !ready ||
         !recorder.supported ||
         event.defaultPrevented ||
@@ -896,7 +902,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     return () => setDrafts([]);
   }, [images, setDrafts]);
   return (
-    <div className="composer-wrap">
+    <div className="composer-wrap" data-voice={voiceNotes ? undefined : 'off'}>
       {(lengthError || error || audioSetupError) && (
         <Notice>{lengthError || error || audioSetupError}</Notice>
       )}
@@ -1216,8 +1222,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                   variant="ghost"
                   size="icon"
                   className="stop-button"
-                  aria-label="Stop all work"
-                  title="Stop all work"
+                  aria-label={stopLabel}
+                  title={stopLabel}
                   disabled={stopping}
                   onClick={onStop}
                 >

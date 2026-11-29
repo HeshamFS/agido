@@ -10,7 +10,7 @@ Agido runs on your own machine, but some work needs outside services. Agido adds
 
 ## Where you control the main services
 
-- **Model services:** Settings → Models. They receive your conversations and what the agent reads for a task. Decision services you add there receive each action they check. See [Models](/connect/models/).
+- **Model services:** Settings → Models. They receive your conversations and what the agent reads for a task. Agent personas and the list of your agents are part of the instructions sent to the model service. Decision services you add there receive each action they check. See [Models](/connect/models/).
 - **Connected apps:** Apps. The agent reads a connected account during tasks, and a schedule can also watch an account for changes. Managed connections go through n8n's connection service and Composio.
 - **Chat channels:** Channels, for Telegram and WhatsApp.
 - **Speech:** Settings → Voice & audio. Local speech processes audio on your machine without a cloud speech provider; other speech providers receive it. Voice notes sent through Telegram or WhatsApp still pass through that service.

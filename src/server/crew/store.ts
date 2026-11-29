@@ -234,16 +234,27 @@ export function createCrewStore(pool: Pool, ownerId: string, readers: CrewReader
     }
   }
 
-  async function archive(id: string): Promise<CrewAgent> {
-    const current = await find(id);
+  async function markArchived(client: Pick<PoolClient, 'query'>, id: string): Promise<CrewAgent> {
+    if (!uuid.test(id)) throw failure(404, 'This agent does not exist.');
+    const current = (
+      await client.query<AgentRow>(
+        `SELECT ${columns} FROM crew_agents WHERE owner_id=$1 AND id=$2 FOR UPDATE`,
+        [ownerId, id],
+      )
+    ).rows[0];
+    if (!current) throw failure(404, 'This agent does not exist.');
     if (current.is_primary) throw failure(400, primaryArchiveError);
     if (current.archived_at) return view(current);
-    const result = await pool.query<AgentRow>(
+    const result = await client.query<AgentRow>(
       `UPDATE crew_agents SET archived_at=now(),updated_at=now()
        WHERE owner_id=$1 AND id=$2 RETURNING ${columns}`,
       [ownerId, id],
     );
     return view(result.rows[0]);
+  }
+
+  async function archive(id: string): Promise<CrewAgent> {
+    return transaction((client: PoolClient) => markArchived(client, id), pool);
   }
 
   async function restore(id: string): Promise<CrewAgent> {
@@ -261,5 +272,5 @@ export function createCrewStore(pool: Pool, ownerId: string, readers: CrewReader
     }
   }
 
-  return { options, listTemplates, list, create, update, archive, restore };
+  return { options, listTemplates, list, create, update, archive, markArchived, restore };
 }

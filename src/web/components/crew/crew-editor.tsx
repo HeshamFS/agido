@@ -344,7 +344,7 @@ export function CrewEditor({
               ))}
             </select>
           </Field>
-          <Field label="Model">
+          <Field label="Model" hint={primary ? 'Default: your main model in Settings' : undefined}>
             <ModelPicker
               manageConnections={false}
               label={modelName}

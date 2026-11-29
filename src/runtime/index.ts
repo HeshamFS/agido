@@ -1,4 +1,6 @@
+// Modified by Hesham Salama: see MODIFICATIONS.md
 import type { FlightSearch } from '../ports/flights.ts';
+import { crewTools } from './crew/index.ts';
 import { presentationInputSchema, type Presentation } from '../shared/presentation.ts';
 import { proactiveUpdateSchema, sourceReadSchema } from '../shared/proactivity.ts';
 import { appPages } from '../shared/app-links.ts';
@@ -941,10 +943,10 @@ export function createAgentRuntime(dependencies: {
           return admitted ? pending.finally(admitted.settle) : pending;
         };
       const bind = (turn: Turn, take: () => Promise<unknown>): AgentTool[] =>
-        [
+        crewTools(context.agent, [
           ...nodTools(turn, skills, dependencies.documentation, dependencies.flights),
           ...(context.proactivity ? [] : connectedTools(turn)),
-        ]
+        ])
           .filter(
             (tool) =>
               !context.proactivity ||
@@ -1032,7 +1034,14 @@ export function createAgentRuntime(dependencies: {
           });
       const system =
         context.proactivity?.instructions ??
-        systemPrompt(workspace, dependencies.skills, context.taskContext, context.background);
+        systemPrompt(
+          workspace,
+          dependencies.skills,
+          context.taskContext,
+          context.background,
+          false,
+          context.agent,
+        );
       const compactInstructions = {
         systemPrompt:
           context.proactivity?.instructions ??
@@ -1042,6 +1051,7 @@ export function createAgentRuntime(dependencies: {
             context.taskContext,
             context.background,
             true,
+            context.agent,
           ),
         ownerContext: compactOwnerContext(context),
       };

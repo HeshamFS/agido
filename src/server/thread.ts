@@ -92,14 +92,18 @@ import {
   chatSessionSql,
   continuesIn,
   memberScopeSql,
-  unboundTurnIds,
-  unboundTurnError,
+  refusedTurns,
+  replyVisibleSql,
+  turnConversations,
+  turnConversationsSql,
+  withoutForeignReply,
   withMemberSupersession,
   sameBindingSql,
   turnConversationSql,
   visibleInSql,
   type TurnBinding,
 } from './crew/bindings.ts';
+import { chatReactionSql, reactionWakes } from './crew/chats.ts';
 
 const queue = 'thread-drain';
 const cardInteractions = createCardInteractions(pool, ownerId);
@@ -559,11 +563,13 @@ async function assertReplyTarget(
   threadId: string,
   messageId?: string,
   lock = false,
+  conversations: string[] = [threadId],
 ) {
   if (!messageId) return;
   const target = await client.query(
-    `SELECT 1 FROM messages WHERE id=$1 AND owner_id=$2 AND thread_id=$3 AND hidden_at IS NULL${lock ? ' FOR SHARE' : ''}`,
-    [messageId, ownerId, threadId],
+    `SELECT 1 FROM messages WHERE id=$1 AND owner_id=$2 AND thread_id=$3 AND hidden_at IS NULL
+       AND ${replyVisibleSql('messages', '$4::uuid[]')}${lock ? ' FOR SHARE' : ''}`,
+    [messageId, ownerId, threadId, conversations],
   );
   if (!target.rowCount) throw httpError('The reply is unavailable in this conversation.', 404);
 }
@@ -652,7 +658,13 @@ export async function insertAssistantMessage(
     attachments = [...attached.values()];
   }
   if (replyToMessageId === undefined) replyToMessageId = turn.taskMessageId ?? null;
-  await assertReplyTarget(client, turn.threadId, replyToMessageId ?? undefined);
+  await assertReplyTarget(
+    client,
+    turn.threadId,
+    replyToMessageId ?? undefined,
+    false,
+    await turnConversations(client, ownerId, turn.turnId, turn.threadId),
+  );
   const id = randomUUID();
   await client.query(
     'INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id,attachments,stream_id,reply_to_message_id,presentation,answer_choices) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)',
@@ -868,6 +880,7 @@ type TaskReply = (
   client: PoolClient,
   threadId: string,
   messageId: string,
+  conversationId: string,
 ) => Promise<
   | { id: string; session_id: string; background: boolean; record(turnId: string): Promise<void> }
   | undefined
@@ -883,6 +896,7 @@ export async function submitUserMessage(
 ): Promise<SubmitUserMessageResult> {
   const stop = options.stopSignal ?? stopSignal();
   validateSource(options.sourceId, options.channel);
+  options = await withoutForeignReply(options.client ?? pool, ownerId, options);
   if (
     options.binding &&
     options.conversationId !== undefined &&
@@ -964,7 +978,9 @@ export async function submitUserMessage(
       if (prior) return { threadId: thread.id, turnId: prior.id, messageId: prior.message_id };
     }
     await messageIntakeSignal(stop, { ...options, threadId: thread.id }, client);
-    await assertReplyTarget(client, thread.id, options.replyToMessageId);
+    await assertReplyTarget(client, thread.id, options.replyToMessageId, false, [
+      options.binding?.conversationId ?? options.conversationId ?? thread.id,
+    ]);
     const routed = async <T extends { id: string }>(target: T | undefined | null | false | '') =>
       target &&
       (await continuesIn(
@@ -1033,7 +1049,9 @@ export async function submitUserMessage(
             },
             markInserted,
           );
-    await assertReplyTarget(client, thread.id, options.replyToMessageId, true);
+    await assertReplyTarget(client, thread.id, options.replyToMessageId, true, [
+      options.binding?.conversationId ?? options.conversationId ?? thread.id,
+    ]);
     if (confirmed && 'turnId' in confirmed) return confirmed;
     if (options.approvalAnswer)
       throw Object.assign(httpError('This approval is no longer waiting for an answer.', 409), {
@@ -1048,7 +1066,12 @@ export async function submitUserMessage(
     const taskTarget = await routed(
       live &&
         options.replyToMessageId &&
-        (await taskReply?.(client, thread.id, options.replyToMessageId)),
+        (await taskReply?.(
+          client,
+          thread.id,
+          options.replyToMessageId,
+          options.binding?.conversationId ?? options.conversationId ?? thread.id,
+        )),
     );
     const question = live
       ? taskTarget ||
@@ -1404,6 +1427,7 @@ export async function reactToAssistantMessage(
     'answer' | 'submit' | 'accepted'
   > = createUserMessageService(),
   replyChannel?: string,
+  source: { conversationId?: string; agentId?: string } = {},
 ) {
   if (reaction !== null && !isMessageReaction(reaction))
     throw httpError('Choose one emoji reaction.', 400);
@@ -1416,16 +1440,29 @@ export async function reactToAssistantMessage(
             `SELECT COALESCE(u.channel,m.delivered_channel,'web') AS channel FROM messages m
              JOIN threads th ON th.id=m.thread_id AND th.owner_id=m.owner_id
              LEFT JOIN turns u ON u.id=m.turn_id AND u.owner_id=m.owner_id
-             WHERE m.id=$1 AND m.owner_id=$2 AND m.role='assistant' AND th.archived_at IS NULL AND m.hidden_at IS NULL`,
-            [messageId, ownerId],
+             WHERE m.id=$1 AND m.owner_id=$2 AND m.role='assistant' AND th.archived_at IS NULL AND m.hidden_at IS NULL
+               AND ${visibleInSql('m.owner_id', 'm.turn_id', 'm.thread_id', 'COALESCE($3::uuid,m.thread_id)')}`,
+            [messageId, ownerId, source.conversationId ?? null],
           )
         ).rows[0]
       : undefined;
+  const chat = source.agentId
+    ? {
+        sessionId: source.conversationId,
+        conversationId: source.conversationId,
+        binding: {
+          agentId: source.agentId,
+          place: 'chat' as const,
+          conversationId: source.conversationId!,
+        },
+      }
+    : {};
   const answer =
     reaction && wake && target
       ? await messages.answer(reaction, {
           channel: replyChannel ?? target.channel,
           replyToMessageId: messageId,
+          ...chat,
         })
       : undefined;
   let accepted: ((channel: string) => void) | undefined;
@@ -1435,18 +1472,20 @@ export async function reactToAssistantMessage(
     const message = (
       await client.query(
         `SELECT m.id,m.reaction,m.reaction_revision,COALESCE(u.channel,m.delivered_channel,'web') AS channel FROM messages m LEFT JOIN turns u ON u.id=m.turn_id AND u.owner_id=m.owner_id
-         WHERE m.id=$1 AND m.owner_id=$2 AND m.role='assistant' AND m.thread_id=$3 AND m.hidden_at IS NULL`,
-        [messageId, ownerId, thread.id],
+         WHERE m.id=$1 AND m.owner_id=$2 AND m.role='assistant' AND m.thread_id=$3 AND m.hidden_at IS NULL
+           AND ${chatReactionSql('$2', '$4::uuid', '$5::uuid')}`,
+        [messageId, ownerId, thread.id, source.conversationId ?? thread.id, source.agentId ?? null],
       )
     ).rows[0];
     if (!message) throw httpError('Message not found.', 404);
+    const waking = (await reactionWakes(client, ownerId, messageId, source)) && wake;
     if (
       message.reaction === reaction ||
       (message.reaction && reaction && reactionEmoji(message.reaction) === reactionEmoji(reaction))
     )
       return { ok: true, reaction: message.reaction };
     const revision = message.reaction_revision + 1;
-    if (reaction && wake) {
+    if (reaction && waking) {
       const channel = replyChannel ?? message.channel;
       accepted = messages.accepted?.();
       await messages.submit(reaction, [], {
@@ -1456,6 +1495,7 @@ export async function reactToAssistantMessage(
         replyToMessageId: messageId,
         answer,
         stopSignal: arrival,
+        ...chat,
       });
       acceptedChannel = channel;
     }
@@ -1955,24 +1995,23 @@ async function claimTurns(threadId: string) {
        ORDER BY created_at,id FOR UPDATE`,
       [threadId, ownerId],
     );
-    const refused = new Set(
-      await unboundTurnIds(
-        client,
-        ownerId,
-        rows.map((row) => row.id as string),
-      ),
+    const refused = await refusedTurns(
+      client,
+      ownerId,
+      rows.map((row) => row.id as string),
     );
     if (refused.size) {
-      await client.query(
-        "UPDATE turns SET status='failed',error=$3,finished_at=now() WHERE id=ANY($1::uuid[]) AND owner_id=$2 AND status='queued'",
-        [[...refused], ownerId, unboundTurnError],
-      );
       for (const row of rows.filter((row) => refused.has(row.id))) {
-        await insertEvent(client, row.id, 'failed', unboundTurnError);
+        const error = refused.get(row.id)!;
+        await client.query(
+          "UPDATE turns SET status='failed',error=$3,finished_at=now() WHERE id=$1 AND owner_id=$2 AND status='queued'",
+          [row.id, ownerId, error],
+        );
+        await insertEvent(client, row.id, 'failed', error);
         await insertAssistantMessage(
           client,
           { threadId, turnId: row.id },
-          unboundTurnError,
+          error,
           [],
           `failure:${row.id}`,
         );
@@ -2137,6 +2176,7 @@ async function loadMessage(messageId: string | null) {
                AND earlier.role='user' AND (earlier.created_at,earlier.id)<(s.created_at,s.id)
            ) AS first_conversation_turn
            FROM messages s LEFT JOIN messages r ON r.id=s.reply_to_message_id AND r.owner_id=s.owner_id AND r.thread_id=s.thread_id AND r.hidden_at IS NULL
+             AND ${replyVisibleSql('r', turnConversationsSql('s.owner_id', 's.turn_id', 's.thread_id'))}
            WHERE s.id=$1 AND s.owner_id=$2`,
           [messageId, ownerId],
         )

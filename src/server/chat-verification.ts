@@ -1,3 +1,4 @@
+// Modified by Hesham Salama: see MODIFICATIONS.md
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import type { CredentialKeyStore } from '../ports/key-store.ts';
@@ -6,11 +7,13 @@ import { classifyVerificationReply, securityCodeIn } from '../shared/verificatio
 import { lockThread } from './thread.ts';
 import { transaction } from './transaction.ts';
 import { supersededSql, waitingTurnSql } from './turn-chain.ts';
+import { visibleInSql } from './crew/bindings.ts';
 
 interface VerificationInput {
   clientMessageId: string;
   channel?: string;
   threadId?: string;
+  conversationId?: string;
   replyToMessageId?: string;
   verificationRequestId?: string;
   receiptOnly?: boolean;
@@ -108,14 +111,15 @@ export async function createChatVerification(
       .digest('hex');
   }
 
-  async function pending(channel = 'web'): Promise<VerificationRequest[]> {
+  async function pending(channel = 'web', conversationId?: string): Promise<VerificationRequest[]> {
     const result = await pool.query<VerificationRequest>(
       `SELECT r.id,u.id AS "turnId",'payment' AS kind
        FROM ${codeRequests} r JOIN turns u ON u.id=r.turn_id
        WHERE r.owner_id=$1 AND u.owner_id=$1 AND u.channel=$2
          AND r.status='pending' AND ${waitingTurnSql('u', 'credentials')}
+         AND ($3::uuid IS NULL OR ${visibleInSql('u.owner_id', 'u.id', 'u.thread_id', '$3::uuid')})
          ORDER BY u.created_at,r.id LIMIT 50`,
-      [options.ownerId, channel],
+      [options.ownerId, channel, conversationId ?? null],
     );
     return result.rows;
   }
@@ -184,13 +188,15 @@ export async function createChatVerification(
       }
       let turnId: string | undefined;
       let requestId = input.verificationRequestId;
+      const conversation = input.conversationId ?? thread.id;
       if (input.replyToMessageId) {
         const target = (
           await client.query(
             `SELECT u.id,q.request_id FROM messages m JOIN turns u ON u.id=m.turn_id
              LEFT JOIN chat_verification_questions q ON q.message_id=m.id
-             WHERE m.id=$1 AND m.owner_id=$2 AND u.owner_id=$2 AND u.channel=$3 AND m.thread_id=$4`,
-            [input.replyToMessageId, options.ownerId, channel, thread.id],
+             WHERE m.id=$1 AND m.owner_id=$2 AND u.owner_id=$2 AND u.channel=$3 AND m.thread_id=$4
+               AND ${visibleInSql('m.owner_id', 'm.turn_id', 'm.thread_id', '$5::uuid')}`,
+            [input.replyToMessageId, options.ownerId, channel, thread.id, conversation],
           )
         ).rows[0];
         if (!target) throw conflict('The reply is unavailable in this conversation.');
@@ -215,14 +221,16 @@ export async function createChatVerification(
            AND r.status='pending' AND u.channel='web'
            AND ${waitingTurnSql('u', 'credentials')}
            AND ($3::uuid IS NULL OR r.turn_id=$3) AND ($4::text IS NULL OR r.id=$4)
+           AND ${visibleInSql('u.owner_id', 'u.id', 'u.thread_id', '$6::uuid')}
            ORDER BY u.created_at,r.id LIMIT 2`,
-        [options.ownerId, channel, turnId ?? null, requestId ?? null, thread.id],
+        [options.ownerId, channel, turnId ?? null, requestId ?? null, thread.id, conversation],
       );
       if (!requests.rowCount) {
         if (requestId) throw conflict(unavailableMessage);
         const waiting = (
-          await client.query<{ channel: string }>(
-            `SELECT u.channel FROM ${codeRequests} r JOIN turns u ON u.id=r.turn_id
+          await client.query<{ channel: string; elsewhere: boolean }>(
+            `SELECT u.channel,NOT ${visibleInSql('u.owner_id', 'u.id', 'u.thread_id', '$6::uuid')} AS elsewhere
+             FROM ${codeRequests} r JOIN turns u ON u.id=r.turn_id
              WHERE r.owner_id=$1 AND u.owner_id=$1 AND r.thread_id=$3 AND r.status='pending'
                AND (u.status IN ('queued','running','waiting')
                  OR COALESCE(u.finished_at,u.created_at)>now()-interval '10 minutes')
@@ -231,14 +239,16 @@ export async function createChatVerification(
                  `newer.created_at>u.created_at AND newer.created_at<now()-interval '10 minutes'`,
                )})
                AND ($4::boolean OR u.channel=$2) LIMIT 1`,
-            [options.ownerId, channel, thread.id, codeLike, turnId ?? null],
+            [options.ownerId, channel, thread.id, codeLike, turnId ?? null, conversation],
           )
         ).rows[0];
         if (waiting)
           throw conflict(
-            waiting.channel !== channel
-              ? 'Open the secure payment link in Nod. Nod did not use this code.'
-              : securityCodeOnly,
+            waiting.elsewhere
+              ? 'A payment in another chat is waiting for its security code. Nod did not use this code: answer it in that chat.'
+              : waiting.channel !== channel
+                ? 'Open the secure payment link in Nod. Nod did not use this code.'
+                : securityCodeOnly,
           );
         await input.persistOrdinary?.(client);
         return;
