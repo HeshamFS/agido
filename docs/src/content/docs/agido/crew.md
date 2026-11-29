@@ -51,7 +51,7 @@ Once you have an agent besides the primary, the sidebar lists **Agents** under C
 - The agent answers in its persona, with the model you chose for it, and sees only its own chat. Two agent chats can work at the same time, and their replies never stream into another chat.
 - The agent can start its own tasks. A task it starts runs as that agent and shows in its chat. In its chat it can list, update, stop and send updates only to its own tasks; it cannot stop all work.
 - A reply to a message in this chat reaches only this chat's work. Replying here to another agent's message is an ordinary message to this agent, sent without the reply or its quote, and a chat never shows a reply preview from another chat.
-- A reaction counts only in the chat it was sent from, on a message that chat shows. Reacting there wakes only that chat's agent. A reaction on a message from before Start fresh, or in an archived agent's chat, is saved and wakes nothing.
+- A reaction counts only in the chat it was sent from, on a message that chat shows. Reacting there wakes only that chat's agent. A reaction on a message from before Start fresh is saved and wakes nothing. An archived agent's chat is read-only, so a reaction there is refused.
 - Voice notes stay in the main chat, so an agent chat has no record button.
 - Approvals for an agent's actions appear in its chat and are answered there.
 

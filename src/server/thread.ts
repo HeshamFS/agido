@@ -1478,7 +1478,7 @@ export async function reactToAssistantMessage(
       )
     ).rows[0];
     if (!message) throw httpError('Message not found.', 404);
-    const waking = wake && (await reactionWakes(client, ownerId, messageId, source));
+    const waking = (await reactionWakes(client, ownerId, messageId, source)) && wake;
     if (
       message.reaction === reaction ||
       (message.reaction && reaction && reactionEmoji(message.reaction) === reactionEmoji(reaction))

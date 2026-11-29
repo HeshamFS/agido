@@ -314,16 +314,21 @@ export async function reactionWakes(
 ) {
   if (!source.agentId) return true;
   const agent = (
-    await client.query<{ session_id: string | null; archived: boolean; current: boolean }>(
-      `SELECT ca.session_id,ca.archived_at IS NOT NULL AS archived,
+    await client.query<{
+      name: string;
+      session_id: string | null;
+      archived: boolean;
+      current: boolean;
+    }>(
+      `SELECT ca.name,ca.session_id,ca.archived_at IS NOT NULL AS archived,
          EXISTS (SELECT 1 FROM messages m WHERE m.owner_id=ca.owner_id AND m.id=$3
            AND ${visibleInSql('m.owner_id', 'm.turn_id', 'm.thread_id', 'ca.session_id')}) AS current
        FROM crew_agents ca WHERE ca.owner_id=$1 AND ca.id=$2 FOR SHARE OF ca`,
       [ownerId, source.agentId, messageId],
     )
   ).rows[0];
-  if (!agent || agent.archived || !agent.current || agent.session_id !== source.conversationId)
-    return false;
+  if (agent?.archived) throw crewFailure(409, archivedError(agent.name));
+  if (!agent || !agent.current || agent.session_id !== source.conversationId) return false;
   await admitAgent(client, ownerId, {
     agentId: source.agentId,
     place: 'chat',

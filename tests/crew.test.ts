@@ -3740,7 +3740,29 @@ async function agentChatCases(
     const read = await request('GET', `/api/messages?agentId=${jobHunter}`);
     assert.equal(read.statusCode, 200, read.body);
     assert.ok(read.json().messages.length > 0);
-    await reactsQuietly(jobHunter, (await sessionOf(jobHunter))!);
+    const archivedTarget = (
+      await pool.query(
+        `SELECT m.id FROM messages m JOIN crew_turns ct ON ct.turn_id=m.turn_id
+         WHERE m.role='assistant' AND ct.agent_id=$1 AND ct.conversation_id=$2 AND m.hidden_at IS NULL
+         ORDER BY m.created_at DESC LIMIT 1`,
+        [jobHunter, (await sessionOf(jobHunter))!],
+      )
+    ).rows[0].id as string;
+    const reactionFields = async () =>
+      (
+        await pool.query('SELECT reaction,reaction_revision FROM messages WHERE id=$1', [
+          archivedTarget,
+        ])
+      ).rows[0];
+    const fieldsBefore = await reactionFields();
+    const turnsBefore = (await pool.query('SELECT count(*)::int AS n FROM turns')).rows[0].n;
+    const archivedReaction = await request('POST', `/api/messages/${archivedTarget}/reaction`, {
+      reaction: '👍',
+      agentId: jobHunter,
+    });
+    assert.equal(archivedReaction.statusCode, 409, archivedReaction.body);
+    assert.deepEqual(await reactionFields(), fieldsBefore);
+    assert.equal((await pool.query('SELECT count(*)::int AS n FROM turns')).rows[0].n, turnsBefore);
     const refused = await send('Synthetic message to an archived agent', jobHunter);
     assert.equal(refused.statusCode, 409, refused.body);
     assert.equal(refused.json().error ?? refused.json().message, 'Job Hunter is archived.');
