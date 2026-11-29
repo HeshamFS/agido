@@ -1,3 +1,4 @@
+// Modified by Hesham Salama: see MODIFICATIONS.md
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { App } from './app';
@@ -64,6 +65,9 @@ import './components/sidebar-unread.css';
 import './components/sidebar-toggle.css';
 import './components/action-menu.css';
 import './components/tooltip.css';
+import './components/about/about.css';
+import './components/backup-status/backup-status.css';
+import './components/crew/crew.css';
 
 initializeTheme();
 initializeFocusVisibility();

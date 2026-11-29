@@ -12,7 +12,6 @@ import {
   Loading,
   Notice,
 } from '../ui';
-import './about.css';
 
 const commit = /^[0-9a-f]{40}$/i;
 

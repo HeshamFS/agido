@@ -27,7 +27,6 @@ import {
   Input,
   Notice,
 } from '../ui';
-import './crew.css';
 
 export type EditorTarget =
   | { kind: 'create'; template: CrewTemplate | null; primary: boolean }
