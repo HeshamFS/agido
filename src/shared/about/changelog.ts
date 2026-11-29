@@ -7,6 +7,7 @@ export const changelog: ChangelogEntry[] = [
   {
     date: '2026-11-29',
     changes: [
+      'Once you create an agent, every piece of work belongs to one agent and conversation: a yes or an approval in one chat approves only that chat’s cards, and words said in another chat can only limit an action.',
       'A new Crew page creates and manages agents from a blank form or a starter template, names your primary agent, and archives and restores agents.',
       'Backup has its own place at the end of Settings, and About opens from the Settings sidebar with the version, licence links and every change.',
       'Settings shows the running version, the licence and these recent changes.',

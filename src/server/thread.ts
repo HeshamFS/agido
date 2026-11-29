@@ -1,3 +1,4 @@
+// Modified by Hesham Salama: see MODIFICATIONS.md
 import {
   mapFrame,
   pictureAlt,
@@ -86,6 +87,14 @@ import { redactSecretText } from './redaction.ts';
 import { backgroundVisibilitySql, loadConversationLanguage } from './communication.ts';
 import { resemblesTaskAcknowledgement } from '../shared/task-ack.ts';
 import { createCardInteractions } from './card-interactions.ts';
+import {
+  bindTurn,
+  chatSessionSql,
+  sameBindingSql,
+  turnConversationSql,
+  visibleInSql,
+  type TurnBinding,
+} from './crew/bindings.ts';
 
 const queue = 'thread-drain';
 const cardInteractions = createCardInteractions(pool, ownerId);
@@ -221,8 +230,12 @@ interface EnqueueTurnOptions {
   proactive?: boolean;
   startAfter?: Date;
   client?: PoolClient;
+  binding?: TurnBinding;
 }
 interface SubmitUserMessageOptions {
+  sessionId?: string;
+  conversationId?: string;
+  binding?: TurnBinding;
   chatClearedAt?: string | null;
   threadId?: string;
   sourceId?: string;
@@ -740,6 +753,7 @@ export async function enqueueTurn(prompt: string, options: EnqueueTurnOptions) {
           options.sourceId,
         ])
       ).rows[0].id as string;
+    await bindTurn(client, ownerId, id, options.binding);
     await sendDrain(client, thread.id, options.startAfter);
     return id;
   };
@@ -838,6 +852,7 @@ async function readAnswer(
     text,
     channel: options.channel ?? 'web',
     threadId,
+    conversationId: options.conversationId,
     replyToMessageId: options.replyToMessageId,
     seenMessageId: options.seenMessageId,
     hasAttachments,
@@ -868,6 +883,7 @@ export async function submitUserMessage(
     text,
     displayText: options.displayText,
     channel,
+    conversationId: options.conversationId,
     replyToMessageId: options.replyToMessageId,
     seenMessageId: options.seenMessageId,
     clientMessageId: options.clientMessageId,
@@ -1016,15 +1032,21 @@ export async function submitUserMessage(
           await client.query(
             `SELECT u.id,u.session_id,u.background FROM turns u JOIN messages m ON m.turn_id=u.id AND m.owner_id=u.owner_id
        WHERE u.owner_id=$1 AND u.thread_id=$2 AND (u.channel=$3 OR $4::uuid IS NOT NULL) AND u.status='waiting' AND u.waiting_reason='question'
-         AND m.role='assistant' AND (($4::uuid IS NOT NULL AND m.id=$4) OR ($4::uuid IS NULL AND u.session_id=$2))
+         AND m.role='assistant' AND (($4::uuid IS NOT NULL AND m.id=$4) OR ($4::uuid IS NULL AND u.session_id=$5))
          AND m.id=(SELECT q.id FROM messages q WHERE q.turn_id=u.id AND q.owner_id=u.owner_id AND q.role='assistant' ORDER BY q.created_at DESC,q.id DESC LIMIT 1)
          AND NOT ${laterSupersedingTurnSql}
        ORDER BY m.created_at DESC,m.id DESC LIMIT 1`,
-            [ownerId, thread.id, channel, options.replyToMessageId ?? null],
+            [
+              ownerId,
+              thread.id,
+              channel,
+              options.replyToMessageId ?? null,
+              options.sessionId ?? thread.id,
+            ],
           )
         ).rows[0]
       : undefined;
-    const sessionId = question?.session_id ?? thread.id;
+    const sessionId = question?.session_id ?? options.sessionId ?? thread.id;
     const coalesce =
       live &&
       burstCoalesceMs > 0 &&
@@ -1052,6 +1074,7 @@ export async function submitUserMessage(
         startAfter,
       ],
     );
+    await bindTurn(client, ownerId, turnId, question ? undefined : options.binding);
     if (taskTarget) await taskTarget.record(turnId);
     if (live) {
       await confirmAction?.close(client, sessionId, turnId);
@@ -1133,26 +1156,37 @@ async function withdraw(client: PoolClient, turnIds: string[], wholeRequest: boo
 export async function cancelTurns(
   client: PoolClient,
   threadId: string,
-  scope: { sessionId?: string; background?: boolean; withdrawRequest?: boolean } = {},
+  scope: {
+    sessionId?: string;
+    background?: boolean;
+    withdrawRequest?: boolean;
+    turnIds?: string[];
+  } = {},
   analytics?: CaptureAnalytics,
   actor: 'owner' | 'agent' = 'owner',
 ) {
   const capture = snapshotAnalytics(analytics);
-  if (!scope.sessionId && !scope.background) {
+  if (!scope.sessionId && !scope.background && !scope.turnIds) {
     nextStop.abort();
     nextStop = new AbortController();
   }
-  const values = [threadId, ownerId, scope.sessionId ?? null, scope.background ?? false];
+  const values = [
+    threadId,
+    ownerId,
+    scope.sessionId ?? null,
+    scope.background ?? false,
+    scope.turnIds ?? null,
+  ];
   const candidates = await client.query<{ id: string; live: boolean }>(
     `SELECT u.id,u.status<>'waiting' OR NOT ${laterSupersedingTurnSql} AS live FROM turns u
-     WHERE u.thread_id=$1 AND u.owner_id=$2 AND ($3::uuid IS NULL OR u.session_id=$3) AND (NOT $4 OR u.session_id<>$1) AND u.status IN ('queued','running','waiting')`,
+     WHERE u.thread_id=$1 AND u.owner_id=$2 AND ($3::uuid IS NULL OR u.session_id=$3) AND (NOT $4 OR u.session_id<>$1) AND ($5::uuid[] IS NULL OR u.id=ANY($5::uuid[])) AND u.status IN ('queued','running','waiting')`,
     values,
   );
   const cancelledIds = candidates.rows.map(({ id }) => id);
   abortTurns(cancelledIds);
   afterCommit(client, () => abortTurns(cancelledIds));
   const current = await client.query(
-    "UPDATE turns SET status='cancelled',finished_at=now() WHERE thread_id=$1 AND owner_id=$2 AND ($3::uuid IS NULL OR session_id=$3) AND (NOT $4 OR session_id<>$1) AND status IN ('queued','running','waiting') RETURNING id,session_id",
+    "UPDATE turns SET status='cancelled',finished_at=now() WHERE thread_id=$1 AND owner_id=$2 AND ($3::uuid IS NULL OR session_id=$3) AND (NOT $4 OR session_id<>$1) AND ($5::uuid[] IS NULL OR id=ANY($5::uuid[])) AND status IN ('queued','running','waiting') RETURNING id,session_id",
     values,
   );
   if (actor === 'owner' && scope.withdrawRequest !== false) {
@@ -1167,7 +1201,7 @@ export async function cancelTurns(
     await client.query(
       `SELECT DISTINCT to_jsonb(u)->>'task_id' AS id FROM turns u
        WHERE u.thread_id=$1 AND u.owner_id=$2 AND ($3::uuid IS NULL OR u.session_id=$3) AND (NOT $4 OR u.session_id<>$1)
-         AND to_jsonb(u)->>'task_id' IS NOT NULL`,
+         AND ($5::uuid[] IS NULL OR u.id=ANY($5::uuid[])) AND to_jsonb(u)->>'task_id' IS NOT NULL`,
       values,
     )
   ).rows.map((row) => row.id);
@@ -1309,6 +1343,7 @@ export async function clearChatContext(
        VALUES($1,$2,$3,$3,'user',$4,$5,'/clear',$6,'succeeded',now())`,
       [turnId, ownerId, thread.id, `clear:${messageId}`, messageId, channel],
     );
+    await bindTurn(client, ownerId, turnId);
     await client.query(
       'UPDATE threads SET chat_restarted_at=clock_timestamp(),chat_cleared_at=clock_timestamp(),updated_at=now() WHERE id=$1 AND owner_id=$2',
       [thread.id, ownerId],
@@ -1934,7 +1969,8 @@ async function takeQueuedMessages(turnId: string, sessionId: string, channel: st
   return transaction(async (client) => {
     const thread = await lockThread(client);
     const { rows } = await client.query(
-      `SELECT u.id,u.status,u.source,u.channel,u.message_id,u.prompt,to_jsonb(u)->>'task_id' AS task_id,(to_jsonb(u)->>'task_revision')::integer AS task_revision FROM turns u
+      `SELECT u.id,u.status,u.source,u.channel,u.message_id,u.prompt,to_jsonb(u)->>'task_id' AS task_id,(to_jsonb(u)->>'task_revision')::integer AS task_revision,
+         ${sameBindingSql('u.owner_id', 'u.id', '$3::uuid', 'u.thread_id')} AS same_binding FROM turns u
        WHERE u.thread_id=$1 AND u.owner_id=$2 AND u.session_id=$4 AND (u.status='queued' OR u.id=$3)
        ORDER BY u.created_at,u.id FOR UPDATE OF u`,
       [thread.id, ownerId, turnId, sessionId],
@@ -1942,7 +1978,11 @@ async function takeQueuedMessages(turnId: string, sessionId: string, channel: st
     if (!rows.some((row) => row.id === turnId && row.status === 'running')) throw turnStopped();
     const queued = rows.filter((row) => row.status === 'queued');
     const end = queued.findIndex(
-      (row) => !['user', 'task'].includes(row.source) || row.channel !== channel || !row.message_id,
+      (row) =>
+        !['user', 'task'].includes(row.source) ||
+        row.channel !== channel ||
+        !row.message_id ||
+        !row.same_binding,
     );
     const taken = end < 0 ? queued : queued.slice(0, end);
     if (!taken.length) return [];
@@ -1970,16 +2010,25 @@ async function takeQueuedMessages(turnId: string, sessionId: string, channel: st
   }, pool);
 }
 
-async function hasQueuedMessages(sessionId: string, channel: string) {
-  const { rows } = await pool.query<{ source: string; channel: string; message_id: string | null }>(
-    `SELECT u.source,u.channel,u.message_id FROM turns u
+async function hasQueuedMessages(sessionId: string, channel: string, turnId: string) {
+  const { rows } = await pool.query<{
+    source: string;
+    channel: string;
+    message_id: string | null;
+    same_binding: boolean;
+  }>(
+    `SELECT u.source,u.channel,u.message_id,${sameBindingSql('u.owner_id', 'u.id', '$3::uuid', 'u.thread_id')} AS same_binding FROM turns u
      WHERE u.owner_id=$1 AND u.session_id=$2 AND u.status='queued'
      ORDER BY u.created_at,u.id LIMIT 1`,
-    [ownerId, sessionId],
+    [ownerId, sessionId, turnId],
   );
   const next = rows[0];
   return Boolean(
-    next && ['user', 'task'].includes(next.source) && next.channel === channel && next.message_id,
+    next &&
+    ['user', 'task'].includes(next.source) &&
+    next.channel === channel &&
+    next.message_id &&
+    next.same_binding,
   );
 }
 
@@ -2097,7 +2146,8 @@ async function loadTurnContext(turn: any, dependencies: ThreadDependencies) {
        WHERE m.owner_id=$1 AND m.thread_id=$2 AND m.hidden_at IS NULL AND m.id IS DISTINCT FROM $3::uuid
        AND m.approval_answer IS NULL AND NOT (m.role='user' AND ${withdrawnSql('m')})
        AND NOT (m.role='user' AND u.status='queued')
-       AND ($6::uuid<>$2::uuid OR m.created_at>COALESCE(th.chat_restarted_at,'-infinity'))
+       AND (NOT ${chatSessionSql('$1', '$6::uuid', '$2::uuid')} OR m.created_at>COALESCE(th.chat_restarted_at,'-infinity'))
+       AND ${visibleInSql('m.owner_id', 'm.turn_id', 'm.thread_id', turnConversationSql('$1', '$4::uuid', '$2::uuid'))}
        AND (NOT $5::boolean OR ${backgroundVisibilitySql('$6')})
        ORDER BY m.created_at DESC,m.id DESC LIMIT 30) m ORDER BY created_at,id`,
       [ownerId, threadId, sourceMessageId, turn.id, Boolean(turn.background), turn.session_id],
@@ -2136,8 +2186,9 @@ async function loadTurnContext(turn: any, dependencies: ThreadDependencies) {
     pool.query<{ title: string; status: string; createdAt: Date }>(
       `SELECT COALESCE(title,action) AS title,status,created_at AS "createdAt" FROM approvals
          WHERE owner_id=$1 AND thread_id=$2 AND created_at>now()-interval '24 hours'
+           AND ${visibleInSql('approvals.owner_id', 'approvals.turn_id', 'approvals.thread_id', turnConversationSql('$1', '$3::uuid', '$2::uuid'))}
          ORDER BY created_at DESC,id DESC LIMIT 10`,
-      [ownerId, threadId],
+      [ownerId, threadId, turn.id],
     ),
   ]);
   const preference = preferences.rows[0];
@@ -2968,7 +3019,7 @@ async function executeTurn(turn: any, dependencies: ThreadDependencies) {
           ? undefined
           : async () =>
               !(await Promise.resolve(dependencies.spendingLimit?.()).catch(() => true)) &&
-              hasQueuedMessages(turn.session_id, turn.channel),
+              hasQueuedMessages(turn.session_id, turn.channel, turnId),
       createAudio: async (text) => {
         explicitAudio = true;
         const audio = await fenced(() => dependencies.speech.synthesize(text, signal))();

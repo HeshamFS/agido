@@ -201,6 +201,8 @@ import { registerFeedback } from './feedback.ts';
 import { registerAbout } from './about/index.ts';
 import { registerBackupStatus } from './backup-status/index.ts';
 import { registerCrew } from './crew/index.ts';
+import { initializeCrew } from './crew/schema.ts';
+import { requireTurnBinding } from './crew/bindings.ts';
 import { feedbackContext } from './feedback-context.ts';
 import { createPersonalService } from './personal.ts';
 import { createOnboardingSuggestions } from './onboarding-suggestions.ts';
@@ -856,6 +858,7 @@ async function initializeApplication(
   await mkdir(dataRoot, { recursive: true, mode: 0o700 });
   options.starting?.('database');
   await initializeDatabase();
+  await initializeCrew(pool, ownerId);
   await adapters.initialize?.();
   options.starting?.('threads');
   await initializeThreads();
@@ -2556,6 +2559,7 @@ async function initializeApplication(
       reactToMessage: reactions.react,
       proactivity: proactivity.context,
       runTurn: async (context) => {
+        await requireTurnBinding(pool, ownerId, context.turnId);
         const automaticWork =
           !context.currentMessageId &&
           (Boolean(context.proactivity) ||

@@ -1,0 +1,147 @@
+import type { Pool, PoolClient } from 'pg';
+import { ToolFailureError } from '../../ports/agent.ts';
+import type { CrewPlace } from '../../shared/crew/visibility.ts';
+
+export interface TurnBinding {
+  agentId: string | null;
+  place: CrewPlace;
+  conversationId: string;
+  originConversationId?: string | null;
+  chainId?: string | null;
+  seq?: number | null;
+}
+
+export const unboundTurnError =
+  'This work has no crew record, so it did not run. Nothing was sent or changed.';
+
+type Query = Pick<PoolClient, 'query'>;
+
+interface BindingFacts {
+  thread_id: string;
+  session_id: string;
+  source: string;
+  parent_agent_id: string | null;
+  parent_place: CrewPlace | null;
+  parent_conversation_id: string | null;
+  parent_origin_conversation_id: string | null;
+  parent_chain_id: string | null;
+  parent_seq: number | null;
+  session_agent_id: string | null;
+  session_kind: 'chat' | 'group' | 'task' | null;
+  agent_chat_session_id: string | null;
+}
+
+function derivedBinding(facts: BindingFacts): TurnBinding {
+  if (facts.parent_place && facts.parent_conversation_id)
+    return {
+      agentId: facts.parent_agent_id,
+      place: facts.parent_place,
+      conversationId: facts.parent_conversation_id,
+      originConversationId: facts.parent_origin_conversation_id,
+      chainId: facts.parent_chain_id,
+      seq: facts.parent_seq,
+    };
+  if (facts.source === 'schedule')
+    return { agentId: null, place: 'schedule', conversationId: facts.thread_id };
+  if (facts.session_kind)
+    return {
+      agentId: facts.session_agent_id,
+      place: facts.session_kind,
+      conversationId:
+        facts.session_kind === 'task'
+          ? (facts.agent_chat_session_id ?? facts.thread_id)
+          : facts.session_id,
+    };
+  return {
+    agentId: null,
+    place:
+      facts.source === 'task'
+        ? 'task'
+        : facts.source === 'user' && facts.session_id === facts.thread_id
+          ? 'chat'
+          : 'event',
+    conversationId: facts.thread_id,
+  };
+}
+
+export async function bindTurn(
+  client: Query,
+  ownerId: string,
+  turnId: string,
+  explicit?: TurnBinding,
+) {
+  let binding = explicit;
+  if (!binding) {
+    const facts = (
+      await client.query<BindingFacts>(
+        `SELECT u.thread_id,u.session_id,u.source,
+           pb.agent_id AS parent_agent_id,pb.place AS parent_place,pb.conversation_id AS parent_conversation_id,
+           pb.origin_conversation_id AS parent_origin_conversation_id,pb.chain_id AS parent_chain_id,pb.seq AS parent_seq,
+           cs.agent_id AS session_agent_id,cs.kind AS session_kind,ca.session_id AS agent_chat_session_id
+         FROM turns u
+         LEFT JOIN turns p ON p.id=u.parent_turn_id AND p.owner_id=u.owner_id AND p.session_id=u.session_id
+         LEFT JOIN crew_turns pb ON pb.owner_id=u.owner_id AND pb.turn_id=p.id
+         LEFT JOIN crew_sessions cs ON cs.owner_id=u.owner_id AND cs.session_id=u.session_id
+         LEFT JOIN crew_agents ca ON ca.owner_id=u.owner_id AND ca.id=cs.agent_id
+         WHERE u.id=$1 AND u.owner_id=$2`,
+        [turnId, ownerId],
+      )
+    ).rows[0];
+    if (!facts) throw new Error('The crew record could not be written: the turn does not exist.');
+    binding = derivedBinding(facts);
+  }
+  await client.query(
+    `INSERT INTO crew_turns(turn_id,owner_id,agent_id,place,conversation_id,origin_conversation_id,chain_id,seq)
+     VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,
+    [
+      turnId,
+      ownerId,
+      binding.agentId,
+      binding.place,
+      binding.conversationId,
+      binding.originConversationId ?? null,
+      binding.chainId ?? null,
+      binding.seq ?? null,
+    ],
+  );
+  return binding;
+}
+
+export async function requireTurnBinding(
+  database: Pick<Pool, 'query'>,
+  ownerId: string,
+  turnId: string,
+) {
+  const { rows } = await database.query<{ active: boolean; bound: boolean }>(
+    `SELECT EXISTS (SELECT 1 FROM crew_activation WHERE owner_id=$1) AS active,
+       EXISTS (SELECT 1 FROM crew_turns WHERE owner_id=$1 AND turn_id=$2) AS bound`,
+    [ownerId, turnId],
+  );
+  if (rows[0]?.active && !rows[0].bound)
+    throw Object.assign(new ToolFailureError(unboundTurnError), { notRun: true });
+}
+
+const bindingOf = (owner: string, turn: string) =>
+  `FROM crew_turns ct WHERE ct.owner_id=${owner} AND ct.turn_id=${turn}`;
+
+export const turnConversationSql = (owner: string, turn: string, thread: string) =>
+  `COALESCE((SELECT ct.conversation_id ${bindingOf(owner, turn)}),${thread})`;
+
+export const turnAgentSql = (owner: string, turn: string) =>
+  `(SELECT ct.agent_id ${bindingOf(owner, turn)})`;
+
+export const visibleInSql = (owner: string, turn: string, thread: string, conversation: string) =>
+  `COALESCE((SELECT ct.conversation_id=${conversation} OR ct.origin_conversation_id IS NOT DISTINCT FROM ${conversation} ${bindingOf(owner, turn)}),${thread}=${conversation})`;
+
+export const boundToSql = (owner: string, turn: string, thread: string, conversation: string) =>
+  `${turnConversationSql(owner, turn, thread)}=${conversation}`;
+
+export const sameBindingSql = (owner: string, turn: string, other: string, thread: string) =>
+  `(${turnAgentSql(owner, turn)} IS NOT DISTINCT FROM ${turnAgentSql(owner, other)} AND ${turnConversationSql(owner, turn, thread)}=${turnConversationSql(owner, other, thread)})`;
+
+export const otherGroupMemberSql = (owner: string, turn: string, other: string) =>
+  `EXISTS (SELECT 1 FROM crew_turns theirs JOIN crew_turns mine ON mine.owner_id=theirs.owner_id AND mine.turn_id=${other}
+    WHERE theirs.owner_id=${owner} AND theirs.turn_id=${turn} AND theirs.place='group' AND theirs.agent_id IS DISTINCT FROM mine.agent_id)`;
+
+export const chatSessionSql = (owner: string, session: string, thread: string) =>
+  `(${session}=${thread} OR EXISTS (SELECT 1 FROM crew_sessions cs WHERE cs.owner_id=${owner} AND cs.session_id=${session} AND cs.kind='chat'))`;

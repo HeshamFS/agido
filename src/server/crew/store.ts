@@ -1,5 +1,6 @@
 import type { Pool, PoolClient } from 'pg';
 import { transaction } from '../transaction.ts';
+import { activateCrew } from './schema.ts';
 import {
   primaryArchiveError,
   primaryScopeError,
@@ -180,22 +181,25 @@ export function createCrewStore(pool: Pool, ownerId: string, readers: CrewReader
     const scope = createScope(input.scope, primary ? allScope : template?.scope);
     validateScope(scope, primary);
     try {
-      const result = await pool.query<AgentRow>(
-        `INSERT INTO crew_agents(owner_id,name,role,persona,accent,voice,model,is_primary,scope)
-         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING ${columns}`,
-        [
-          ownerId,
-          name,
-          input.role ?? template?.role ?? '',
-          input.persona ?? template?.persona ?? '',
-          input.accent ?? template?.accent ?? 'teal',
-          input.voice ?? null,
-          input.model ? JSON.stringify(input.model) : null,
-          primary,
-          JSON.stringify(scope),
-        ],
-      );
-      return view(result.rows[0]);
+      return await transaction(async (client: PoolClient) => {
+        const result = await client.query<AgentRow>(
+          `INSERT INTO crew_agents(owner_id,name,role,persona,accent,voice,model,is_primary,scope)
+           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING ${columns}`,
+          [
+            ownerId,
+            name,
+            input.role ?? template?.role ?? '',
+            input.persona ?? template?.persona ?? '',
+            input.accent ?? template?.accent ?? 'teal',
+            input.voice ?? null,
+            input.model ? JSON.stringify(input.model) : null,
+            primary,
+            JSON.stringify(scope),
+          ],
+        );
+        await activateCrew(client, ownerId);
+        return view(result.rows[0]);
+      }, pool);
     } catch (error) {
       translate(error, name);
     }

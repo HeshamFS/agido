@@ -1,8 +1,10 @@
+// Modified by Hesham Salama: see MODIFICATIONS.md
 import type { Pool } from 'pg';
 import { withdrawnSql } from './turn-chain.ts';
 import { isMessageReaction } from '../shared/emoji.ts';
 import { presentationSchema, presentationText } from '../shared/presentation.ts';
 import type { TrustWords } from './trust-basis.ts';
+import { ownerWordsScope, ownerWordsSql } from './crew/evidence.ts';
 
 export interface OwnerInput {
   id: string | null;
@@ -188,18 +190,21 @@ export async function recentOwnerWords(
   requestIds: string[],
   taskId: string | null = null,
 ) {
+  const scope = await ownerWordsScope(pool, ownerId, threadId, requestIds, taskId);
+  const crew = ownerWordsSql(taskId ? 5 : 4);
   const { rows } = await pool.query<{
     id: string;
     text: string;
     created_at: Date;
     answer: boolean;
+    inside: boolean;
     reply_id: string | null;
     reply_text: string | null;
     reply_presentation: unknown;
     reply_withdrawn: boolean | null;
   }>(
     `WITH cleared AS (SELECT COALESCE((SELECT chat_cleared_at FROM threads WHERE id=$2 AND owner_id=$1),'-infinity'::timestamptz) AS at),
-     visible AS NOT MATERIALIZED (SELECT m.id,m.created_at FROM messages m
+     visible AS NOT MATERIALIZED (SELECT m.id,m.created_at,m.role,${crew.inside('m')} AS inside FROM messages m
          WHERE m.owner_id=$1 AND m.thread_id=$2 AND m.hidden_at IS NULL
            AND (m.role='user' OR (m.role='assistant' AND m.turn_id IS NOT NULL))
            AND (m.text<>'' OR m.presentation IS NOT NULL)${
@@ -214,14 +219,14 @@ export async function recentOwnerWords(
          ? 'SELECT t.created_at FROM tasks t WHERE t.id=$4::uuid AND t.owner_id=$1'
          : 'SELECT m.created_at FROM messages m WHERE m.owner_id=$1 AND m.thread_id=$2 AND m.id=ANY($3::uuid[])'
      }),
-     recent AS (${
+     recent AS (${crew.others} UNION ${
        taskId
          ? ''
-         : `(SELECT v.id FROM visible v,cleared WHERE v.created_at>=cleared.at
+         : `(SELECT v.id FROM visible v,cleared WHERE v.inside AND v.created_at>=cleared.at
            AND v.created_at>now()-interval '24 hours'
            ORDER BY v.created_at DESC,v.id DESC LIMIT ${recentMessages}) UNION `
      }SELECT w.id FROM anchors r,cleared,LATERAL (SELECT v.id FROM visible v
-           WHERE v.created_at<=r.created_at AND v.created_at>r.created_at-interval '24 hours'
+           WHERE v.inside AND v.created_at<=r.created_at AND v.created_at>r.created_at-interval '24 hours'
              AND v.created_at>=CASE WHEN r.created_at>=cleared.at THEN cleared.at ELSE '-infinity'::timestamptz END
            ORDER BY v.created_at DESC,v.id DESC LIMIT ${recentMessages}) w${
              taskId
@@ -233,20 +238,20 @@ export async function recentOwnerWords(
      SELECT m.id,m.text,m.created_at,r.id AS reply_id,r.text AS reply_text,r.presentation AS reply_presentation,
        r.withdrawn AS reply_withdrawn,EXISTS (SELECT 1 FROM approvals p
          JOIN turns e ON e.id=p.execution_turn_id AND e.owner_id=p.owner_id
-         WHERE p.owner_id=$1 AND e.message_id=m.id) AS answer
+         WHERE p.owner_id=$1 AND e.message_id=m.id) AS answer,${crew.inside('m')} AS inside
      FROM (SELECT id FROM recent UNION SELECT unnest($3::uuid[])) ids
      JOIN messages m ON m.id=ids.id CROSS JOIN cleared
      LEFT JOIN turns u ON u.id=m.turn_id AND u.owner_id=m.owner_id
      LEFT JOIN LATERAL (SELECT a.id,a.text,a.presentation,${withdrawnSql('a')} AS withdrawn FROM messages a
          WHERE a.id=m.reply_to_message_id AND a.owner_id=$1 AND a.thread_id=$2 AND a.role='assistant'
-           AND a.hidden_at IS NULL AND (a.text<>'' OR a.presentation IS NOT NULL)) explicit ON TRUE
+           AND a.hidden_at IS NULL AND (a.text<>'' OR a.presentation IS NOT NULL) AND ${crew.inside('a')}) explicit ON TRUE
      LEFT JOIN LATERAL (SELECT a.id,a.text,a.presentation,${withdrawnSql('a')} AS withdrawn FROM messages a
          JOIN turns t ON t.id=a.turn_id AND t.owner_id=a.owner_id
          WHERE m.reply_to_message_id IS NULL AND a.owner_id=$1 AND a.thread_id=$2 AND a.role='assistant'
            AND a.hidden_at IS NULL AND (a.text<>'' OR a.presentation IS NOT NULL)
            AND (a.created_at,a.id)<(m.created_at,m.id) AND a.created_at>m.created_at-interval '24 hours'
            AND a.created_at>=CASE WHEN m.created_at>=cleared.at THEN cleared.at ELSE '-infinity'::timestamptz END
-           AND t.channel IS NOT DISTINCT FROM u.channel
+           AND t.channel IS NOT DISTINCT FROM u.channel AND ${crew.inside('a')}
          ORDER BY a.created_at DESC,a.id DESC LIMIT 1) implicit ON TRUE
      CROSS JOIN LATERAL (SELECT COALESCE(explicit.id,implicit.id) AS id,COALESCE(explicit.text,implicit.text) AS text,
          CASE WHEN explicit.id IS NOT NULL THEN explicit.presentation ELSE implicit.presentation END AS presentation,
@@ -256,10 +261,13 @@ export async function recentOwnerWords(
        AND m.text NOT IN (SELECT task->>'title' FROM messages offer,jsonb_array_elements(offer.suggestions->'tasks') task
          WHERE offer.owner_id=$1 AND offer.thread_id=$2 AND offer.suggestions IS NOT NULL AND task->>'title' IS NOT NULL)
      ORDER BY m.created_at,m.id`,
-    taskId ? [ownerId, threadId, requestIds, taskId] : [ownerId, threadId, requestIds],
+    taskId
+      ? [ownerId, threadId, requestIds, taskId, ...scope]
+      : [ownerId, threadId, requestIds, ...scope],
   );
   const messages = rows.map((row) => {
-    const replied = row.reply_id && !row.reply_withdrawn;
+    const outside = !row.inside;
+    const replied = row.reply_id && !row.reply_withdrawn && !outside;
     const visual = replied ? presentationSchema.safeParse(row.reply_presentation) : undefined;
     const reply = replied
       ? [row.reply_text ?? '', visual?.success ? presentationText(visual.data) : '']
@@ -270,7 +278,7 @@ export async function recentOwnerWords(
       id: row.id,
       at: row.created_at.toISOString(),
       text: row.text,
-      answer: row.answer,
+      answer: row.answer || outside,
       ...(row.reply_id && reply ? { replyTo: { id: row.reply_id, text: reply } } : {}),
     };
   });

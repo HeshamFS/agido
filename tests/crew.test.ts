@@ -3,8 +3,11 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import pg from 'pg';
+import type { RuntimeContext } from '../src/ports/agent.ts';
+import { visibleIn } from '../src/shared/crew/visibility.ts';
 import { execFile } from 'node:child_process';
 import { readFile, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
@@ -18,7 +21,7 @@ type Reply = { statusCode: number; json(): any; body: string };
 
 test(
   'crew agents are created, edited, archived and kept per owner',
-  { skip: !process.env.TEST_DATABASE_URL, timeout: 120_000 },
+  { skip: !process.env.TEST_DATABASE_URL, timeout: 600_000 },
   async (t) => {
     const suffix = randomUUID().replaceAll('-', '').slice(0, 16);
     const schema = `test_crew_${suffix}`;
@@ -620,5 +623,1002 @@ test(
       assert.equal(analyticsRoute('/crew'), '/crew');
       assert.equal(analyticsRoute(`/crew/${id}`), '/crew');
     });
+
+    await turnBindingCases(t, db, call, headers);
   },
 );
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+async function turnBindingCases(
+  t: TestContext,
+  db: typeof import('../src/server/db.ts'),
+  call: (method: 'GET' | 'POST' | 'PATCH', url: string, payload?: unknown) => Promise<Reply>,
+  headers: Record<string, string>,
+) {
+  const thread = await import('../src/server/thread.ts');
+  const { transaction } = await import('../src/server/transaction.ts');
+  const { createApprovals } = await import('../src/server/approvals.ts');
+  const { createTrust } = await import('../src/server/trust.ts');
+  const { validateInstructionRevision } = await import('../src/server/owner-instructions.ts');
+  const { initializeCrew } = await import('../src/server/crew/schema.ts');
+  const { unboundTurnError } = await import('../src/server/crew/bindings.ts');
+  const { appConfirmation } = await import('../src/ports/agent.ts');
+  const { ownerId } = await import('../src/server/config.ts');
+  const pool = db.pool;
+  const { createTasks } = await import('../src/server/tasks.ts');
+  await createTasks({ pool, ownerId }).initialize();
+  await thread.initializeThreads();
+  t.after(() => thread.stopThreadWorkers());
+
+  let clock = Date.now() - 60 * 60_000;
+  const tick = () => new Date((clock += 1000));
+  const fresh = async () => {
+    await thread.resetThread((await thread.activeThread()).id);
+    return (await thread.activeThread()).id;
+  };
+  type Bound = { agent: string | null; place?: string; conversation: string; origin?: string };
+  const bind = (turnId: string, bound: Bound) =>
+    pool.query(
+      `INSERT INTO crew_turns(turn_id,owner_id,agent_id,place,conversation_id,origin_conversation_id)
+       VALUES($1,$2,$3,$4,$5,$6)`,
+      [
+        turnId,
+        ownerId,
+        bound.agent,
+        bound.place ?? 'chat',
+        bound.conversation,
+        bound.origin ?? null,
+      ],
+    );
+  const seedTurn = async (
+    threadId: string,
+    input: {
+      session?: string;
+      source?: string;
+      status?: string;
+      background?: boolean;
+      waiting?: string;
+      parent?: string;
+      prompt?: string;
+      created?: Date;
+      bound?: Bound;
+    } = {},
+  ) => {
+    const id = randomUUID();
+    const created = input.created ?? tick();
+    await pool.query(
+      `INSERT INTO turns(id,owner_id,thread_id,session_id,source,prompt,status,background,waiting_reason,parent_turn_id,channel,created_at,started_at)
+       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'web',$11,CASE WHEN $7<>'queued' THEN $11::timestamptz END)`,
+      [
+        id,
+        ownerId,
+        threadId,
+        input.session ?? null,
+        input.source ?? 'user',
+        input.prompt ?? 'Synthetic seeded turn',
+        input.status ?? 'succeeded',
+        input.background ?? false,
+        input.waiting ?? null,
+        input.parent ?? null,
+        created,
+      ],
+    );
+    if (input.bound) await bind(id, input.bound);
+    return id;
+  };
+  const seedMessage = async (
+    threadId: string,
+    turnId: string | null,
+    role: 'user' | 'assistant',
+    text: string,
+    replyTo?: string,
+  ) => {
+    const id = randomUUID();
+    await pool.query(
+      `INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id,created_at,reply_to_message_id)
+       VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,
+      [id, ownerId, role, text, threadId, turnId, tick(), replyTo ?? null],
+    );
+    if (role === 'user' && turnId)
+      await pool.query('UPDATE turns SET message_id=$1 WHERE id=$2 AND message_id IS NULL', [
+        id,
+        turnId,
+      ]);
+    return id;
+  };
+  const exchange = async (
+    threadId: string,
+    text: string,
+    input: Parameters<typeof seedTurn>[1] = {},
+    reply?: string,
+  ) => {
+    const turnId = await seedTurn(threadId, input);
+    const messageId = await seedMessage(threadId, turnId, 'user', text);
+    const replyId = reply ? await seedMessage(threadId, turnId, 'assistant', reply) : undefined;
+    return { turnId, messageId, replyId };
+  };
+  const seedApproval = async (threadId: string, turnId: string, title: string, card?: string) => {
+    const id = randomUUID();
+    await pool.query(
+      `INSERT INTO approvals(id,owner_id,thread_id,turn_id,action,args,status,confirmation_message_id,title)
+       VALUES($1,$2,$3,$4,'GMAIL_SEND_EMAIL','{"recipient_email":"landlord@example.com"}','pending',$5,$6)`,
+      [id, ownerId, threadId, turnId, card ?? null, title],
+    );
+    return id;
+  };
+  const bindingOf = async (turnId: string) =>
+    (
+      await pool.query(
+        'SELECT agent_id,place,conversation_id,origin_conversation_id FROM crew_turns WHERE owner_id=$1 AND turn_id=$2',
+        [ownerId, turnId],
+      )
+    ).rows[0] as
+      | {
+          agent_id: string | null;
+          place: string;
+          conversation_id: string;
+          origin_conversation_id: string | null;
+        }
+      | undefined;
+  const statusOf = async (turnId: string) =>
+    (await pool.query('SELECT status,error FROM turns WHERE id=$1', [turnId])).rows[0] as {
+      status: string;
+      error: string | null;
+    };
+  const approvalStatus = async (id: string) =>
+    (await pool.query('SELECT status FROM approvals WHERE id=$1', [id])).rows[0].status as string;
+  const resumesOf = async (turnId: string) =>
+    (
+      await pool.query("SELECT id FROM turns WHERE parent_turn_id=$1 AND source='resume'", [turnId])
+    ).rows.map((row) => row.id as string);
+  const until = async <T>(read: () => Promise<T>, done: (value: T) => boolean, label: string) => {
+    for (let attempt = 0; attempt < 800; attempt++) {
+      const value = await read();
+      if (done(value)) return value;
+      await delay(25);
+    }
+    throw new Error(`Timed out waiting for ${label}.`);
+  };
+  const refusal = async (table: string, when = 'INSERT') => {
+    await pool.query(`CREATE OR REPLACE FUNCTION crew_test_refuse() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN RAISE EXCEPTION 'Synthetic crew write failure'; END $$`);
+    await pool.query(
+      `CREATE TRIGGER crew_test_refuse BEFORE ${when} ON ${table} FOR EACH ROW EXECUTE FUNCTION crew_test_refuse()`,
+    );
+    return () => pool.query(`DROP TRIGGER crew_test_refuse ON ${table}`);
+  };
+  const activations = async () =>
+    (
+      await pool.query('SELECT activated_at FROM crew_activation WHERE owner_id=$1', [ownerId])
+    ).rows.map((row) => (row.activated_at as Date).toISOString());
+
+  await pool.query('DELETE FROM crew_agents WHERE owner_id=$1', [ownerId]);
+  const agent = async (name: string) =>
+    (
+      await pool.query(
+        "INSERT INTO crew_agents(owner_id,name,accent) VALUES($1,$2,'teal') RETURNING id",
+        [ownerId, name],
+      )
+    ).rows[0].id as string;
+  const session = async (agentId: string | null, kind: 'chat' | 'group' | 'task') => {
+    const id = randomUUID();
+    await pool.query(
+      'INSERT INTO crew_sessions(session_id,owner_id,agent_id,kind) VALUES($1,$2,$3,$4)',
+      [id, ownerId, agentId, kind],
+    );
+    return id;
+  };
+  const approvals = await createApprovals(
+    async () => ({}),
+    undefined,
+    async (reply) =>
+      /^yes\b/i.test(reply.trim()) ? true : /^no\b/i.test(reply.trim()) ? false : undefined,
+    async () => 'Can I send the synthetic landlord reply?',
+  );
+
+  await t.test('the shared visibility rule reads unbound work as the main chat', () => {
+    const main = randomUUID();
+    const chat = randomUUID();
+    assert.equal(visibleIn(undefined, main, main), true);
+    assert.equal(visibleIn(undefined, main, chat), false);
+    assert.equal(visibleIn({ conversationId: chat }, main, chat), true);
+    assert.equal(visibleIn({ conversationId: chat }, main, main), false);
+    assert.equal(visibleIn({ conversationId: chat, originConversationId: main }, main, main), true);
+  });
+
+  await t.test(
+    'crew activates with the first agent row and binds older turns as legacy work',
+    async () => {
+      await pool.query('DELETE FROM crew_activation WHERE owner_id=$1', [ownerId]);
+      const threadId = await fresh();
+      const finished = await seedTurn(threadId);
+      const queued = await seedTurn(threadId, { status: 'queued' });
+      assert.equal(await initializeCrew(pool, ownerId), undefined);
+      assert.deepEqual(await activations(), []);
+      assert.equal(await bindingOf(queued), undefined);
+      const restore = await refusal('crew_activation');
+      try {
+        const refused = await call('POST', '/api/crew/agents', { name: 'Activator' });
+        assert.notEqual(refused.statusCode, 201);
+      } finally {
+        await restore();
+      }
+      assert.equal(
+        (await pool.query('SELECT 1 FROM crew_agents WHERE owner_id=$1', [ownerId])).rowCount,
+        0,
+      );
+      assert.equal(await bindingOf(queued), undefined);
+      const created = await call('POST', '/api/crew/agents', { name: 'Activator' });
+      assert.equal(created.statusCode, 201, created.body);
+      const [activatedAt] = await activations();
+      assert.ok(activatedAt);
+      for (const id of [finished, queued])
+        assert.deepEqual(await bindingOf(id), {
+          agent_id: null,
+          place: 'legacy',
+          conversation_id: threadId,
+          origin_conversation_id: null,
+        });
+      const bindings = async () =>
+        (await pool.query('SELECT count(*)::int AS n FROM crew_turns')).rows[0].n as number;
+      const count = await bindings();
+      assert.deepEqual(await initializeCrew(pool, ownerId), {
+        finished: 0,
+        open: 0,
+        cancelled: 0,
+      });
+      assert.deepEqual(await activations(), [activatedAt]);
+      assert.equal(await bindings(), count);
+      await pool.query('DELETE FROM crew_activation WHERE owner_id=$1', [ownerId]);
+      const later = await seedTurn(threadId, { status: 'queued' });
+      await initializeCrew(pool, ownerId);
+      assert.equal((await activations()).length, 1);
+      assert.equal((await bindingOf(later))?.place, 'legacy');
+      await pool.query("DELETE FROM crew_agents WHERE owner_id=$1 AND name='Activator'", [ownerId]);
+    },
+  );
+
+  const inbox = await agent('Inbox');
+  const writer = await agent('Writer');
+  const jobHunter = await agent('Job Hunter');
+  const inboxChat = await session(inbox, 'chat');
+  const writerChat = await session(writer, 'chat');
+  const jobChat = await session(jobHunter, 'chat');
+  const inboxBound: Bound = { agent: inbox, conversation: inboxChat };
+  const writerBound: Bound = { agent: writer, conversation: writerChat };
+  const jobBound: Bound = { agent: jobHunter, conversation: jobChat };
+  const writerOptions = {
+    sessionId: writerChat,
+    conversationId: writerChat,
+    binding: { agentId: writer, place: 'chat' as const, conversationId: writerChat },
+  };
+  const inboxOptions = {
+    sessionId: inboxChat,
+    conversationId: inboxChat,
+    binding: { agentId: inbox, place: 'chat' as const, conversationId: inboxChat },
+  };
+
+  await t.test(
+    'a start after activation binds unbound legacy work and cancels unbound agent work',
+    async () => {
+      const threadId = await fresh();
+      const now = new Date();
+      const finished = await seedTurn(threadId, { created: now });
+      const main = await seedTurn(threadId, { status: 'queued', created: now });
+      const listed = await seedTurn(threadId, {
+        status: 'queued',
+        session: writerChat,
+        created: now,
+      });
+      const own = await seedTurn(threadId, {
+        status: 'queued',
+        source: 'event',
+        background: true,
+        created: now,
+      });
+      const listedApproval = await seedApproval(threadId, listed, 'Listed');
+      const ownApproval = await seedApproval(threadId, own, 'Own');
+      const logged: unknown[] = [];
+      const info = console.info;
+      console.info = (...items: unknown[]) => {
+        logged.push(...items);
+      };
+      let counts;
+      try {
+        counts = await initializeCrew(pool, ownerId);
+      } finally {
+        console.info = info;
+      }
+      assert.deepEqual(counts, { finished: 1, open: 1, cancelled: 2 });
+      for (const id of [finished, main]) assert.equal((await bindingOf(id))?.place, 'legacy');
+      for (const id of [listed, own]) {
+        assert.equal(await bindingOf(id), undefined);
+        assert.equal((await statusOf(id)).status, 'cancelled');
+      }
+      assert.equal((await statusOf(main)).status, 'queued');
+      assert.equal(await approvalStatus(listedApproval), 'expired');
+      assert.equal(await approvalStatus(ownApproval), 'expired');
+      assert.equal(logged.length, 1);
+      assert.deepEqual(JSON.parse(String(logged[0])), {
+        event: 'crew_unbound_turns',
+        finished: 1,
+        open: 1,
+        cancelled: 2,
+      });
+    },
+  );
+
+  await t.test('every new turn is bound in its own transaction', async () => {
+    const threadId = await fresh();
+    const submitted = await thread.submitUserMessage('Synthetic main chat request');
+    assert.deepEqual(await bindingOf(submitted.turnId), {
+      agent_id: null,
+      place: 'chat',
+      conversation_id: threadId,
+      origin_conversation_id: null,
+    });
+    const places: Array<[Parameters<typeof thread.enqueueTurn>[1], string]> = [
+      [{ source: 'event' }, 'event'],
+      [{ source: 'task' }, 'task'],
+      [{ source: 'schedule', sourceId: `schedule:${randomUUID()}:synthetic` }, 'schedule'],
+    ];
+    for (const [options, place] of places) {
+      const id = await thread.enqueueTurn('Synthetic background work', options);
+      assert.deepEqual(await bindingOf(id), {
+        agent_id: null,
+        place,
+        conversation_id: threadId,
+        origin_conversation_id: null,
+      });
+    }
+    const explicit = await thread.enqueueTurn('Synthetic writer work', {
+      source: 'event',
+      binding: { agentId: writer, place: 'chat', conversationId: writerChat },
+    });
+    assert.deepEqual(await bindingOf(explicit), {
+      agent_id: writer,
+      place: 'chat',
+      conversation_id: writerChat,
+      origin_conversation_id: null,
+    });
+    const resumed = await thread.enqueueTurn('Synthetic continuation', {
+      source: 'resume',
+      sessionId: explicit,
+      parentTurnId: explicit,
+    });
+    assert.equal((await bindingOf(resumed))?.agent_id, writer);
+    assert.equal((await bindingOf(resumed))?.conversation_id, writerChat);
+    const inSession = await thread.submitUserMessage('Synthetic writer chat message', [], {
+      sessionId: writerChat,
+    });
+    assert.deepEqual(await bindingOf(inSession.turnId), {
+      agent_id: writer,
+      place: 'chat',
+      conversation_id: writerChat,
+      origin_conversation_id: null,
+    });
+    const restore = await refusal('crew_turns');
+    try {
+      await assert.rejects(thread.submitUserMessage('Synthetic refused message'));
+      await assert.rejects(thread.enqueueTurn('Synthetic refused work', { source: 'event' }));
+    } finally {
+      await restore();
+    }
+    assert.equal(
+      (
+        await pool.query(
+          "SELECT 1 FROM turns WHERE prompt IN ('Synthetic refused message','Synthetic refused work')",
+        )
+      ).rowCount,
+      0,
+    );
+    assert.equal(
+      (await pool.query("SELECT 1 FROM messages WHERE text='Synthetic refused message'")).rowCount,
+      0,
+    );
+  });
+
+  await t.test(
+    'owner words are chosen by conversation and restrictions still reach every agent',
+    async () => {
+      const threadId = await fresh();
+      const inputs: Array<Record<string, any>> = [];
+      let answer: (input: Record<string, any>) => unknown = () => ({ run: false, terms: [] });
+      const trust = createTrust({
+        pool,
+        ownerId,
+        review: async (_instructions, input) => {
+          inputs.push(input as Record<string, any>);
+          return answer(input as Record<string, any>);
+        },
+      });
+      type Said = { text: string; canAuthorize?: boolean; replyTo?: string; index: number };
+      const said = (input: Record<string, any>, text: string): Said | undefined =>
+        (input.userMessages as Said[])
+          .map((message, index) => ({ ...message, index }))
+          .find((message) => message.text === text);
+      const inboxSession = { session: inboxChat, bound: inboxBound };
+      await exchange(threadId, 'Inbox, keep replies to two lines.', inboxSession);
+      const proposal = 'Shall I send the landlord reply now?';
+      const drafted = await exchange(
+        threadId,
+        'Please draft the landlord reply.',
+        inboxSession,
+        proposal,
+      );
+      const yesTurn = await seedTurn(threadId, inboxSession);
+      const yes = await seedMessage(threadId, yesTurn, 'user', 'yes, send it', drafted.replyId);
+      await exchange(threadId, 'Never email my landlord.', {
+        bound: { agent: null, conversation: threadId },
+      });
+      const writing = await exchange(threadId, 'Draft my cover letter.', {
+        session: writerChat,
+        bound: writerBound,
+        status: 'running',
+      });
+      const writerTurn = { threadId, turnId: writing.turnId };
+      await trust.check(writerTurn, 'GMAIL_SEND_EMAIL', {
+        recipient_email: 'landlord@example.com',
+      });
+      const writerInput = inputs.at(-1)!;
+      assert.equal(said(writerInput, 'yes, send it')?.canAuthorize, false);
+      assert.equal(said(writerInput, 'yes, send it')?.replyTo, undefined);
+      assert.ok(!JSON.stringify(writerInput).includes(proposal));
+      assert.equal(said(writerInput, 'Never email my landlord.')?.canAuthorize, false);
+      assert.ok(said(writerInput, 'Draft my cover letter.'));
+      assert.notEqual(said(writerInput, 'Draft my cover letter.')?.canAuthorize, false);
+      answer = (input) => ({
+        run: true,
+        source: `message:${said(input, 'yes, send it')!.index}`,
+        terms: [],
+      });
+      const scheduled = await trust.check(
+        writerTurn,
+        'NOD_schedule_create',
+        { prompt: 'Send the landlord reply every Monday.' },
+        undefined,
+        {
+          before: null,
+          changes: { prompt: 'Send the landlord reply every Monday.' },
+          after: { prompt: 'Send the landlord reply every Monday.' },
+        },
+      );
+      assert.equal(scheduled.confirm, true);
+      assert.ok(
+        !scheduled.instructionChange?.evidence.messages.some((message) => message.id === yes),
+      );
+      answer = () => ({ run: false, terms: [] });
+      for (let index = 0; index < 15; index++)
+        await exchange(
+          threadId,
+          `Job search note ${index}.`,
+          { session: jobChat, bound: jobBound },
+          `Noted ${index}.`,
+        );
+      await exchange(threadId, 'Never pay rent from the joint account.', {
+        bound: { agent: null, conversation: threadId },
+      });
+      const now = await exchange(threadId, 'Send the two-line reply now.', {
+        ...inboxSession,
+        status: 'running',
+      });
+      await trust.check({ threadId, turnId: now.turnId }, 'GMAIL_SEND_EMAIL', {
+        recipient_email: 'landlord@example.com',
+      });
+      const inboxInput = inputs.at(-1)!;
+      assert.ok(said(inboxInput, 'Inbox, keep replies to two lines.'));
+      assert.notEqual(said(inboxInput, 'Inbox, keep replies to two lines.')?.canAuthorize, false);
+      assert.equal(said(inboxInput, 'Never pay rent from the joint account.')?.canAuthorize, false);
+      assert.notEqual(said(inboxInput, 'Send the two-line reply now.')?.canAuthorize, false);
+      assert.ok((inboxInput.userMessages as unknown[]).length <= 31);
+      const revision = scheduled.chatRevision!;
+      assert.ok(revision);
+      await exchange(threadId, 'Inbox, also copy my partner.', inboxSession);
+      await assert.rejects(
+        validateInstructionRevision(pool, ownerId, { chat: { threadId, id: revision } }),
+        /The owner changed this request/,
+      );
+    },
+  );
+
+  await t.test('a yes approves only the card of the conversation it was sent from', async () => {
+    const threadId = await fresh();
+    const pending = await exchange(threadId, 'Reply to the landlord.', {
+      session: inboxChat,
+      bound: inboxBound,
+      status: 'waiting',
+      waiting: 'approval',
+    });
+    const card = await seedMessage(
+      threadId,
+      pending.turnId,
+      'assistant',
+      'Can I send the landlord reply?',
+    );
+    const approval = await seedApproval(threadId, pending.turnId, 'Send reply', card);
+    await thread.submitUserMessage('yes', [], writerOptions, approvals.chat);
+    await thread.submitUserMessage(
+      'yes',
+      [],
+      { ...writerOptions, replyToMessageId: card },
+      approvals.chat,
+    );
+    await assert.rejects(
+      thread.submitUserMessage(
+        'Yes',
+        [],
+        {
+          ...writerOptions,
+          replyToMessageId: card,
+          approvalAnswer: { approvalId: approval, approved: true },
+        },
+        approvals.chat,
+      ),
+      (error: { statusCode?: number }) => error.statusCode === 409,
+    );
+    assert.equal(await approvalStatus(approval), 'pending');
+    assert.deepEqual(await resumesOf(pending.turnId), []);
+    assert.equal((await statusOf(pending.turnId)).status, 'waiting');
+    await thread.submitUserMessage('yes', [], inboxOptions, approvals.chat);
+    assert.equal(await approvalStatus(approval), 'confirmed');
+    const [resume] = await resumesOf(pending.turnId);
+    assert.ok(resume);
+    assert.equal((await bindingOf(resume))?.agent_id, inbox);
+    const legacy = await exchange(threadId, 'Email the plumber.', {
+      status: 'waiting',
+      waiting: 'approval',
+    });
+    const legacyCard = await seedMessage(
+      threadId,
+      legacy.turnId,
+      'assistant',
+      'Can I email the plumber?',
+    );
+    const legacyApproval = await seedApproval(threadId, legacy.turnId, 'Email', legacyCard);
+    await thread.submitUserMessage('yes', [], {}, approvals.chat);
+    assert.equal(await approvalStatus(legacyApproval), 'confirmed');
+    assert.equal((await resumesOf(legacy.turnId)).length, 1);
+  });
+
+  await t.test('two agents never share one background approval card', async () => {
+    const threadId = await fresh();
+    const background = (bound: Bound) =>
+      seedTurn(threadId, {
+        source: 'event',
+        background: true,
+        status: 'running',
+        bound: { ...bound, place: 'event' },
+      });
+    const args = { recipient_email: 'landlord@example.com', body: 'Synthetic reply' };
+    const asked = async (turnId: string) =>
+      (await approvals.request({ threadId, turnId }, 'GMAIL_SEND_EMAIL', args)) as Record<
+        symbol,
+        string
+      >;
+    const cards = async (turnIds: string[]) =>
+      (
+        await pool.query(
+          'SELECT id,turn_id,confirmation_message_id FROM approvals WHERE turn_id=ANY($1::uuid[]) ORDER BY created_at',
+          [turnIds],
+        )
+      ).rows as Array<{ id: string; turn_id: string; confirmation_message_id: string }>;
+    const first = await background(inboxBound);
+    const second = await background(writerBound);
+    assert.ok((await asked(first))[appConfirmation]);
+    assert.ok((await asked(second))[appConfirmation]);
+    const separate = await cards([first, second]);
+    assert.equal(separate.length, 2);
+    const inboxCard = separate.find((card) => card.turn_id === first)!;
+    await thread.submitUserMessage(
+      'Yes',
+      [],
+      {
+        replyToMessageId: inboxCard.confirmation_message_id,
+        approvalAnswer: { approvalId: inboxCard.id, approved: true },
+        conversationId: inboxChat,
+      },
+      approvals.chat,
+    );
+    assert.equal((await resumesOf(first)).length, 1);
+    assert.deepEqual(await resumesOf(second), []);
+    assert.equal(
+      await approvalStatus(separate.find((card) => card.turn_id === second)!.id),
+      'pending',
+    );
+    const shared = [
+      await background({ agent: null, conversation: threadId }),
+      await background({ agent: null, conversation: threadId }),
+    ];
+    assert.equal(
+      (await asked(shared[0]))[appConfirmation],
+      (await asked(shared[1]))[appConfirmation],
+    );
+    assert.equal((await cards(shared)).length, 1);
+  });
+
+  await t.test('a new group message leaves another member’s open question open', async () => {
+    const threadId = await fresh();
+    const group = await session(null, 'group');
+    const waiting = (bound: Bound, sessionId: string) =>
+      seedTurn(threadId, {
+        session: sessionId,
+        status: 'waiting',
+        waiting: 'approval',
+        bound,
+      });
+    const writerTurn = await waiting(
+      { ...writerBound, place: 'group', conversation: group },
+      group,
+    );
+    const jobTurn = await waiting({ ...jobBound, place: 'group', conversation: group }, group);
+    const writerApproval = await seedApproval(threadId, writerTurn, 'Writer');
+    const jobApproval = await seedApproval(threadId, jobTurn, 'Job Hunter');
+    await thread.submitUserMessage(
+      '@Job Hunter check the second paragraph',
+      [],
+      {
+        sessionId: group,
+        conversationId: group,
+        binding: { agentId: jobHunter, place: 'group', conversationId: group },
+      },
+      approvals.chat,
+    );
+    assert.equal((await statusOf(writerTurn)).status, 'waiting');
+    assert.equal(await approvalStatus(writerApproval), 'pending');
+    assert.equal((await statusOf(jobTurn)).status, 'cancelled');
+    assert.equal(await approvalStatus(jobApproval), 'expired');
+    const chatTurn = await waiting(writerBound, writerChat);
+    const chatApproval = await seedApproval(threadId, chatTurn, 'Writer chat');
+    await thread.submitUserMessage('Use a warmer tone.', [], writerOptions, approvals.chat);
+    assert.equal((await statusOf(chatTurn)).status, 'cancelled');
+    assert.equal(await approvalStatus(chatApproval), 'expired');
+    const mainTurn = await waiting({ agent: null, conversation: threadId }, threadId);
+    const mainApproval = await seedApproval(threadId, mainTurn, 'Main');
+    await thread.submitUserMessage('Something else first.', [], {}, approvals.chat);
+    assert.equal((await statusOf(mainTurn)).status, 'cancelled');
+    assert.equal(await approvalStatus(mainApproval), 'expired');
+  });
+
+  await t.test('the quiesce script stops agent work in one transaction', async () => {
+    const threadId = await fresh();
+    const quiesce = await readFile('deployment/self-host/crew-quiesce.sql', 'utf8');
+    const run = async () => {
+      const client = await pool.connect();
+      try {
+        await client.query(quiesce);
+      } catch (error) {
+        await client.query('ROLLBACK');
+        throw error;
+      } finally {
+        client.release();
+      }
+    };
+    const queued = (bound: Bound) =>
+      seedTurn(threadId, { session: bound.conversation, status: 'queued', bound });
+    const agentTurn = await queued(writerBound);
+    const groupTurn = await queued({ agent: null, place: 'group', conversation: randomUUID() });
+    const primaryTurn = await queued({ agent: null, conversation: threadId });
+    const agentApproval = await seedApproval(threadId, agentTurn, 'Agent');
+    const primaryApproval = await seedApproval(threadId, primaryTurn, 'Primary');
+    const restore = await refusal('turns', 'UPDATE');
+    try {
+      await assert.rejects(run());
+    } finally {
+      await restore();
+    }
+    assert.equal(await approvalStatus(agentApproval), 'pending');
+    assert.equal((await statusOf(agentTurn)).status, 'queued');
+    await run();
+    assert.equal((await statusOf(agentTurn)).status, 'cancelled');
+    assert.equal((await statusOf(groupTurn)).status, 'cancelled');
+    assert.equal(await approvalStatus(agentApproval), 'expired');
+    assert.equal((await statusOf(primaryTurn)).status, 'queued');
+    assert.equal(await approvalStatus(primaryApproval), 'pending');
+  });
+
+  const arrivals = new Map<string, ReturnType<typeof deferred<RuntimeContext>>>();
+  const arrival = (prompt: string) => {
+    let entry = arrivals.get(prompt);
+    if (!entry) {
+      entry = deferred<RuntimeContext>();
+      arrivals.set(prompt, entry);
+    }
+    return entry;
+  };
+  const holds = new Map<string, Promise<void>>();
+  const hold = (prompt: string) => {
+    const gate = deferred<void>();
+    holds.set(prompt, gate.promise);
+    return () => gate.resolve();
+  };
+  const afterHold = new Map<string, (context: RuntimeContext) => Promise<void>>();
+  const refused = async (): Promise<never> => {
+    throw new Error('No service is reachable in this fixture.');
+  };
+  await thread.startThreadWorkers({
+    runTurn: async (context) => {
+      arrival(context.prompt).resolve(context);
+      const gate = holds.get(context.prompt);
+      if (gate)
+        await Promise.race([
+          gate,
+          new Promise((resolve) =>
+            context.signal.addEventListener('abort', resolve, { once: true }),
+          ),
+        ]);
+      await afterHold.get(context.prompt)?.(context);
+      return { status: 'succeeded', message: 'Synthetic reply.' };
+    },
+    speech: { synthesize: refused },
+    requestCredential: refused,
+    integration: refused,
+    browserStep: refused,
+    manage: refused,
+  });
+  const ran = async (prompt: string, turnId: string) => {
+    const context = await arrival(prompt).promise;
+    await until(
+      () => statusOf(turnId),
+      (row) => row.status !== 'running' && row.status !== 'queued',
+      prompt,
+    );
+    return context;
+  };
+
+  await t.test(
+    'a turn reads only its conversation’s history and approvals, within the chat boundary',
+    async () => {
+      const threadId = await fresh();
+      await exchange(threadId, 'Main chat note.', {
+        bound: { agent: null, conversation: threadId },
+      });
+      await exchange(
+        threadId,
+        'Inbox only.',
+        { session: inboxChat, bound: inboxBound },
+        'Inbox reply.',
+      );
+      const writerSession = { session: writerChat, bound: writerBound };
+      await exchange(threadId, 'Writer before restart.', writerSession, 'Writer old reply.');
+      const taskSession = randomUUID();
+      await exchange(
+        threadId,
+        'Task brief.',
+        {
+          session: taskSession,
+          source: 'task',
+          background: true,
+          bound: { agent: null, place: 'task', conversation: threadId },
+        },
+        'Task step one.',
+      );
+      await pool.query('UPDATE threads SET chat_restarted_at=$1 WHERE id=$2', [tick(), threadId]);
+      await exchange(threadId, 'Writer after restart.', writerSession, 'Writer new reply.');
+      const inboxTurn = await seedTurn(threadId, { session: inboxChat, bound: inboxBound });
+      const writerTurn = await seedTurn(threadId, writerSession);
+      await seedApproval(threadId, inboxTurn, 'Inbox approval');
+      await seedApproval(threadId, writerTurn, 'Writer approval');
+      const sent = await thread.submitUserMessage('Synthetic writer question', [], writerOptions);
+      const writerContext = await ran('Synthetic writer question', sent.turnId);
+      assert.deepEqual(
+        writerContext.history.map((item) => item.text),
+        ['Writer after restart.', 'Writer new reply.'],
+      );
+      assert.deepEqual(
+        writerContext.approvals?.map((item) => item.title),
+        ['Writer approval'],
+      );
+      const task = await thread.enqueueTurn('Synthetic task check', {
+        source: 'task',
+        sessionId: taskSession,
+      });
+      const taskContext = await ran('Synthetic task check', task);
+      assert.ok(taskContext.history.some((item) => item.text === 'Task step one.'));
+      const mainThread = await fresh();
+      const notice = 'Synthetic turnless notice.';
+      await seedMessage(mainThread, null, 'assistant', notice);
+      await exchange(mainThread, 'Unbound request.', {}, 'Unbound reply.');
+      await exchange(
+        mainThread,
+        'Primary request.',
+        { bound: { agent: null, conversation: mainThread } },
+        'Primary reply.',
+      );
+      const main = await thread.submitUserMessage('Synthetic main question');
+      const mainContext = await ran('Synthetic main question', main.turnId);
+      assert.deepEqual(
+        mainContext.history.map((item) => item.text),
+        [notice, 'Unbound request.', 'Unbound reply.', 'Primary request.', 'Primary reply.'],
+      );
+    },
+  );
+
+  await t.test(
+    'cancelling listed turns leaves other chats running and accepting messages',
+    async () => {
+      const threadId = await fresh();
+      const releaseOther = hold('Synthetic held other');
+      hold('Synthetic held listed');
+      const listed = await thread.enqueueTurn('Synthetic held listed', { source: 'event' });
+      const other = await thread.enqueueTurn('Synthetic held other', { source: 'event' });
+      const listedContext = await arrival('Synthetic held listed').promise;
+      const otherContext = await arrival('Synthetic held other').promise;
+      const intake = thread.stopSignal();
+      const cancelled = await transaction(
+        (client) => thread.cancelTurns(client, threadId, { turnIds: [listed] }),
+        pool,
+      );
+      assert.deepEqual(cancelled.ids, [listed]);
+      await until(
+        async () => listedContext.signal.aborted,
+        (aborted) => aborted,
+        'the listed turn to abort',
+      );
+      assert.equal((await statusOf(listed)).status, 'cancelled');
+      assert.equal(otherContext.signal.aborted, false);
+      assert.equal((await statusOf(other)).status, 'running');
+      assert.equal(intake.aborted, false);
+      const sent = await thread.submitUserMessage('Synthetic message elsewhere', [], {
+        stopSignal: intake,
+      });
+      assert.notEqual((await statusOf(sent.turnId)).status, 'cancelled');
+      releaseOther();
+      await until(
+        () => statusOf(other),
+        (row) => row.status === 'succeeded',
+        'the other turn',
+      );
+    },
+  );
+
+  await t.test('a running turn takes in only queued messages of its own conversation', async () => {
+    await fresh();
+    const seen: Array<{ queued: boolean; taken: string[] }> = [];
+    const inspect = async (context: RuntimeContext) => {
+      const queued = Boolean(await context.hasQueuedMessages?.());
+      const taken = ((await context.takeMessages?.()) ?? []).map((message) => message.id);
+      seen.push({ queued, taken });
+    };
+    const release = hold('Synthetic running request');
+    afterHold.set('Synthetic running request', inspect);
+    const running = await thread.submitUserMessage('Synthetic running request');
+    await arrival('Synthetic running request').promise;
+    const other = await thread.submitUserMessage('Synthetic message for Writer', [], {
+      binding: { agentId: writer, place: 'chat', conversationId: writerChat },
+    });
+    release();
+    await ran('Synthetic message for Writer', other.turnId);
+    assert.equal((await statusOf(running.turnId)).status, 'succeeded');
+    assert.deepEqual(seen, [{ queued: false, taken: [] }]);
+    const releaseAgain = hold('Synthetic second request');
+    afterHold.set('Synthetic second request', inspect);
+    const second = await thread.submitUserMessage('Synthetic second request');
+    await arrival('Synthetic second request').promise;
+    const own = await thread.submitUserMessage('Synthetic follow-up of my own');
+    releaseAgain();
+    await until(
+      () => statusOf(second.turnId),
+      (row) => row.status === 'succeeded',
+      'the second request',
+    );
+    assert.deepEqual(seen[1], { queued: true, taken: [own.messageId] });
+  });
+
+  await thread.stopThreadWorkers();
+
+  await t.test('after activation a turn without a crew record never reaches Pi', async () => {
+    const { createApplication } = await import('../src/server/composition.ts');
+    const { fakeComputer, fakeWorkspace } = await import('./runtime-fixtures.ts');
+    const { createIntegrationFixture } = await import('../scripts/e2e-fixtures.ts');
+    await pool.query('DELETE FROM crew_agents WHERE owner_id=$1', [ownerId]);
+    await pool.query('DELETE FROM crew_activation WHERE owner_id=$1', [ownerId]);
+    const threadId = await fresh();
+    const before = await seedTurn(threadId, {
+      status: 'queued',
+      prompt: 'Synthetic pre-activation request',
+    });
+    const request = await seedMessage(threadId, before, 'user', 'Synthetic pre-activation request');
+    const notice = await seedMessage(threadId, null, 'assistant', 'Synthetic turnless notice.');
+    const prompts: string[] = [];
+    let opened = 0;
+    const application = await createApplication(
+      {
+        agent: {
+          async open(options) {
+            opened++;
+            return {
+              resumed: false,
+              abort() {},
+              dispose() {},
+              async prompt(text) {
+                prompts.push(text);
+                options.onEvent({ type: 'final', text: 'Synthetic answer.' });
+              },
+            };
+          },
+          dispose() {},
+        },
+        computer: fakeComputer(),
+        workspace: fakeWorkspace(),
+        integrations: createIntegrationFixture('http://localhost:4320').provider,
+        memoryCurator: {
+          id: 'fixture',
+          configured: true,
+          curate: async () => ({}),
+        },
+        speech: {
+          id: 'fixture',
+          configured: false,
+          synthesize: async () => ({
+            bytes: Buffer.alloc(0),
+            mimeType: 'audio/mpeg',
+            fileName: 'unused.mp3',
+          }),
+        },
+        keyStore: { id: 'fixture', configured: true, getKey: async () => Buffer.alloc(32, 7) },
+        model: { provider: 'fixture', name: 'fixture', configured: true },
+      },
+      { channels: false },
+    );
+    try {
+      await until(
+        () => statusOf(before),
+        (row) => row.status === 'succeeded',
+        'the turn queued before activation',
+      );
+      assert.ok(prompts.some((text) => text.includes('Synthetic pre-activation request')));
+      assert.equal(await bindingOf(before), undefined);
+      assert.deepEqual(await activations(), []);
+      const created = await application.app.inject({
+        method: 'POST',
+        url: '/api/crew/agents',
+        headers,
+        payload: { name: 'Writer' },
+      });
+      assert.equal(created.statusCode, 201, created.body);
+      assert.equal((await bindingOf(before))?.place, 'legacy');
+      const reached = { opened, prompts: prompts.length };
+      const unbound = await seedTurn(threadId, {
+        status: 'queued',
+        prompt: 'Synthetic unbound request',
+        created: new Date(),
+      });
+      await seedMessage(threadId, unbound, 'user', 'Synthetic unbound request');
+      await transaction((client) => thread.wakeThreadAt(client, new Date()), pool);
+      const failed = await until(
+        () => statusOf(unbound),
+        (row) => row.status !== 'queued' && row.status !== 'running',
+        'the unbound turn to stop',
+      );
+      assert.equal(failed.status, 'failed');
+      assert.equal(failed.error, unboundTurnError);
+      assert.deepEqual({ opened, prompts: prompts.length }, reached);
+      const followUp = await application.app.inject({
+        method: 'POST',
+        url: '/api/messages',
+        headers,
+        payload: { clientMessageId: randomUUID(), text: 'Synthetic follow-up' },
+      });
+      assert.equal(followUp.statusCode, 200, followUp.body);
+      await until(
+        async () => prompts.at(-1) ?? '',
+        (text) => text.includes('Synthetic follow-up'),
+        'the follow-up turn',
+      );
+      assert.ok(prompts.at(-1)!.includes('Synthetic pre-activation request'));
+      const read = await application.app.inject({ method: 'GET', url: '/api/messages', headers });
+      assert.equal(read.statusCode, 200, read.body);
+      const listed = read.json().messages as Array<{ id: string }>;
+      for (const id of [request, notice]) assert.ok(listed.some((message) => message.id === id));
+    } finally {
+      await application.app.close();
+    }
+  });
+}
