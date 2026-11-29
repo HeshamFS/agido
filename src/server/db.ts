@@ -1,8 +1,10 @@
+// Modified by Hesham Salama: see MODIFICATIONS.md
 import { logFailure } from './failure-log.ts';
 import pg from 'pg';
 import { databaseUrl, ownerId } from './config.ts';
 import { locksTable } from './locks.ts';
 import { transaction } from './transaction.ts';
+import { ensureCrewSchema } from './crew/schema.ts';
 
 function poolSize(value: string | undefined, fallback: number) {
   const size = value === undefined ? fallback : Number(value);
@@ -254,4 +256,5 @@ export async function initializeDatabase() {
         [ownerId],
       );
   }, pool);
+  await ensureCrewSchema(pool);
 }

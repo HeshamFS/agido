@@ -9,11 +9,14 @@ This repository is a modified version of [Nod](https://github.com/n8n-io/nod) by
 - `scripts/test-integration.mjs`: on Windows, start the build through `cmd.exe` so the runner works with a pnpm shim (upstream issue n8n-io/nod#1647, PR n8n-io/nod#1648).
 - `docs/src/content/docs/deploy/server-operations.md`: documented how a backup script reports its result to Settings.
 - `docs/astro.config.mjs`: added the Agido section to the docs sidebar.
-- `src/server/composition.ts`: registered the last-backup record and its owner-only routes, and the About route.
+- `src/server/composition.ts`: registered the last-backup record and its owner-only routes, the About route and the crew routes (`registerCrew`).
 - `src/web/components/account-settings.tsx`: added a Backup section at the end of Settings with the last-backup card, and an About item in the Settings sidebar that opens a dialog.
 - `src/web/components/account-menu.tsx`: added the Backup settings tab.
 - `src/shared/app-pages.json`: registered the Settings > Backup page.
 - `src/web/lib/analytics-privacy.ts`: the Backup settings page reports as Settings in analytics.
+- `src/server/db.ts`: one call at the end of `initializeDatabase()` creates the crew table.
+- `src/web/app.tsx`: one route renders the Crew page.
+- `src/web/lib/navigation.ts`: added the Crew entry to the sidebar.
 - `tests/thread.test.ts`: added an owner-isolation case for the last-backup record.
 
 ## Removed

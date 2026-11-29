@@ -1,0 +1,114 @@
+import type { CrewAgent } from '../../../shared/crew/contract';
+import { summarizeScope } from '../../../shared/crew/scope';
+import type { ModelsResponse } from '../../../shared/models';
+import { Button } from '../ui';
+
+export function initials(name: string) {
+  const words = name.trim().split(/\s+/).filter(Boolean);
+  const letters =
+    words.length > 1
+      ? words[0][0] + words[1][0]
+      : Array.from(words[0] ?? '?')
+          .slice(0, 2)
+          .join('');
+  return letters.toUpperCase();
+}
+
+export function CrewAvatar({ agent }: { agent: Pick<CrewAgent, 'name' | 'accent'> }) {
+  return (
+    <span className="crew-avatar" data-accent={agent.accent} aria-hidden="true">
+      {initials(agent.name)}
+    </span>
+  );
+}
+
+export function modelLabel(agent: CrewAgent, models: ModelsResponse | null | undefined) {
+  if (!agent.model) return 'default';
+  return (
+    models?.connections
+      .find((connection) => connection.id === agent.model!.connectionId)
+      ?.models.find((model) => model.id === agent.model!.modelId)?.name ?? agent.model.modelId
+  );
+}
+
+export function CrewCard({
+  agent,
+  models,
+  appNames,
+  onEdit,
+  onRestore,
+  busy,
+}: {
+  agent: CrewAgent;
+  models: ModelsResponse | null | undefined;
+  appNames: Map<string, string>;
+  onEdit(): void;
+  onRestore?(): void;
+  busy?: boolean;
+}) {
+  return (
+    <article
+      className="crew-card"
+      data-accent={agent.accent}
+      data-archived={agent.archivedAt ? 'true' : 'false'}
+      aria-label={agent.name}
+    >
+      <div className="crew-card-head">
+        <CrewAvatar agent={agent} />
+        <div className="crew-card-title">
+          <h2>{agent.name}</h2>
+          {agent.role && <p>{agent.role}</p>}
+          {agent.isPrimary && <span className="crew-tag">Main chat</span>}
+          {agent.archivedAt && <span className="crew-tag">Archived</span>}
+        </div>
+      </div>
+      <dl className="crew-facts">
+        <dt>Model</dt>
+        <dd>{modelLabel(agent, models)}</dd>
+        <dt>Scope</dt>
+        <dd>
+          {agent.isPrimary
+            ? 'All, fixed for the primary agent'
+            : summarizeScope(agent.scope, appNames)}
+        </dd>
+      </dl>
+      <div className="crew-card-actions">
+        {agent.archivedAt ? (
+          <Button variant="outline" size="sm" disabled={busy} onClick={onRestore}>
+            Restore
+          </Button>
+        ) : null}
+        <Button variant="outline" size="sm" onClick={onEdit}>
+          Edit
+        </Button>
+      </div>
+    </article>
+  );
+}
+
+export function PrimaryPlaceholder({ onName }: { onName(): void }) {
+  return (
+    <article className="crew-card" data-accent="slate" aria-label="Main chat">
+      <div className="crew-card-head">
+        <span className="crew-avatar" data-accent="slate" aria-hidden="true">
+          MC
+        </span>
+        <div className="crew-card-title">
+          <h2>Main chat</h2>
+          <p>Your primary agent</p>
+        </div>
+      </div>
+      <dl className="crew-facts">
+        <dt>Model</dt>
+        <dd>default</dd>
+        <dt>Scope</dt>
+        <dd>All, fixed for the primary agent</dd>
+      </dl>
+      <div className="crew-card-actions">
+        <Button variant="outline" size="sm" onClick={onName}>
+          Name your primary agent
+        </Button>
+      </div>
+    </article>
+  );
+}

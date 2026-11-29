@@ -200,6 +200,7 @@ import { buildFeedbackReport, type FeedbackReportOptions } from './bug-report.ts
 import { registerFeedback } from './feedback.ts';
 import { registerAbout } from './about/index.ts';
 import { registerBackupStatus } from './backup-status/index.ts';
+import { registerCrew } from './crew/index.ts';
 import { feedbackContext } from './feedback-context.ts';
 import { createPersonalService } from './personal.ts';
 import { createOnboardingSuggestions } from './onboarding-suggestions.ts';
@@ -3409,6 +3410,16 @@ async function initializeApplication(
   adapters.models?.register(app, captureAnalytics);
   proactivity.registerRoutes(app);
   await registerBackupStatus(app, { pool, ownerId });
+  await registerCrew(app, {
+    pool,
+    ownerId,
+    connectedApps: (owner) => integrations.connectedApps(owner),
+    mcpServers: () => discovered.servers(),
+    skills: async () => [
+      ...skillLibrary.catalog.filter((skill) => !skillLibrary.core?.includes(skill.name)),
+      ...(await learnedSkills.index()),
+    ],
+  });
   registerAbout(app, { version: process.env.NOD_APP_VERSION });
 
   app.addHook('preClose', async () => {

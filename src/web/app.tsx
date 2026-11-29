@@ -1,6 +1,8 @@
+// Modified by Hesham Salama: see MODIFICATIONS.md
 import { type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft } from './components/icons';
 import { Chat } from './pages/chat';
+import { Crew } from './pages/crew';
 import { Usage } from './pages/usage';
 import { Vault } from './pages/vault';
 import { Apps } from './pages/apps';
@@ -282,6 +284,7 @@ function Workspace({
               <Apps key={session.user!.id} configuration={state?.configuration} onAsk={askInChat} />
             )}
             {path === '/channels' && <Channels />}
+            {(path === '/crew' || path.startsWith('/crew/')) && <Crew />}
             {path === '/tasks' && (
               <Scheduled onAsk={askInChat} activity={connected ? state?.activity : undefined} />
             )}
@@ -289,6 +292,7 @@ function Workspace({
             {settings}
             {!settingsPage(path) &&
               !preparedWorkId(path) &&
+              !path.startsWith('/crew/') &&
               !sidebarItems.some((item) => item.path === path) && (
                 <div className="empty-state">
                   <h1>This page isn’t here.</h1>
@@ -691,6 +695,7 @@ function AccountApp({
           : (secure && (path !== '/browser' || session.capabilities.developer)) ||
               settingsPage(path) ||
               sidebarItems.some((item) => item.path === path) ||
+              path.startsWith('/crew/') ||
               preparedWorkId(path)
             ? path
             : '/not-found',
