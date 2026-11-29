@@ -26,17 +26,16 @@ This repository is a modified version of [Nod](https://github.com/n8n-io/nod) by
 - `src/web/app.tsx`: one route renders the Crew page and one the agent chat; the main chat's working dot counts only main-chat activity.
 - `src/web/lib/navigation.ts`: added the Crew entry to the sidebar.
 - `src/shared/app-links.ts`: accepted `/crew/<id>` as an app page path.
-- ests/thread.test.ts: added an owner-isolation case for the last-backup record.
-- src/server/app.ts: chat reads, the state read and card selections take an optional agent and read only that agent's conversation; the state names its conversation; live deltas and activity items name their conversations; an agent chat refuses /clear.
-- src/server/tasks.ts: an agent chat counts as a chat; task operations are checked by the acting agent and place; a task an agent starts or receives an update for is bound to that agent; stop is returned for the crew controls.
-- src/ports/agent.ts: RuntimeContext.agent carries the acting agent's profile.
-- src/runtime/prompt.ts: the agent's profile follows the fixed rules as untrusted data, and the owner context lists the crew.
-- src/runtime/index.ts: the agent goes into the system prompt, and agents other than the primary are not offered the computer, local files, the
-  od tool or the settings actions of memory.
-- src/web/pages/chat.tsx: takes an agent: its reads, sends, card choices and Stop use that agent's chat, and it shows only that conversation's activity, without search, voice notes, restart or the first-run welcome.
-- src/web/components/composer.tsx: voice notes and the stop button's label can be switched off and renamed.
-- src/web/components/sidebar.tsx: lists the crew's agents under Chat.
-- src/web/hooks/use-app-state.ts: reads one agent's chat state and drops live text from other conversations.
+- `tests/thread.test.ts`: added an owner-isolation case for the last-backup record.
+- `src/server/app.ts`: chat reads, the state read and card selections take an optional agent and read only that agent's conversation; the state names its conversation; live deltas and activity items name their conversations; an agent chat refuses `/clear`.
+- `src/server/tasks.ts`: an agent chat counts as a chat; task operations are checked by the acting agent and place; a task an agent starts or receives an update for is bound to that agent; `stop` is returned for the crew controls.
+- `src/ports/agent.ts`: `RuntimeContext.agent` carries the acting agent's profile.
+- `src/runtime/prompt.ts`: the agent's profile follows the fixed rules as untrusted data, and the owner context lists the crew.
+- `src/runtime/index.ts`: the agent goes into the system prompt, and agents other than the primary are not offered the computer, local files, the `nod` tool or the settings actions of `memory`.
+- `src/web/pages/chat.tsx`: takes an agent: its reads, sends, card choices and Stop use that agent's chat, and it shows only that conversation's activity, without search, voice notes, restart or the first-run welcome.
+- `src/web/components/composer.tsx`: voice notes can be switched off and the stop button renamed.
+- `src/web/components/sidebar.tsx`: lists the crew's agents under Chat.
+- `src/web/hooks/use-app-state.ts`: reads one agent's chat state and drops live text from other conversations.
 
 ## Removed
 
