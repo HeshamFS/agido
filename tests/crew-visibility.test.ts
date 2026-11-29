@@ -38,14 +38,19 @@ test('live events show only in the conversation their turn is bound to', () => {
       quietSince: new Date().toISOString(),
       ...(conversations ? { conversations } : {}),
     }) as Activity;
-  const items = [item('writer', writerEvent), item('main', mainEvent), item('job', jobEvent)];
+  const items = [
+    item('writer', writerEvent),
+    item('main', mainEvent),
+    item('job', jobEvent),
+    item('unannotated'),
+  ];
   assert.deepEqual(
-    activityIn(items, writer).map((entry) => entry.turnId),
+    activityIn(items, writer, thread).map((entry) => entry.turnId),
     ['writer'],
   );
   assert.deepEqual(
-    activityIn(items, thread).map((entry) => entry.turnId),
-    ['main'],
+    activityIn(items, thread, thread).map((entry) => entry.turnId),
+    ['main', 'unannotated'],
   );
-  assert.deepEqual(activityIn(items, writerFresh), []);
+  assert.deepEqual(activityIn(items, writerFresh, thread), []);
 });

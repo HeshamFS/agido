@@ -772,7 +772,7 @@ export function Chat({
           : item.message,
       ),
   ];
-  const live = activityIn(state.activity, conversationId ?? state.threadId);
+  const live = activityIn(state.activity, conversationId ?? state.threadId, state.threadId);
   const working = live.some((item) => !item.background);
   const lastMessage = allMessages.at(-1);
   const beforeLast = allMessages.at(-2);

@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useReducer, useRef, useState } from 'react';
 import type { Activity, AppState } from '../../shared/contracts';
 import { visibleIn } from '../../shared/crew/visibility';
-import { agentPath } from '../lib/crew-chat';
+import { agentPath, eventConversations } from '../lib/crew-chat';
 import { api, errorMessage, post } from '../lib/api';
 import { initialStreamState, streamReducer } from '../lib/streams';
 import { pageDataCache } from '../lib/page-data-cache';
@@ -202,7 +202,7 @@ export function useAppState(accountId?: string, agentId?: string) {
             }
             if (
               !visibleIn(
-                data.conversations,
+                eventConversations(data.conversations, data.threadId),
                 conversation.current || (agentId ? undefined : data.threadId),
               )
             )

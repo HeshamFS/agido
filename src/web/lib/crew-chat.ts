@@ -11,8 +11,19 @@ export function agentPath(path: string, agentId?: string) {
   return `${path}${path.includes('?') ? '&' : '?'}agentId=${encodeURIComponent(agentId)}`;
 }
 
-export function activityIn(items: Activity[] | undefined, conversationId: string) {
+export function eventConversations(conversations: unknown, threadId: string) {
+  return Array.isArray(conversations) ? (conversations as string[]) : [threadId];
+}
+
+export function activityIn(
+  items: Activity[] | undefined,
+  conversationId: string,
+  threadId: string,
+) {
   return (items ?? []).filter((item) =>
-    visibleIn((item as Activity & { conversations?: string[] }).conversations, conversationId),
+    visibleIn(
+      eventConversations((item as Activity & { conversations?: unknown }).conversations, threadId),
+      conversationId,
+    ),
   );
 }

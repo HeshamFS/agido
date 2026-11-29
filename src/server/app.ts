@@ -885,12 +885,10 @@ export async function createApp(dependencies: AppDependencies = {}) {
       const data: Promise<unknown> | object = payload;
       ordered = ordered
         .then(() => data)
-        .then(
-          (data) => {
-            if (!reply.raw.destroyed) reply.raw.write(`data: ${JSON.stringify(data)}\n\n`);
-          },
-          (error) => logFailure('crew_event_annotation', error),
-        );
+        .then((data) => {
+          if (!reply.raw.destroyed) reply.raw.write(`data: ${JSON.stringify(data)}\n\n`);
+        })
+        .catch((error) => logFailure('event_stream_write', error));
     };
     send({ type: 'refresh' });
     events.on('event', send);

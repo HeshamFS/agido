@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import { conversationsOf } from '../../shared/crew/visibility.ts';
 import { isAllScope, type CrewScope } from '../../shared/crew/scope.ts';
+import { logFailure } from '../failure-log.ts';
 import { transaction } from '../transaction.ts';
 import {
   archivedError,
@@ -105,7 +106,9 @@ export async function chatTasks<T extends { id: string }>(
 export function createConversationLookup(pool: Pool, ownerId: string) {
   const known = new Map<string, string[]>();
   async function conversations(turnIds: string[]) {
-    const missing = [...new Set(turnIds.filter((id) => id && !known.has(id)))];
+    const missing = [
+      ...new Set(turnIds.filter((id) => uuidPattern.test(id ?? '') && !known.has(id))),
+    ];
     if (missing.length) {
       const { rows } = await pool.query<{
         id: string;
@@ -133,16 +136,24 @@ export function createConversationLookup(pool: Pool, ownerId: string) {
           ),
         );
     }
-    return (turnId: string) => known.get(turnId) ?? [];
+    return (turnId: string) => known.get(turnId);
   }
+  const lookup = (turnIds: string[]) =>
+    conversations(turnIds).catch((error: unknown) => {
+      logFailure('crew_event_annotation', error);
+      return () => undefined;
+    });
   return {
     async delta<T extends { turnId: string; threadId: string }>(event: T) {
-      const found = (await conversations([event.turnId]))(event.turnId);
-      return { ...event, conversations: found.length ? found : [event.threadId] };
+      const found = (await lookup([event.turnId]))(event.turnId);
+      return { ...event, conversations: found ?? [event.threadId] };
     },
     async activity<T extends { turnId: string }>(items: T[]) {
-      const of = await conversations(items.map((item) => item.turnId));
-      return items.map((item) => ({ ...item, conversations: of(item.turnId) }));
+      const of = await lookup(items.map((item) => item.turnId));
+      return items.map((item) => {
+        const found = of(item.turnId);
+        return found ? { ...item, conversations: found } : item;
+      });
     },
   };
 }
