@@ -1,9 +1,17 @@
-import { useId } from 'react';
+import { type RefObject, useId } from 'react';
 import { changelog } from '../../../shared/about/changelog';
 import { repository, type AboutResponse } from '../../../shared/about/contract';
 import { usePageData } from '../../hooks/use-page-data';
 import { formatCalendarDate, useDateFormat } from '../../lib/date-format';
-import { Button, Loading, Notice } from '../ui';
+import {
+  Button,
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogTitle,
+  Loading,
+  Notice,
+} from '../ui';
 import './about.css';
 
 const commit = /^[0-9a-f]{40}$/i;
@@ -21,17 +29,15 @@ function Version({ version }: { version: string | null }) {
   );
 }
 
-export function About() {
+function AboutDetails() {
   const id = useId();
   const format = useDateFormat();
   const { data, loading, error, refresh } = usePageData<AboutResponse>('/api/about');
   return (
-    <section className="account-region account-links about" aria-labelledby={`${id}-about`}>
-      <h3 id={`${id}-about`}>About</h3>
+    <div className="about">
       {data ? (
         <p className="field-hint">
-          Agido, <Version version={data.version} />. An independent fork of Nod by n8n under the
-          Apache License 2.0, not affiliated with n8n.{' '}
+          Running <Version version={data.version} />.{' '}
           <a href={`${repository}/blob/main/LICENSE`} target="_blank" rel="noreferrer">
             Licence
           </a>
@@ -44,28 +50,27 @@ export function About() {
             Credits
           </a>
         </p>
+      ) : loading ? (
+        <Loading />
       ) : null}
-      {data && error ? (
+      {error ? (
         <Notice>
           {error}
           <Button variant="ghost" size="sm" onClick={() => void refresh()}>
             Try again
           </Button>
         </Notice>
-      ) : null}
-      {data ? null : loading ? (
-        <Loading />
-      ) : (
+      ) : !data && !loading ? (
         <Notice>
-          {error || 'The version could not be loaded.'}
+          The version could not be loaded.
           <Button variant="ghost" size="sm" onClick={() => void refresh()}>
             Try again
           </Button>
         </Notice>
-      )}
-      <h4 id={`${id}-changes`}>Recent changes</h4>
+      ) : null}
+      <h3 id={`${id}-changes`}>Changes</h3>
       <ul className="about-changes" aria-labelledby={`${id}-changes`}>
-        {changelog.slice(0, 3).map((entry) => (
+        {changelog.map((entry) => (
           <li key={entry.date}>
             <time dateTime={entry.date}>{formatCalendarDate(entry.date, format)}</time>
             <ul>
@@ -76,6 +81,39 @@ export function About() {
           </li>
         ))}
       </ul>
-    </section>
+    </div>
+  );
+}
+
+export function AboutDialog({
+  open,
+  onOpenChange,
+  returnFocus,
+}: {
+  open: boolean;
+  onOpenChange(open: boolean): void;
+  returnFocus: RefObject<HTMLElement | null>;
+}) {
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent
+        className="about-dialog"
+        onCloseAutoFocus={(event) => {
+          event.preventDefault();
+          returnFocus.current?.focus();
+        }}
+      >
+        <DialogTitle>About Agido</DialogTitle>
+        <DialogDescription>
+          An independent fork of Nod by n8n under the Apache License 2.0, not affiliated with n8n.
+        </DialogDescription>
+        {open && <AboutDetails />}
+        <div className="dialog-actions">
+          <Button variant="ghost" onClick={() => onOpenChange(false)}>
+            Close
+          </Button>
+        </div>
+      </DialogContent>
+    </Dialog>
   );
 }

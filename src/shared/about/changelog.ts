@@ -7,7 +7,8 @@ export const changelog: ChangelogEntry[] = [
   {
     date: '2026-11-29',
     changes: [
-      'Settings → General shows the running version, the licence and these recent changes.',
+      'Backup has its own place at the end of Settings, and About opens from the Settings sidebar with the version, licence links and every change.',
+      'Settings shows the running version, the licence and these recent changes.',
       'The app, the agent and its built-in docs use the name Agido.',
       'The docs have an Agido section: what Agido adds, and what leaves your install.',
     ],
@@ -15,7 +16,7 @@ export const changelog: ChangelogEntry[] = [
   {
     date: '2026-11-28',
     changes: [
-      'Settings → General shows when the last backup ran and whether its copies succeeded.',
+      'Settings shows when the last backup ran and whether its copies succeeded.',
       'NOTICE, CREDITS and MODIFICATIONS list what this fork changes.',
     ],
   },

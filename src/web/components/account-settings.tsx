@@ -5,6 +5,8 @@ import {
   ArrowUpRight,
   Bell,
   Brain,
+  CircleHelp,
+  Database,
   Ellipsis,
   KeyRound,
   Mic,
@@ -32,7 +34,7 @@ import { GeneralPreferences, QuietHours } from './settings-preferences';
 import { SettingsDraftContext, useSettingsDrafts } from './settings-drafts';
 import { ActionMenu, ActionMenuItem } from './action-menu';
 import { BrowserNotificationSettings } from './browser-notifications';
-import { About } from './about';
+import { AboutDialog } from './about';
 import { BackupStatus } from './backup-status';
 import { useDesktopSettings } from './desktop-settings';
 import {
@@ -57,6 +59,7 @@ export const settingsSections = [
     icon: Monitor,
   },
   { id: 'privacy', label: 'Privacy & data', path: '/settings/privacy', icon: ShieldCheck },
+  { id: 'backup', label: 'Backup', path: '/settings/backup', icon: Database },
 ] as const;
 
 export function isSettingsPage(path: string) {
@@ -92,6 +95,11 @@ export function AccountSettings({
   const [voiceBusy, setVoiceBusy] = useState(false);
   const [saving, setSaving] = useState(false);
   const [review, setReview] = useState(false);
+  const [about, setAbout] = useState(false);
+  const aboutButton = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (!open) setAbout(false);
+  }, [open]);
   const [error, setError] = useState('');
   const [privacyError, setPrivacyError] = useState('');
   const [removing, setRemoving] = useState(false);
@@ -261,6 +269,7 @@ export function AccountSettings({
     const key = `${openRequest}:${section}`;
     if (recorded.current === key) return;
     recorded.current = key;
+    if (section === 'backup') return;
     captureAnalytics('settings_viewed', {
       tab: section as AnalyticsProperties<'settings_viewed'>['tab'],
     });
@@ -276,7 +285,7 @@ export function AccountSettings({
       return heading && heading.getBoundingClientRect().top <= top + 108;
     });
     const atEnd = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop < 4;
-    setSection(atEnd ? 'privacy' : (reached.at(-1)?.id ?? 'general'));
+    setSection(atEnd ? settingsSections.at(-1)!.id : (reached.at(-1)?.id ?? 'general'));
   }
   async function saveAll(leave: boolean) {
     if (current.current.busy) return;
@@ -384,6 +393,16 @@ export function AccountSettings({
                     )}
                   </button>
                 ))}
+                <button
+                  ref={aboutButton}
+                  type="button"
+                  className="settings-nav-item"
+                  aria-haspopup="dialog"
+                  onClick={() => setAbout(true)}
+                >
+                  <CircleHelp size={20} aria-hidden="true" />
+                  <span>About</span>
+                </button>
               </nav>
               <Button
                 className="settings-back"
@@ -413,8 +432,6 @@ export function AccountSettings({
                     <h2 id={`${id}-general`} tabIndex={-1}>
                       General
                     </h2>
-                    <BackupStatus />
-                    <About />
                     <GeneralPreferences account={account} native={native} desktop={desktop} />
                   </section>
                   <section className="settings-category" aria-labelledby={`${id}-notifications`}>
@@ -578,6 +595,12 @@ export function AccountSettings({
                     )}
                     {privacyError && <Notice>{privacyError}</Notice>}
                   </section>
+                  <section className="settings-category" aria-labelledby={`${id}-backup`}>
+                    <h2 id={`${id}-backup`} tabIndex={-1}>
+                      Backup
+                    </h2>
+                    <BackupStatus />
+                  </section>
                 </div>
               </div>
               {(changes.length > 0 || error) && (
@@ -616,6 +639,7 @@ export function AccountSettings({
           </>
         )}
       </section>
+      <AboutDialog open={open && about} onOpenChange={setAbout} returnFocus={aboutButton} />
       <Dialog
         open={open && review}
         onOpenChange={(next) => {

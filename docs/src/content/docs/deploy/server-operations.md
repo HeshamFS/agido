@@ -55,7 +55,7 @@ Store it encrypted and restrict who can read it. Without the original Vault key,
 
 Copy the backup off the server. TLS certificates are not included; Caddy obtains new certificates when a restored HTTPS installation starts.
 
-Nod's `backup.sh` doesn't report its result. To show the last backup in **Settings → General**, have your own wrapper or scheduler around it send one request after each run:
+Nod's `backup.sh` doesn't report its result. To show the last backup in **Settings → Backup**, have your own wrapper or scheduler around it send one request after each run:
 
 ```sh title="Terminal"
 curl --fail-with-body -X PUT https://nod.example.com/api/backup-status \

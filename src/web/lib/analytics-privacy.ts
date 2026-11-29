@@ -1,3 +1,4 @@
+// Modified by Hesham Salama: see MODIFICATIONS.md
 import { preparedWorkId } from '../../shared/app-links.ts';
 
 export const analyticsHost = 'app.example';
@@ -29,6 +30,7 @@ export function analyticsRoute(value: string) {
         '/settings/notifications',
         '/settings/voice',
         '/settings/privacy',
+        '/settings/backup',
       ].includes(path)
     )
       return '/settings';

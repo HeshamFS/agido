@@ -1,7 +1,19 @@
+.about-dialog .about {
+  max-height: min(60vh, 520px);
+  overflow-y: auto;
+}
 .about .field-hint {
   overflow-wrap: anywhere;
 }
-.about h4 {
+.about .field-hint a {
+  color: var(--link);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.about .field-hint a:hover {
+  color: var(--link-hover);
+}
+.about h3 {
   margin: 16px 0 8px;
   font-size: 14px;
   font-weight: 550;
