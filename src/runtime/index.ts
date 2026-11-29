@@ -920,23 +920,20 @@ export function createAgentRuntime(dependencies: {
       };
       const agentSkills = scopedSkills(skills, context.agent);
       const sandboxTool =
-        (source: ExecutionScope, cwd: string): AgentSessionOptions['runTool'] =>
+        (
+          source: ExecutionScope,
+          cwd: string,
+          acting = context.agent,
+        ): AgentSessionOptions['runTool'] =>
         (name, params, run, options) => {
-          const refusal = toolRefusal(context.agent, name);
-          if (refusal)
-            return guard(
-              name,
-              params,
-              async () => {
-                throw new Error(refusal);
-              },
-              { ...options, execution: source },
-            );
           const admitted = name === 'bash' ? admission() : undefined;
           const pending = guard(
             name,
             params,
             async () => {
+              const refusal = toolRefusal(acting, name);
+              if (refusal) throw new Error(refusal);
+              await context.authorizeTool?.(name, params);
               if (!admitted) return run();
               await admitted.gate.admit(false);
               assertActive();
@@ -953,8 +950,12 @@ export function createAgentRuntime(dependencies: {
           );
           return admitted ? pending.finally(admitted.settle) : pending;
         };
-      const bind = (turn: Turn, take: () => Promise<unknown>): AgentTool[] =>
-        crewTools(context.agent, [
+      const bind = (
+        turn: Turn,
+        take: () => Promise<unknown>,
+        acting = context.agent,
+      ): AgentTool[] =>
+        crewTools(acting, [
           ...nodTools(turn, agentSkills, dependencies.documentation, dependencies.flights),
           ...(context.proactivity ? [] : connectedTools(turn)),
         ])
@@ -1000,6 +1001,7 @@ export function createAgentRuntime(dependencies: {
               ...(name === 'send_message' || name === 'react_to_message' ? { early: true } : {}),
               execute: async (params, options) => {
                 assertActive();
+                await context.authorizeTool?.(name, params);
                 if (browserTools.has(name)) await take();
                 assertActive();
                 const admitted = deferred || orderedTools.has(name) ? admission() : undefined;
@@ -1205,7 +1207,9 @@ export function createAgentRuntime(dependencies: {
             : '') ||
           partialAnswer.trim() ||
           draftText.trim();
-        const childTool = sandboxTool(source, childPath);
+        const childAgent =
+          context.agent && context.currentAgent ? await context.currentAgent() : context.agent;
+        const childTool = sandboxTool(source, childPath, childAgent);
         const childTimeoutMs = 45_000;
         let childTimedOut = false;
         const childTimer = setTimeout(() => {
@@ -1229,9 +1233,14 @@ export function createAgentRuntime(dependencies: {
             systemPrompt: system,
             ownerContext: ownerContext(context),
             compactInstructions,
-            tools: bind({ ...shared, execution: source }, async () => {
-              browsed = true;
-            })
+            allowTool: (name) => !toolRefusal(childAgent, name),
+            tools: bind(
+              { ...shared, execution: source },
+              async () => {
+                browsed = true;
+              },
+              childAgent,
+            )
               .filter((tool) => !parentTools.has(tool.name))
               .map((tool) => ({
                 ...tool,
@@ -1446,6 +1455,7 @@ export function createAgentRuntime(dependencies: {
         ...(context.readAudio ? { readAudio: context.readAudio } : {}),
         timeZone: context.timeZone,
         runTool: sandboxTool(execution, workspace.path),
+        allowTool: (name) => !toolRefusal(context.agent, name),
         shouldStop: (results) => {
           if (deferredPause && !results?.some((result) => result.error !== undefined)) {
             const pending = deferredPause;

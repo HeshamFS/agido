@@ -1,3 +1,4 @@
+// Modified by Hesham Salama: see MODIFICATIONS.md
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
@@ -735,7 +736,9 @@ export function createPiAgent(options: {
           priorTokens,
         );
       if (input.newRequest && cold) startRequest(manager);
-      const sandboxTools = input.restricted ? [] : createSandbox(input.workspace, input.timeZone);
+      const sandboxTools = (
+        input.restricted ? [] : createSandbox(input.workspace, input.timeZone)
+      ).filter((tool) => input.allowTool?.(tool.name) !== false);
       const compactTools = [
         ...sandboxTools.map((tool) => tool.name),
         'nod_tool_search',
@@ -854,7 +857,7 @@ export function createPiAgent(options: {
           (pi: ExtensionAPI) => {
             activation = pi;
           },
-          ...(input.restricted
+          ...(input.restricted || input.allowTool?.('codemode') === false
             ? []
             : [createCodemodeExtension({ inlineBudget: 0, models: false })]),
           ...(deferred
@@ -1024,6 +1027,10 @@ export function createPiAgent(options: {
       for (const extension of extensions.extensions) {
         const web = extension.path === webExtension;
         for (const [name, registered] of extension.tools) {
+          if (input.allowTool?.(name === 'nod_tool_search' ? 'tool_search' : name) === false) {
+            extension.tools.delete(name);
+            continue;
+          }
           const search = name === 'web_search';
           extension.tools.set(name, {
             ...registered,

@@ -107,6 +107,8 @@ export interface RuntimeContext {
     ): Promise<boolean | unknown[]>;
   };
   agent?: import('../shared/crew/runtime.ts').RuntimeAgent;
+  currentAgent?(): Promise<import('../shared/crew/runtime.ts').RuntimeAgent | undefined>;
+  authorizeTool?(name: string, params: unknown): Promise<void>;
   threadId: string;
   turnId: string;
   sessionId: string;
@@ -381,6 +383,7 @@ export interface AgentSessionOptions extends ExecutionScope {
   tools: AgentTool[];
   workspace: WorkspaceSession;
   timeZone?: string;
+  allowTool?(name: string): boolean;
   runTool(
     name: string,
     params: unknown,
