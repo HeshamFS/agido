@@ -650,6 +650,7 @@ async function turnBindingCases(
   const { initializeCrew } = await import('../src/server/crew/schema.ts');
   const { unboundTurnError } = await import('../src/server/crew/bindings.ts');
   const { actingTrust } = await import('../src/server/crew/evidence.ts');
+  const { pendingAnswerChoicesSql } = await import('../src/server/answer-choices.ts');
   const { appConfirmation } = await import('../src/ports/agent.ts');
   const { ownerId } = await import('../src/server/config.ts');
   const pool = db.pool;
@@ -1232,6 +1233,43 @@ async function turnBindingCases(
     assert.equal(await approvalStatus(approval), 'confirmed');
   });
 
+  await t.test(
+    'a message with only a crew record speaks in that record’s conversation',
+    async () => {
+      const threadId = await fresh();
+      const pending = await exchange(threadId, 'Reply to the landlord.', {
+        session: inboxChat,
+        bound: inboxBound,
+        status: 'waiting',
+        waiting: 'approval',
+      });
+      const card = await seedMessage(threadId, pending.turnId, 'assistant', 'Can I send it?');
+      const approval = await seedApproval(threadId, pending.turnId, 'Send reply', card);
+      const asking = await seedTurn(threadId, {
+        session: writerChat,
+        status: 'waiting',
+        waiting: 'question',
+        created: (await pool.query('SELECT clock_timestamp() AS at')).rows[0].at,
+        bound: writerBound,
+      });
+      const question = await seedMessage(threadId, asking, 'assistant', 'Which tone?');
+      const bindingOnly = { sessionId: writerChat, binding: writerOptions.binding };
+      const answered = await thread.submitUserMessage(
+        'Warm and short.',
+        [],
+        { ...bindingOnly, replyToMessageId: question },
+        approvals.chat,
+      );
+      assert.equal(
+        (await pool.query('SELECT parent_turn_id FROM turns WHERE id=$1', [answered.turnId]))
+          .rows[0].parent_turn_id,
+        asking,
+      );
+      await thread.submitUserMessage('yes', [], bindingOnly, approvals.chat);
+      assert.equal(await approvalStatus(approval), 'pending');
+    },
+  );
+
   await t.test('a message that names two conversations is refused', async () => {
     const threadId = await fresh();
     await assert.rejects(
@@ -1629,6 +1667,15 @@ async function turnBindingCases(
       choice.messageId,
     ]);
     await thread.submitUserMessage('@Job Hunter and one more.', [], member(jobHunter));
+    assert.equal(
+      (
+        await pool.query(
+          `SELECT (${pendingAnswerChoicesSql}) AS pending FROM messages m WHERE m.id=$1`,
+          [choice.messageId],
+        )
+      ).rows[0].pending,
+      true,
+    );
     const chosen = await thread.submitUserMessage('Tuesday instead.', [], {
       ...member(writer),
       replyToMessageId: choice.messageId,

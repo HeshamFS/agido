@@ -857,7 +857,7 @@ async function readAnswer(
     text,
     channel: options.channel ?? 'web',
     threadId,
-    conversationId: options.conversationId,
+    conversationId: options.binding?.conversationId ?? options.conversationId,
     replyToMessageId: options.replyToMessageId,
     seenMessageId: options.seenMessageId,
     hasAttachments,
@@ -894,7 +894,7 @@ export async function submitUserMessage(
     text,
     displayText: options.displayText,
     channel,
-    conversationId: options.conversationId,
+    conversationId: options.binding?.conversationId ?? options.conversationId,
     replyToMessageId: options.replyToMessageId,
     seenMessageId: options.seenMessageId,
     clientMessageId: options.clientMessageId,
@@ -972,7 +972,7 @@ export async function submitUserMessage(
         ownerId,
         target.id,
         thread.id,
-        options.conversationId ?? thread.id,
+        options.binding?.conversationId ?? options.conversationId ?? thread.id,
         options.binding,
       ))
         ? target
@@ -991,7 +991,7 @@ export async function submitUserMessage(
           await client.query(
             `SELECT u.id,u.session_id,u.background,m.answer_choices FROM messages m
           JOIN turns u ON u.id=m.turn_id AND u.owner_id=m.owner_id
-          WHERE m.id=$1 AND m.owner_id=$2 AND m.thread_id=$3 AND ${withMemberSupersession(pendingAnswerChoicesSql, laterSupersedingTurnSql)}`,
+          WHERE m.id=$1 AND m.owner_id=$2 AND m.thread_id=$3 AND ${pendingAnswerChoicesSql}`,
             [options.replyToMessageId, ownerId, thread.id],
           )
         ).rows[0],
@@ -1070,7 +1070,7 @@ export async function submitUserMessage(
                 channel,
                 options.replyToMessageId ?? null,
                 options.sessionId ?? thread.id,
-                options.conversationId ?? thread.id,
+                options.binding?.conversationId ?? options.conversationId ?? thread.id,
                 options.binding?.place === 'group',
                 options.binding?.agentId ?? null,
               ],
