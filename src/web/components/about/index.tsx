@@ -26,7 +26,7 @@ export function About() {
   const format = useDateFormat();
   const { data, loading, error, refresh } = usePageData<AboutResponse>('/api/about');
   return (
-    <section className="account-region about" aria-labelledby={`${id}-about`}>
+    <section className="account-region account-links about" aria-labelledby={`${id}-about`}>
       <h3 id={`${id}-about`}>About</h3>
       {data ? (
         <p className="field-hint">

@@ -1,14 +1,6 @@
 .about .field-hint {
   overflow-wrap: anywhere;
 }
-.about .field-hint a {
-  color: var(--link);
-  text-decoration: underline;
-  text-underline-offset: 3px;
-}
-.about .field-hint a:hover {
-  color: var(--link-hover);
-}
 .about h4 {
   margin: 16px 0 8px;
   font-size: 14px;
