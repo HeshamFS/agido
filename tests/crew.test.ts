@@ -588,6 +588,12 @@ test(
       },
     );
 
+    await (
+      await import('../src/server/ledger.ts')
+    )
+      .createLedger({ pool: db.pool, ownerId })
+      .initialize();
+
     await t.test('every non-primary template creates a valid agent', async () => {
       await clear();
       const expected: Record<string, { name: string; accent: string; tools: string[] }> = {
@@ -1004,6 +1010,7 @@ test(
     });
 
     await turnBindingCases(t, db, call, headers);
+    await attentionCases(t, db, call, headers);
     await agentChatCases(t, db, headers);
     await scopeCases(t, db);
   },
@@ -2672,6 +2679,219 @@ async function turnBindingCases(
       await application.app.close();
     }
   });
+}
+
+async function attentionCases(
+  t: TestContext,
+  db: typeof import('../src/server/db.ts'),
+  call: (method: 'GET' | 'POST' | 'PATCH', url: string, payload?: unknown) => Promise<Reply>,
+  headers: Record<string, string>,
+) {
+  const thread = await import('../src/server/thread.ts');
+  const { createLedger } = await import('../src/server/ledger.ts');
+  const { createApp } = await import('../src/server/app.ts');
+  const { ownerId } = await import('../src/server/config.ts');
+  const pool = db.pool;
+  const threadId = (await thread.activeThread()).id;
+  const ledger = createLedger({ pool, ownerId });
+  await ledger.initialize();
+  await pool.query('DELETE FROM model_usage WHERE owner_id=$1', [ownerId]);
+  await pool.query('DELETE FROM crew_agents WHERE owner_id=$1', [ownerId]);
+  const seeded: string[] = [];
+  const cleanup = async () => {
+    await pool.query("UPDATE turns SET status='succeeded' WHERE id=ANY($1::uuid[])", [seeded]);
+    await pool.query('DELETE FROM approvals WHERE turn_id=ANY($1::uuid[])', [seeded]);
+    await pool.query('DELETE FROM model_usage WHERE owner_id=$1', [ownerId]);
+    await pool.query('DELETE FROM crew_agents WHERE owner_id=$1', [ownerId]);
+    await pool.query("DELETE FROM crew_agents WHERE owner_id='crew-other-owner'");
+  };
+
+  type Seat = { id: string; session: string | null };
+  const agent = async (name: string, owner = ownerId, primary = false): Promise<Seat> => {
+    const id = randomUUID();
+    const session = primary ? null : randomUUID();
+    await pool.query(
+      `INSERT INTO crew_agents(id,owner_id,name,accent,is_primary,session_id) VALUES($1,$2,$3,'teal',$4,$5)`,
+      [id, owner, name, primary, session],
+    );
+    if (session)
+      await pool.query(
+        "INSERT INTO crew_sessions(session_id,owner_id,agent_id,kind) VALUES($1,$2,$3,'chat')",
+        [session, owner, id],
+      );
+    return { id, session };
+  };
+  const startFresh = async (who: Seat) => {
+    const session = randomUUID();
+    await pool.query(
+      "INSERT INTO crew_sessions(session_id,owner_id,agent_id,kind) VALUES($1,$2,$3,'chat')",
+      [session, ownerId, who.id],
+    );
+    await pool.query('UPDATE crew_agents SET session_id=$2 WHERE id=$1', [who.id, session]);
+  };
+  const turn = async (
+    who: Seat | null,
+    input: { status: string; waiting?: string; place?: string; conversation?: string },
+  ) => {
+    const id = randomUUID();
+    await pool.query(
+      `INSERT INTO turns(id,owner_id,thread_id,session_id,source,prompt,status,waiting_reason,channel)
+       VALUES($1,$2,$3,$3,'user','Synthetic attention turn',$4,$5,'web')`,
+      [id, ownerId, threadId, input.status, input.waiting ?? null],
+    );
+    await pool.query(
+      `INSERT INTO crew_turns(turn_id,owner_id,agent_id,place,conversation_id) VALUES($1,$2,$3,$4,$5)`,
+      [
+        id,
+        ownerId,
+        who?.id ?? null,
+        input.place ?? 'chat',
+        input.conversation ?? who?.session ?? threadId,
+      ],
+    );
+    seeded.push(id);
+    return id;
+  };
+  const approval = async (turnId: string) => {
+    await pool.query(
+      `INSERT INTO approvals(id,owner_id,thread_id,turn_id,action,args,status,title)
+       VALUES($1,$2,$3,$4,'GMAIL_SEND_EMAIL','{}','pending','Synthetic approval')`,
+      [randomUUID(), ownerId, threadId, turnId],
+    );
+  };
+  const reply = async (turnId: string, at: Date) => {
+    await pool.query(
+      `INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id,created_at)
+       VALUES($1,$2,'assistant','Synthetic reply',$3,$4,$5)`,
+      [randomUUID(), ownerId, threadId, turnId, at],
+    );
+  };
+  const view = async () => (await call('GET', '/api/crew')).json();
+
+  const inbox = await agent('Inbox');
+  const hunter = await agent('Job Hunter');
+  const writer = await agent('Writer');
+  const both = await agent('Both');
+  const quiet = await agent('Quiet');
+  const idle = await agent('Idle');
+  const fresh = await agent('Fresh');
+  const lead = await agent('Lead', ownerId, true);
+  const stranger = await agent('Stranger', 'crew-other-owner');
+  await pool.query("UPDATE crew_agents SET seen_at=now()-interval '1 hour' WHERE id=$1", [
+    writer.id,
+  ]);
+
+  await approval(await turn(inbox, { status: 'waiting', waiting: 'approval' }));
+  await turn(hunter, { status: 'running' });
+  const answered = await turn(writer, { status: 'succeeded' });
+  await reply(answered, new Date(Date.now() - 2 * 3_600_000));
+  await reply(answered, new Date(Date.now() - 60_000));
+  await reply(answered, new Date(Date.now() - 30_000));
+  await approval(await turn(quiet, { status: 'succeeded' }));
+  await approval(await turn(both, { status: 'waiting', waiting: 'approval' }));
+  await turn(both, { status: 'running' });
+  await turn(fresh, { status: 'waiting', waiting: 'question' });
+  await turn(null, { status: 'running' });
+
+  await t.test('attention ranks needs you, working, unread, idle', async () => {
+    const { status, primaryStatus } = await view();
+    assert.equal(status[inbox.id].attention, 'needs_you');
+    assert.equal(status[hunter.id].attention, 'working');
+    assert.equal(status[writer.id].attention, 'unread');
+    assert.equal(status[writer.id].unread, 2);
+    assert.equal(status[both.id].attention, 'needs_you');
+    assert.equal(status[quiet.id].attention, 'idle');
+    assert.equal(status[idle.id].attention, 'idle');
+    assert.equal(status[idle.id].unread, 0);
+    assert.equal(status[fresh.id].attention, 'needs_you');
+    assert.equal(primaryStatus.attention, 'working');
+    assert.equal(primaryStatus.unread, 0);
+  });
+
+  await t.test('seen clears an unread count and refuses other owners and the primary', async () => {
+    const seen = (targetId: unknown) => call('POST', '/api/crew/seen', { targetId });
+    assert.equal((await seen(writer.id)).statusCode, 200);
+    const { status } = await view();
+    assert.equal(status[writer.id].unread, 0);
+    assert.equal(status[writer.id].attention, 'idle');
+    assert.equal((await seen(stranger.id)).statusCode, 404);
+    assert.equal((await seen(randomUUID())).statusCode, 404);
+    assert.equal((await seen(lead.id)).statusCode, 400);
+    assert.equal((await call('POST', '/api/crew/seen', {})).statusCode, 400);
+    const row = await pool.query('SELECT seen_at FROM crew_agents WHERE id=$1', [stranger.id]);
+    assert.equal(row.rows[0].seen_at, null);
+    await reply(answered, new Date(Date.now() + 1000));
+    assert.equal((await view()).status[writer.id].unread, 1);
+  });
+
+  await t.test(
+    'after Start fresh the old conversation no longer counts, its tasks still do',
+    async () => {
+      const task = await turn(fresh, {
+        status: 'waiting',
+        waiting: 'question',
+        place: 'task',
+        conversation: fresh.session!,
+      });
+      await startFresh(fresh);
+      assert.equal((await view()).status[fresh.id].attention, 'needs_you');
+      await pool.query("UPDATE turns SET status='cancelled' WHERE id=$1", [task]);
+      assert.equal((await view()).status[fresh.id].attention, 'idle');
+    },
+  );
+
+  await t.test('cost per agent plus the untied bucket equals the ledger month', async () => {
+    const app = await createApp();
+    ledger.registerRoutes(app);
+    t.after(() => app.close());
+    const usage = (
+      turnId: string | null,
+      cost: number | null,
+      details: Record<string, unknown> = {},
+      at = new Date(),
+    ) =>
+      pool.query(
+        `INSERT INTO model_usage(id,owner_id,turn_id,cost_usd,created_at,details) VALUES($1,$2,$3,$4,$5,$6)`,
+        [randomUUID(), ownerId, turnId, cost, at, JSON.stringify(details)],
+      );
+    await pool.query('DELETE FROM model_usage WHERE owner_id=$1', [ownerId]);
+    const hunterTask = await turn(hunter, {
+      status: 'succeeded',
+      place: 'task',
+      conversation: hunter.session!,
+    });
+    const hunterChat = await turn(hunter, { status: 'succeeded' });
+    const writerChat = await turn(writer, { status: 'succeeded' });
+    const leadChat = await turn(null, { status: 'succeeded' });
+    await usage(hunterTask, 0.25);
+    await usage(hunterChat, 0.5);
+    await usage(writerChat, null, { estimateUsd: 0.4, status: 'succeeded' });
+    await usage(writerChat, 0.125);
+    await usage(leadChat, 0.75);
+    await usage(null, 0.0625, { category: 'memory' });
+    await usage(null, null, { estimateUsd: 0.2 });
+    await usage(hunterChat, 9, {}, new Date(Date.now() - 70 * 86_400_000));
+    const { status, primaryStatus, untied } = await view();
+    const month = (await app.inject({ method: 'GET', url: '/api/trust', headers })).json().month;
+    const entries = [...Object.values(status), primaryStatus] as Array<{
+      spentUsd: number;
+      planUsd: number;
+    }>;
+    const spent = entries.reduce((sum, entry) => sum + entry.spentUsd, 0) + untied.spentUsd;
+    const plan = entries.reduce((sum, entry) => sum + entry.planUsd, 0) + untied.planUsd;
+    assert.ok(month.spentUsd > 1.6);
+    assert.ok(Math.abs(spent - month.spentUsd) < 1e-9);
+    assert.ok(Math.abs(plan - month.planUsd) < 1e-9);
+    assert.equal(status[hunter.id].spentUsd, 0.75);
+    assert.equal(status[writer.id].spentUsd, 0.125);
+    assert.equal(status[writer.id].planUsd, 0.4);
+    assert.equal(primaryStatus.spentUsd, 0.75);
+    assert.equal(untied.spentUsd, 0.0625);
+    assert.equal(untied.planUsd, 0.2);
+    await startFresh(hunter);
+    assert.equal((await view()).status[hunter.id].spentUsd, 0.75);
+  });
+  await cleanup();
 }
 
 async function agentChatCases(
