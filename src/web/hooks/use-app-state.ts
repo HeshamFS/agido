@@ -1,5 +1,8 @@
+// Modified by Hesham Salama: see MODIFICATIONS.md
 import { useCallback, useEffect, useReducer, useRef, useState } from 'react';
 import type { Activity, AppState } from '../../shared/contracts';
+import { visibleIn } from '../../shared/crew/visibility';
+import { agentPath } from '../lib/crew-chat';
 import { api, errorMessage, post } from '../lib/api';
 import { initialStreamState, streamReducer } from '../lib/streams';
 import { pageDataCache } from '../lib/page-data-cache';
@@ -7,8 +10,10 @@ import { subscribeAppEvents } from '../lib/app-events';
 import { feedbackClient } from '../lib/feedback-client';
 import { recordFeedbackError } from '../lib/feedback-errors';
 
-export function useAppState(accountId?: string) {
+export function useAppState(accountId?: string, agentId?: string) {
   const [state, setState] = useState<AppState | null>(null);
+  const [conversationId, setConversationId] = useState('');
+  const conversation = useRef('');
   const [streamState, dispatchStream] = useReducer(streamReducer, initialStreamState);
   const [error, setError] = useState('');
   const [connected, setConnected] = useState(false);
@@ -72,10 +77,15 @@ export function useAppState(accountId?: string) {
     stateRequest.current = controller;
     const request = (async () => {
       try {
-        const next = await api<AppState>('/api/state', { signal });
+        const next = await api<AppState & { conversationId?: string }>(
+          agentPath('/api/state', agentId),
+          { signal },
+        );
         if (!active.current || controller.signal.aborted || version !== requestVersion.current)
           return;
         if (retiredThreads.current.has(next.threadId)) return;
+        conversation.current = next.conversationId ?? next.threadId;
+        setConversationId(conversation.current);
         advanceThread(next.threadId);
         dispatchStream({
           type: 'persisted',
@@ -104,7 +114,7 @@ export function useAppState(accountId?: string) {
     })();
     stateRequestDone.current = request;
     return request;
-  }, [advanceThread]);
+  }, [advanceThread, agentId]);
 
   const resetConversation = useCallback(
     (expectedThreadId: string, forget = false) => {
@@ -160,6 +170,7 @@ export function useAppState(accountId?: string) {
             streamId?: string;
             done?: boolean;
             items?: Activity[];
+            conversations?: string[];
           };
           if (data.type === 'activity' && Array.isArray(data.items)) {
             const activity = data.items;
@@ -189,6 +200,13 @@ export function useAppState(accountId?: string) {
               if (!retiredThreads.current.has(data.threadId)) void refresh();
               return;
             }
+            if (
+              !visibleIn(
+                data.conversations,
+                conversation.current || (agentId ? undefined : data.threadId),
+              )
+            )
+              return;
             dispatchStream({
               type: 'delta',
               threadId: data.threadId,
@@ -211,7 +229,7 @@ export function useAppState(accountId?: string) {
       cancelStateRead();
       closeEvents();
     };
-  }, [refresh, advanceThread, cancelStateRead, accountId]);
+  }, [refresh, advanceThread, cancelStateRead, accountId, agentId]);
 
   useEffect(() => {
     feedbackClient.savedMessages = state ? state.messages.length : null;
@@ -227,5 +245,5 @@ export function useAppState(accountId?: string) {
   const streams = Object.fromEntries(
     Object.entries(streamState.active).map(([id, stream]) => [id, stream.text]),
   );
-  return { state, streams, error, connected, refresh, resetConversation };
+  return { state, streams, error, connected, refresh, resetConversation, conversationId };
 }

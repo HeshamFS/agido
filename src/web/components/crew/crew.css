@@ -1,4 +1,6 @@
-.crew-page {
+.crew-page,
+.crew-roster,
+.agent-chat {
   --accent-rose: #be185d;
   --accent-amber: #a16207;
   --accent-lime: #4d7c0f;
@@ -10,6 +12,8 @@
   --accent-ink: #ffffff;
 }
 :root[data-theme='dark'] .crew-page,
+:root[data-theme='dark'] .crew-roster,
+:root[data-theme='dark'] .agent-chat,
 :root[data-theme='dark'] .crew-panel {
   --accent-rose: #fb7185;
   --accent-amber: #fbbf24;
@@ -293,5 +297,135 @@
 @media (max-width: 550px) {
   .dialog-content.crew-panel {
     padding: 16px;
+  }
+}
+.crew-roster {
+  display: grid;
+  gap: 2px;
+  margin: 6px 0 4px;
+}
+.crew-roster-heading {
+  padding: 0 12px;
+  color: var(--muted-foreground);
+  font-size: 12px;
+  font-weight: 600;
+}
+.crew-roster ul {
+  display: grid;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.crew-roster-link {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  min-height: 36px;
+  padding: 4px 12px;
+  border-radius: var(--control-radius);
+  color: var(--foreground);
+  font-size: var(--text-control);
+  text-decoration: none;
+}
+.crew-roster-link:hover {
+  background: var(--hover);
+}
+.crew-roster-link.is-active {
+  background: var(--surface-inset);
+  font-weight: 600;
+}
+.crew-roster-link:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+.crew-roster .crew-avatar {
+  width: 24px;
+  height: 24px;
+  font-size: 10px;
+}
+.crew-roster-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sidebar-collapsed .crew-roster-heading,
+.sidebar-collapsed .crew-roster-name {
+  display: none;
+}
+.sidebar-collapsed .crew-roster-link {
+  justify-content: center;
+  padding-inline: 0;
+}
+.agent-chat {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+.agent-chat-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border);
+  border-top: 3px solid var(--crew-color);
+}
+.agent-chat-title {
+  flex: 1;
+  min-width: 0;
+}
+.agent-chat-title h1 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.agent-chat-title p {
+  margin: 2px 0 0;
+  color: var(--text-secondary);
+  font-size: var(--text-control);
+  overflow-wrap: anywhere;
+}
+.agent-chat-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.agent-chat > .notice {
+  margin: 12px 16px 0;
+}
+.agent-chat-route {
+  flex: 1;
+  min-height: 0;
+}
+.agent-chat-tools:empty {
+  display: none;
+}
+.agent-chat-disabled {
+  margin: 24px 16px;
+  max-width: 62ch;
+  color: var(--text-secondary);
+}
+.agent-chat-dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 16px;
+}
+@media (max-width: 550px) {
+  .agent-chat-header {
+    padding: 10px 16px;
+  }
+  .agent-chat-actions {
+    flex-basis: 100%;
+  }
+  .agent-chat-header .crew-avatar {
+    width: 36px;
+    height: 36px;
+    font-size: 14px;
   }
 }

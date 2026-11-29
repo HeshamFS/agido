@@ -176,7 +176,7 @@ import { connectedGmail } from '../shared/onboarding.ts';
 import { createPostgresObjectStore } from './object-storage.ts';
 import { loadPrivacyNoticeFile, registerPrivacyNotice } from './privacy.ts';
 import { createDocumentation } from './documentation.ts';
-import { initializeDatabase, pool } from './db.ts';
+import { cancellationTransaction, initializeDatabase, pool } from './db.ts';
 import { events, refresh } from './events.ts';
 import { createIntegrations } from './integrations.ts';
 import {
@@ -203,6 +203,9 @@ import { registerBackupStatus } from './backup-status/index.ts';
 import { registerCrew } from './crew/index.ts';
 import { initializeCrew } from './crew/schema.ts';
 import { actingTrust } from './crew/evidence.ts';
+import { createCrewGuard } from './crew/guard.ts';
+import { chatSessionSql } from './crew/bindings.ts';
+import { createCrewRuntime, withAgentModel } from './crew/runtime.ts';
 import { feedbackContext } from './feedback-context.ts';
 import { createPersonalService } from './personal.ts';
 import { createOnboardingSuggestions } from './onboarding-suggestions.ts';
@@ -215,8 +218,10 @@ import { createMemoryRecall } from './memory-recall.ts';
 import { createLearnedSkills } from './learned-skills.ts';
 import { automaticSpeechVoice, createSpeech } from './speech.ts';
 import {
+  abortTurns,
   activeThread,
   boss,
+  cancelTurns,
   createUserMessageService,
   enqueueTurn,
   initializeThreads,
@@ -2449,9 +2454,21 @@ async function initializeApplication(
       });
     };
   };
+  const crewGuard = createCrewGuard(pool, ownerId);
+  const crewRuntime = createCrewRuntime(pool, ownerId);
+  const agentWorkOrigin = async (turnId: string) => {
+    const origin = await workOrigin(turnId);
+    return origin && withAgentModel(origin, await crewRuntime.model(turnId));
+  };
   const submittedMessages = createUserMessageService({
     confirmAction: approvals.chat,
-    taskReply: tasks.resolveReply,
+    taskReply: async (client, threadId, messageId, conversationId) =>
+      crewGuard.taskReply(
+        client,
+        threadId,
+        conversationId,
+        await tasks.resolveReply(client, threadId, messageId),
+      ),
     accepted: ownerMessageAccepted,
   });
   const userMessages = {
@@ -2484,7 +2501,7 @@ async function initializeApplication(
       ...(adapters.models
         ? {
             workModel: async (turnId: string) => {
-              const origin = await workOrigin(turnId);
+              const origin = await agentWorkOrigin(turnId);
               if (!origin) return undefined;
               const { selection } = adapters.models!.workModel(origin);
               const { provider, name } = adapters.models!.describe(selection);
@@ -2572,10 +2589,12 @@ async function initializeApplication(
                 )
               ).rowCount,
             ));
-        const origin = adapters.models && (await workOrigin(context.turnId));
+        const origin = adapters.models && (await agentWorkOrigin(context.turnId));
         const follows = origin ? adapters.models!.workModel(origin).follows : 'chat';
         const modelChosen = follows !== 'chat' && follows !== 'light';
         const delegateModel = modelChosen ? undefined : (adapters.models?.light() ?? undefined);
+        const agent = await crewRuntime.agent(context.turnId);
+        const agentTasks = await crewRuntime.visibleTasks(context.turnId, context.tasks);
         const run = () =>
           ledger.withTurn(
             context.turnId,
@@ -2583,6 +2602,8 @@ async function initializeApplication(
               runtime
                 .runTurn({
                   ...context,
+                  ...(agent ? { agent } : {}),
+                  ...(agentTasks ? { tasks: agentTasks } : {}),
                   ...(modelChosen ? { modelChosen } : {}),
                   ...(delegateModel ? { delegateModel } : {}),
                   runtimeHost: desktopMode ? 'desktop' : 'server',
@@ -2628,7 +2649,11 @@ async function initializeApplication(
       connectedApps: integrations.connectedApps,
       mcpServers: discovered.servers,
       memoryContext: memory.context,
-      recall: personal.recall,
+      recall: async (prompt, before, sourceMessageId) =>
+        crewRuntime.relatedIn(
+          sourceMessageId,
+          await personal.recall(prompt, before, sourceMessageId),
+        ),
       learnedSkills: learnedSkills.index,
       taskContext: tasks.context,
       settleTask: tasks.settle,
@@ -2638,7 +2663,7 @@ async function initializeApplication(
         if (request?.action === 'start' && request.model) {
           const current = (
             await pool.query<{ proactive: boolean; chat: boolean }>(
-              'SELECT proactive,session_id=thread_id AS chat FROM turns WHERE id=$1 AND owner_id=$2',
+              `SELECT u.proactive,${chatSessionSql('u.owner_id', 'u.session_id', 'u.thread_id')} AS chat FROM turns u WHERE u.id=$1 AND u.owner_id=$2`,
               [turn.turnId, ownerId],
             )
           ).rows[0];
@@ -2808,6 +2833,7 @@ async function initializeApplication(
       speech,
       audioReplies: async () => (await speechPreferences.get()).speechReply,
       manage: async (turn, action, args, { admit, signal, ...provenance }) => {
+        await crewGuard.manage(turn, action);
         if (action === 'prepared_list')
           return untrustedBlock('prepared work', JSON.stringify(await proactivity.prepared(args)));
         if (action === 'prepared_update') {
@@ -3090,6 +3116,7 @@ async function initializeApplication(
       localFiles: localFiles.available,
       computerUse: computerUse.available,
       integration: async (turn, action, args, options) => {
+        await crewGuard.integration(turn, action);
         if (action === 'CONNECTED_HTTP') args = structuredClone(args);
         if (isComputerAction(action)) {
           if (action === 'COMPUTER_KEEP_OUT') {
@@ -3418,6 +3445,19 @@ async function initializeApplication(
   await registerCrew(app, {
     pool,
     ownerId,
+    controls: {
+      lockThread,
+      cancellationTransaction,
+      stopTask: (client, id, threadId) =>
+        tasks.stop(client, id, threadId, snapshotAnalytics(captureAnalytics), 'owner'),
+      cancelTurns: (client, threadId, turnIds) =>
+        cancelTurns(client, threadId, { turnIds }, snapshotAnalytics(captureAnalytics)),
+      afterStop: async ({ ids, browsers }) => {
+        abortTurns(ids);
+        await Promise.allSettled(browsers.map((id) => adapters.computer.clear(id)));
+        refresh();
+      },
+    },
     connectedApps: (owner) => integrations.connectedApps(owner),
     mcpServers: () => discovered.servers(),
     skills: async () => [

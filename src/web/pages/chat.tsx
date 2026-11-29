@@ -1,5 +1,7 @@
+// Modified by Hesham Salama: see MODIFICATIONS.md
 import { Tooltip } from '../components/tooltip';
 import { ResetChat } from '../components/reset-chat';
+import { activityIn, agentPath, type ChatAgent } from '../lib/crew-chat';
 import {
   Fragment,
   useEffect,
@@ -337,7 +339,11 @@ export function Chat({
   onReturnToMemory,
   turnTraces = false,
   onReset,
+  agent,
+  conversationId,
 }: {
+  agent?: ChatAgent;
+  conversationId?: string;
   turnTraces?: boolean;
   onReset?(threadId: string): Promise<unknown>;
   ownerId: string;
@@ -766,7 +772,7 @@ export function Chat({
           : item.message,
       ),
   ];
-  const live = state.activity ?? [];
+  const live = activityIn(state.activity, conversationId ?? state.threadId);
   const working = live.some((item) => !item.background);
   const lastMessage = allMessages.at(-1);
   const beforeLast = allMessages.at(-2);
@@ -903,7 +909,7 @@ export function Chat({
     return () => window.clearTimeout(timer);
   }, [holding, finishing?.turnId]);
   const [welcoming, setWelcoming] = useState(
-    () => allMessages.length === 0 && !working && state.configuration.llmReady,
+    () => !agent && allMessages.length === 0 && !working && state.configuration.llmReady,
   );
   const introduction = usePageData<{ messageId: string | null }>('/api/onboarding/introduction');
   useEffect(() => {
@@ -1235,7 +1241,7 @@ export function Chat({
         const version = ++focusRequest.current;
         const id = detail.messageId;
         const taskId = typeof detail.taskId === 'string' ? detail.taskId : undefined;
-        void api<Message[]>(`/api/messages/around/${id}`)
+        void api<Message[]>(agentPath(`/api/messages/around/${id}`, agent?.id))
           .then((messages) => {
             if (
               expectedThread !== threadRef.current ||
@@ -1545,7 +1551,7 @@ export function Chat({
         const expectedEpoch = hiddenHistory.current.epoch;
         try {
           const nearby = await api<Message[]>(
-            `/api/messages/around/${encodeURIComponent(replyId)}`,
+            agentPath(`/api/messages/around/${encodeURIComponent(replyId)}`, agent?.id),
             { signal: AbortSignal.timeout(15_000) },
           );
           if (threadRef.current !== sentThread) return { sent: true };
@@ -1597,6 +1603,7 @@ export function Chat({
           ...(questionAnswer ? { questionAnswer } : {}),
           ...(cardChoice ? { cardChoice: true } : {}),
           ...(approvalAnswer ? { approvalAnswer } : {}),
+          ...(agent ? { agentId: agent.id } : {}),
         });
       submittedBody = messageBody;
       let body: string | FormData = messageBody;
@@ -1851,9 +1858,10 @@ export function Chat({
           before: before.createdAt,
           beforeId: before.id,
         });
-        const result = await api<MessageHistoryPage>(`/api/messages?${query}`, {
-          signal: controller.signal,
-        });
+        const result = await api<MessageHistoryPage>(
+          agentPath(`/api/messages?${query}`, agent?.id),
+          { signal: controller.signal },
+        );
         if (controller.signal.aborted || hiddenHistory.current.epoch !== historyEpoch) return;
         messages = mergeMessages(messages, result.messages, hiddenMessageIds.current);
         hasMore = result.hasMore;
@@ -1902,7 +1910,7 @@ export function Chat({
     const controller = new AbortController();
     const focusVersion = focusRequest.current;
     for (const id of unchecked)
-      void api<Message[]>(`/api/messages/around/${encodeURIComponent(id)}`, {
+      void api<Message[]>(agentPath(`/api/messages/around/${encodeURIComponent(id)}`, agent?.id), {
         signal: controller.signal,
       })
         .then((messages) => {
@@ -1986,7 +1994,7 @@ export function Chat({
           before: before.createdAt,
           beforeId: before.id,
         });
-        return api<MessageHistoryPage>(`/api/messages?${query}`, { signal });
+        return api<MessageHistoryPage>(agentPath(`/api/messages?${query}`, agent?.id), { signal });
       },
       signal,
     )
@@ -2087,7 +2095,7 @@ export function Chat({
     setHistoryError('');
     try {
       const query = new URLSearchParams({ threadId, before: first.createdAt, beforeId: first.id });
-      const result = await api<MessageHistoryPage>(`/api/messages?${query}`, {
+      const result = await api<MessageHistoryPage>(agentPath(`/api/messages?${query}`, agent?.id), {
         signal: request.controller.signal,
       });
       if (
@@ -2242,7 +2250,7 @@ export function Chat({
     setStopping(true);
     setError('');
     try {
-      await post('/api/thread/stop');
+      await post(agent ? `/api/crew/agents/${agent.id}/stop` : '/api/thread/stop');
       captureAnalytics('chat_stop_requested');
       await refresh();
     } catch (cause) {
@@ -2254,7 +2262,7 @@ export function Chat({
   }
   const chatActions = (
     <>
-      <ChatTools files={files} tasks={state.tasks} />
+      {!agent && <ChatTools files={files} tasks={state.tasks} />}
       {turnTraces && (
         <Tooltip content={tracing ? 'Hide trace' : 'Show trace'}>
           <Button
@@ -2537,6 +2545,7 @@ export function Chat({
                           try {
                             await post(`/api/interactions/${target.interaction.id}/select`, {
                               optionIds: answer.choiceIds,
+                              ...(agent ? { agentId: agent.id } : {}),
                             });
                             if (replying(replyTo?.id) && !composer.current?.hasDraft())
                               setReplyTo((current) => (replying(current?.id) ? null : current));
@@ -2749,7 +2758,7 @@ export function Chat({
               {replyNotice}
             </Notice>
           )}
-          {state.chatRecovery && (
+          {state.chatRecovery && !agent && (
             <Notice kind="info">
               <div className="chat-recovery">
                 <span>This chat needs a restart. Your messages, files and tasks stay.</span>
@@ -2846,10 +2855,12 @@ export function Chat({
             }}
           >
             <Composer
-              key={`${ownerId}.${threadId}`}
+              key={`${ownerId}.${threadId}.${agent?.id ?? ''}`}
               active={visible}
               ref={composer}
-              draftKey={`nod.chat-draft.${ownerId}.${threadId}`}
+              draftKey={`nod.chat-draft.${ownerId}.${threadId}${agent ? `.${agent.id}` : ''}`}
+              voiceNotes={!agent}
+              stopLabel={agent ? `Stop ${agent.name}` : undefined}
               privateReply={Boolean(state.verificationRequests?.length)}
               restoreReply={(saved) => {
                 if (!saved || !hiddenMessageIds.current.has(saved.id)) setReplyTo(saved);

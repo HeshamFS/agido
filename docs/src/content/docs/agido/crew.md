@@ -1,6 +1,6 @@
 ---
 title: Crew
-description: What an agent is in Agido, the starter templates, the primary agent and how to archive and restore agents.
+description: What an agent is in Agido, the starter templates, the primary agent, agent chats, Stop and Start fresh, and how to archive and restore agents.
 editUrl: false
 sidebar:
   order: 3
@@ -8,7 +8,7 @@ sidebar:
 
 The Crew page lists your agents. An agent is a named profile inside your one Agido install: a name, a role, a persona, a colour, a voice, a model and a scope. Agents are stored on your own server like the rest of your data.
 
-At this stage you can create and manage agents. You cannot chat with them yet, and creating one changes nothing about your main chat.
+You can create and manage agents and chat with every agent whose scope is **All**. An agent with a narrower scope is listed, but its chat opens only after the next update, when scopes are enforced.
 
 ## Open the Crew page
 
@@ -36,11 +36,30 @@ Each agent has these settings:
 - **Colour**: one of eight, used for the avatar and the card.
 - **Voice**: stored now and used once agent voices arrive.
 - **Model**: the default model, or one you choose for this agent.
-- **Scope**: the apps, tool groups, skills and MCP servers the agent may use. A scope can only remove options. **Schedules and settings** and **Computer and local files** belong to the primary agent only. For now the scope is saved and shown; it is not enforced until agents can run.
+- **Scope**: the apps, tool groups, skills and MCP servers the agent may use. A scope can only remove options. **Schedules and settings** and **Computer and local files** belong to the primary agent only, and no other agent is offered or allowed them. Other scope limits are saved and shown now and enforced in the next update; until then only agents with scope **All** can chat.
 
 ## The primary agent
 
 Your main chat is the primary agent. Until you name it, the Crew page shows a **Main chat** card with a **Name your primary agent** button. Naming it saves a primary agent that you can rename, redescribe and recolour. It always keeps every capability, so its scope cannot be changed, and it cannot be archived. There is only one primary agent.
+
+The primary agent's name, role and persona shape every main-chat reply, and the model you choose for it is used for main-chat work. With no model chosen it uses your main model from Settings.
+
+## Chat with an agent
+
+Once you have an agent besides the primary, the sidebar lists **Agents** under Chat: the primary first, which opens the main chat, then each active agent. Choose one to open its chat at its own address.
+
+- The agent answers in its persona, with the model you chose for it, and sees only its own chat. Two agent chats can work at the same time, and their replies never stream into another chat.
+- The agent can start its own tasks. A task it starts runs as that agent and shows in its chat. In its chat it can list, update, stop and send updates only to its own tasks; it cannot stop all work.
+- A reply to a message in this chat reaches only this chat's work. Replying here to another agent's message is an ordinary message to this agent.
+- Voice notes stay in the main chat, so an agent chat has no record button.
+- Approvals for an agent's actions appear in its chat and are answered there.
+
+The header shows the agent's avatar, name and role, with **Stop**, **Start fresh** and **Edit**:
+
+- **Stop** ends all of this agent's work: its chat reply, every open task, including one that is waiting for a planned check later, and any other turn it has queued. Other agents keep working. The stop button in the message box does the same in an agent chat.
+- **Start fresh** does everything Stop does, also expires the agent's waiting approval cards, then opens a new, empty chat. The old messages stay with the agent, but its chat shows only the new conversation.
+
+In the main chat, Stop still stops everything, for every agent. **Restart** and `/clear` are only in the main chat: they act on the whole conversation history, so they also clear what every agent chat remembers.
 
 ## Which words count
 
@@ -56,4 +75,4 @@ For example, Inbox is preparing a reply in its own chat, and you write in the ma
 
 ## Archive and restore
 
-**Archive** in an agent's editor removes it from the active list and shows it under **Archived**. An archived agent's name can be used again. **Restore** brings it back, unless another active agent now has its name.
+**Archive** in an agent's editor first stops all of its work, as Stop does, then removes it from the active list and shows it under **Archived**. An archived agent's chat stays readable but takes no new messages, and nothing can start work for it. An archived agent's name can be used again. **Restore** brings it back, unless another active agent now has its name.

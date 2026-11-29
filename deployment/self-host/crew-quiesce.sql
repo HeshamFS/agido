@@ -7,6 +7,13 @@ JOIN crew_turns ct ON ct.owner_id = u.owner_id AND ct.turn_id = u.id
 WHERE u.status IN ('queued', 'running', 'waiting')
   AND (ct.agent_id IS NOT NULL OR ct.place IN ('group', 'note'));
 
+UPDATE tasks t
+SET state = 'cancelled', next_check = NULL, wake_check = NULL, closed_at = now(), updated_at = now()
+FROM crew_turns ct
+WHERE ct.owner_id = t.owner_id AND ct.turn_id = t.turn_id
+  AND t.state = 'open'
+  AND (ct.agent_id IS NOT NULL OR ct.place IN ('group', 'note'));
+
 UPDATE approvals a
 SET status = 'expired'
 FROM crew_quiesce_turns q

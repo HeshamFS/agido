@@ -1,3 +1,5 @@
+- `tests/schedules.test.ts`: the schedule dispatch suite may run for 180 seconds instead of 30, since its subtests together take about 30 seconds on an idle machine and more under parallel load.
+- `tests/channel-delivery.test.ts`, `tests/channels.test.ts`: the hand-made test databases also create the crew tables, which turn claims and pending answer choices read.
 # Modifications
 
 This repository is a modified version of [Nod](https://github.com/n8n-io/nod) by n8n GmbH, licensed under the Apache License 2.0. This file is a summary of the upstream files that Hesham Salama changed or removed; each changed file also says so itself. Files that exist only in this fork are not listed.
@@ -9,24 +11,32 @@ This repository is a modified version of [Nod](https://github.com/n8n-io/nod) by
 - `scripts/test-integration.mjs`: on Windows, start the build through `cmd.exe` so the runner works with a pnpm shim (upstream issue n8n-io/nod#1647, PR n8n-io/nod#1648).
 - `docs/src/content/docs/deploy/server-operations.md`: documented how a backup script reports its result to Settings.
 - `docs/astro.config.mjs`: added the Agido section to the docs sidebar.
-- `src/server/composition.ts`: registered the last-backup record and its owner-only routes, the About route and the crew routes (`registerCrew`); starts the crew record after the database (`initializeCrew`) and tells the trust check which turn is acting (`actingTrust`).
+- `src/server/composition.ts`: registered the last-backup record and its owner-only routes, the About route and the crew routes (`registerCrew`); starts the crew record after the database (`initializeCrew`) and tells the trust check which turn is acting (`actingTrust`); builds each turn's agent profile and its tasks for the runtime, uses the agent's model when the task or schedule has none, wraps task-reply routing with the conversation and archived-agent checks, refuses primary-only `manage` and `integration` actions for other agents, and wires agent Stop, Start fresh and Archive.
 - `src/web/components/account-settings.tsx`: added a Backup section at the end of Settings with the last-backup card, and an About item in the Settings sidebar that opens a dialog.
 - `src/web/components/account-menu.tsx`: added the Backup settings tab.
 - `src/web/main.tsx`: loads the stylesheets of the About, Backup and Crew components with the other global styles.
 - `tests/browser.test.ts`: the Settings analytics case expects the Backup section and the About entry.
-- `tests/channel-delivery.test.ts`, `tests/channels.test.ts`: the hand-made test databases also create the crew tables, which turn claims and pending answer choices read.
 - `src/shared/app-pages.json`: registered the Settings > Backup page and the Crew page.
 - `src/web/lib/analytics-privacy.ts`: the Backup settings page reports as Settings in analytics, and `/crew` and `/crew/<id>` report as the Crew page.
 - `src/server/db.ts`: one call at the end of `initializeDatabase()` creates the crew tables.
-- `src/server/thread.ts`: each new turn gets its crew record in the transaction that queues it, and once crew is active a queued turn without one is failed inside the claim transaction, so no observer, model or service ever sees it; a message whose conversation and crew record disagree is refused; a message can name its chat, crew record and conversation, and continues a waiting question, question choice or task only of that conversation and, in a group, of the addressed member, whose question another member's newer turn does not close; a turn's history and recent approvals are read from its own conversation, with the restart boundary applied to agent chats too; a running turn takes in only queued messages of its own conversation that have a crew record; `cancelTurns` can stop listed turns only.
+- `src/server/thread.ts`: each new turn gets its crew record in the transaction that queues it, and once crew is active a queued turn without one is failed inside the claim transaction, so no observer, model or service ever sees it; a message whose conversation and crew record disagree is refused; a message can name its chat, crew record and conversation, and continues a waiting question, question choice or task only of that conversation and, in a group, of the addressed member, whose question another member's newer turn does not close; a turn's history and recent approvals are read from its own conversation, with the restart boundary applied to agent chats too; a running turn takes in only queued messages of its own conversation that have a crew record; `cancelTurns` can stop listed turns only; task-reply routing receives the sender's conversation.
 - `src/server/owner-instructions.ts`: `recentOwnerWords` chooses the owner's words by conversation: words from other conversations can limit an action but never permit it, and get their own small window.
 - `src/server/answer-choices.ts`: in a group, another member's newer turn does not close a waiting answer choice.
 - `src/server/approvals.ts`: a chat answer or a card click approves only an approval of its own conversation; background approval cards are shared only within one agent and conversation; a new group message leaves other members' open questions open.
-- `src/web/app.tsx`: one route renders the Crew page.
+- `src/web/app.tsx`: one route renders the Crew page and one the agent chat; the main chat's working dot counts only main-chat activity.
 - `src/web/lib/navigation.ts`: added the Crew entry to the sidebar.
 - `src/shared/app-links.ts`: accepted `/crew/<id>` as an app page path.
-- `tests/thread.test.ts`: added an owner-isolation case for the last-backup record.
-- `tests/schedules.test.ts`: the schedule dispatch suite may run for 180 seconds instead of 30, since its subtests together take about 30 seconds on an idle machine and more under parallel load.
+- ests/thread.test.ts: added an owner-isolation case for the last-backup record.
+- src/server/app.ts: chat reads, the state read and card selections take an optional agent and read only that agent's conversation; the state names its conversation; live deltas and activity items name their conversations; an agent chat refuses /clear.
+- src/server/tasks.ts: an agent chat counts as a chat; task operations are checked by the acting agent and place; a task an agent starts or receives an update for is bound to that agent; stop is returned for the crew controls.
+- src/ports/agent.ts: RuntimeContext.agent carries the acting agent's profile.
+- src/runtime/prompt.ts: the agent's profile follows the fixed rules as untrusted data, and the owner context lists the crew.
+- src/runtime/index.ts: the agent goes into the system prompt, and agents other than the primary are not offered the computer, local files, the
+  od tool or the settings actions of memory.
+- src/web/pages/chat.tsx: takes an agent: its reads, sends, card choices and Stop use that agent's chat, and it shows only that conversation's activity, without search, voice notes, restart or the first-run welcome.
+- src/web/components/composer.tsx: voice notes and the stop button's label can be switched off and renamed.
+- src/web/components/sidebar.tsx: lists the crew's agents under Chat.
+- src/web/hooks/use-app-state.ts: reads one agent's chat state and drops live text from other conversations.
 
 ## Removed
 

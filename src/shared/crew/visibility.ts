@@ -6,17 +6,15 @@ export interface ConversationBinding {
   originConversationId?: string | null;
 }
 
-export function conversationOf(binding: ConversationBinding | null | undefined, threadId: string) {
-  return binding?.conversationId ?? threadId;
+export function conversationsOf(binding: ConversationBinding | null | undefined, threadId: string) {
+  const own = binding?.conversationId ?? threadId;
+  const origin = binding?.originConversationId;
+  return origin && origin !== own ? [own, origin] : [own];
 }
 
 export function visibleIn(
-  binding: ConversationBinding | null | undefined,
-  threadId: string,
-  conversationId: string,
+  conversations: readonly string[] | null | undefined,
+  conversationId: string | null | undefined,
 ) {
-  return (
-    conversationOf(binding, threadId) === conversationId ||
-    (binding?.originConversationId ?? null) === conversationId
-  );
+  return Boolean(conversationId && conversations?.includes(conversationId));
 }

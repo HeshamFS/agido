@@ -868,6 +868,7 @@ type TaskReply = (
   client: PoolClient,
   threadId: string,
   messageId: string,
+  conversationId: string,
 ) => Promise<
   | { id: string; session_id: string; background: boolean; record(turnId: string): Promise<void> }
   | undefined
@@ -1048,7 +1049,12 @@ export async function submitUserMessage(
     const taskTarget = await routed(
       live &&
         options.replyToMessageId &&
-        (await taskReply?.(client, thread.id, options.replyToMessageId)),
+        (await taskReply?.(
+          client,
+          thread.id,
+          options.replyToMessageId,
+          options.binding?.conversationId ?? options.conversationId ?? thread.id,
+        )),
     );
     const question = live
       ? taskTarget ||

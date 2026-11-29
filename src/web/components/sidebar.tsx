@@ -1,4 +1,6 @@
+// Modified by Hesham Salama: see MODIFICATIONS.md
 import { type Ref, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { CrewRoster } from './crew/crew-roster';
 import { LayoutGrid, Moon, Settings, Sun } from './icons';
 import { BrandMark } from './brand';
 import { Tooltip } from './tooltip';
@@ -271,6 +273,7 @@ export function Sidebar({
                     <span className="nav-label">{item.label}</span>
                   </a>
                 </Tooltip>
+                {item.path === '/' && <CrewRoster path={path} onNavigate={onNavigate} />}
               </li>
             );
           })}
@@ -356,6 +359,13 @@ export function Sidebar({
                   </a>
                 );
               })}
+              <CrewRoster
+                path={path}
+                onNavigate={(next) => {
+                  closeMobileMenu();
+                  onNavigate(next);
+                }}
+              />
             </nav>
             {account && (
               <div className="mobile-sheet-actions">

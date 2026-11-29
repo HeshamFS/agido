@@ -1,4 +1,7 @@
+// Modified by Hesham Salama: see MODIFICATIONS.md
 import { presentationSchema, presentationText } from '../shared/presentation.ts';
+import { chatTasks, createConversationLookup, resolveChat } from './crew/chats.ts';
+import { visibleInSql } from './crew/bindings.ts';
 import {
   answerChoicesSchema,
   choiceAnswerText,
@@ -115,7 +118,9 @@ const messageFields = `m.id,m.role,m.text,CASE WHEN m.role='user' THEN m.display
        k.source_message_id)
      WHERE k.owner_id=m.owner_id AND k.message_id=target.id LIMIT 1) END,
    json_build_object('id',target.id,'role',target.role,'text',COALESCE(m.reply_quote,''),'isQuote',m.reply_quote IS NOT NULL)) END AS "replyTo"`;
-const chatMessageSql = `NOT ${reactionReplySql('m')}`;
+const chatMessageSql = (conversation: string) =>
+  `NOT ${reactionReplySql('m')} AND ${visibleInSql('m.owner_id', 'm.turn_id', 'm.thread_id', conversation)}`;
+const agentQuery = z.object({ agentId: z.string().max(80).optional() });
 const textMessageOptions = {
   bodyLimit: 8 * 1024 * 1024,
   config: { rateLimit: { max: 120, timeWindow: '1 minute' } },
@@ -331,6 +336,7 @@ export async function createApp(dependencies: AppDependencies = {}) {
     forceCloseConnections: true,
   });
   const streams = new Set<ServerResponse>();
+  const conversationLookup = createConversationLookup(pool, ownerId);
   const browserFrameAcks = new Map<
     string,
     { turnId: string; browserId: string; origin?: string; acknowledge(): void }
@@ -452,8 +458,14 @@ export async function createApp(dependencies: AppDependencies = {}) {
     return result.rows;
   }
   app.get('/api/configuration', async () => publicConfiguration());
-  app.get('/api/state', async () => {
+  app.get('/api/state', async (request) => {
     const thread = await activeThread(pool);
+    const chat = await resolveChat(
+      pool,
+      ownerId,
+      thread.id,
+      agentQuery.parse(request.query).agentId,
+    );
     const cleared = (
       await pool.query<{ at: string | null }>(
         `SELECT to_char(chat_cleared_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS at FROM threads WHERE id=$1 AND owner_id=$2`,
@@ -461,9 +473,9 @@ export async function createApp(dependencies: AppDependencies = {}) {
       )
     ).rows[0]?.at;
     const messageRows = pool.query(
-      `SELECT ${messageFields} FROM (SELECT m.* FROM messages m WHERE m.owner_id=$1 AND m.thread_id=$2 AND m.hidden_at IS NULL AND m.created_at>=COALESCE($3::timestamptz,'-infinity') AND ${chatMessageSql} ORDER BY date_trunc('milliseconds',m.created_at) DESC,m.id DESC LIMIT 151) m
+      `SELECT ${messageFields} FROM (SELECT m.* FROM messages m WHERE m.owner_id=$1 AND m.thread_id=$2 AND m.hidden_at IS NULL AND m.created_at>=COALESCE($3::timestamptz,'-infinity') AND ${chatMessageSql('$4::uuid')} ORDER BY date_trunc('milliseconds',m.created_at) DESC,m.id DESC LIMIT 151) m
          LEFT JOIN messages target ON target.id=m.reply_to_message_id AND target.owner_id=m.owner_id AND target.hidden_at IS NULL ORDER BY date_trunc('milliseconds',m.created_at),m.id`,
-      [ownerId, thread.id, cleared ?? null],
+      [ownerId, thread.id, cleared ?? null, chat.conversationId],
     );
     const hiddenMetadata = messageRows.then(({ rows }) =>
       pool.query<{ count: number; ids: string[]; visibleIds: string[] }>(
@@ -488,8 +500,9 @@ export async function createApp(dependencies: AppDependencies = {}) {
       messageRows,
       hiddenMetadata,
       pool.query(
-        `SELECT ${turnFields} FROM turns u WHERE u.owner_id=$1 AND u.thread_id=$2 ORDER BY u.created_at DESC LIMIT 50`,
-        [ownerId, thread.id],
+        `SELECT ${turnFields} FROM turns u WHERE u.owner_id=$1 AND u.thread_id=$2
+           AND ${visibleInSql('u.owner_id', 'u.id', 'u.thread_id', '$3::uuid')} ORDER BY u.created_at DESC LIMIT 50`,
+        [ownerId, thread.id, chat.conversationId],
       ),
       pool.query<{ id: string }>(
         `SELECT m.id FROM turns waiting JOIN LATERAL (
@@ -498,11 +511,14 @@ export async function createApp(dependencies: AppDependencies = {}) {
           ORDER BY m.created_at DESC,m.id DESC LIMIT 1
         ) m ON true
         WHERE waiting.owner_id=$1 AND waiting.thread_id=$2 AND waiting.status='waiting'
-          AND waiting.waiting_reason='question' AND ${pendingAnswerChoicesSql}`,
-        [ownerId, thread.id],
+          AND waiting.waiting_reason='question' AND ${pendingAnswerChoicesSql}
+          AND ${visibleInSql('waiting.owner_id', 'waiting.id', 'waiting.thread_id', '$3::uuid')}`,
+        [ownerId, thread.id, chat.conversationId],
       ),
       dependencies.verification?.pending() ?? [],
-      dependencies.activity?.() ?? [],
+      Promise.resolve(dependencies.activity?.() ?? []).then((items) =>
+        conversationLookup.activity(items),
+      ),
       chatRecovery(thread.id),
     ]);
     const hasEarlierMessages = messages.rows.length > 150;
@@ -518,9 +534,10 @@ export async function createApp(dependencies: AppDependencies = {}) {
     const planning = dependencies.planningTasks?.();
     return {
       threadId: thread.id,
+      conversationId: chat.conversationId,
       ...(cleared ? { chatClearedAt: cleared } : {}),
       ...(recovery ? { chatRecovery: recovery } : {}),
-      tasks: await dependencies.taskLedger?.(),
+      tasks: await chatTasks(pool, ownerId, chat, await dependencies.taskLedger?.()),
       hasEarlierMessages,
       hiddenMessageCount: hiddenMessages.rows[0]!.count,
       hiddenMessageIds: hiddenMessages.rows[0]!.ids,
@@ -535,8 +552,11 @@ export async function createApp(dependencies: AppDependencies = {}) {
     };
   });
   app.get('/api/messages/search', async (request) => {
-    const { q } = z.object({ q: z.string().trim().min(1).max(200) }).parse(request.query);
+    const { q, agentId } = agentQuery
+      .extend({ q: z.string().trim().min(1).max(200) })
+      .parse(request.query);
     const thread = await activeThread(pool);
+    const chat = await resolveChat(pool, ownerId, thread.id, agentId);
     const { rows } = await pool.query(
       `SELECT ${messageFields},ts_headline('english',m.text,websearch_to_tsquery('english',$3),'StartSel="", StopSel="", MaxWords=35, MinWords=15, ShortWord=0') AS snippet
        FROM messages m LEFT JOIN messages target ON target.id=m.reply_to_message_id AND target.owner_id=m.owner_id AND target.hidden_at IS NULL
@@ -545,12 +565,12 @@ export async function createApp(dependencies: AppDependencies = {}) {
            || jsonb_path_query_array(m.presentation,'strict $.** ? (@.type() == "array")[*] ? (@.type() == "string" || @.type() == "number")') AS content
          WHERE m.role='assistant' AND m.presentation->>'version'='1'
        ) visual ON true
-       WHERE m.owner_id=$1 AND m.thread_id=$2 AND m.hidden_at IS NULL AND ${chatMessageSql} AND (
+       WHERE m.owner_id=$1 AND m.thread_id=$2 AND m.hidden_at IS NULL AND ${chatMessageSql('$4::uuid')} AND (
          to_tsvector('english',m.text) @@ websearch_to_tsquery('english',$3) OR strpos(lower(m.text),lower($3))>0
          OR jsonb_to_tsvector('english',visual.content,'["string","numeric"]') @@ websearch_to_tsquery('english',$3)
          OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(visual.content) value WHERE strpos(lower(value),lower($3))>0)
        ) ORDER BY m.created_at DESC,m.id DESC LIMIT 50`,
-      [ownerId, thread.id, q],
+      [ownerId, thread.id, q, chat.conversationId],
     );
     const visualTexts = rows.flatMap((row) => {
       const fallback = row.role === 'assistant' ? visualText(row.presentation) : '';
@@ -578,22 +598,28 @@ export async function createApp(dependencies: AppDependencies = {}) {
   app.get('/api/messages/around/:id', async (request) => {
     const { id } = z.object({ id: z.uuid() }).parse(request.params);
     const thread = await activeThread(pool);
+    const chat = await resolveChat(
+      pool,
+      ownerId,
+      thread.id,
+      agentQuery.parse(request.query).agentId,
+    );
     const hit = (
       await pool.query(
-        `SELECT m.created_at FROM messages m WHERE m.id=$1 AND m.owner_id=$2 AND m.thread_id=$3 AND m.hidden_at IS NULL AND ${chatMessageSql}`,
-        [id, ownerId, thread.id],
+        `SELECT m.created_at FROM messages m WHERE m.id=$1 AND m.owner_id=$2 AND m.thread_id=$3 AND m.hidden_at IS NULL AND ${chatMessageSql('$4::uuid')}`,
+        [id, ownerId, thread.id, chat.conversationId],
       )
     ).rows[0];
     if (!hit) throw Object.assign(new Error('Message not found.'), { statusCode: 404 });
     const { rows } = await pool.query(
-      `SELECT ${messageFields} FROM messages m LEFT JOIN messages target ON target.id=m.reply_to_message_id AND target.owner_id=m.owner_id AND target.hidden_at IS NULL WHERE m.owner_id=$1 AND m.thread_id=$2 AND m.hidden_at IS NULL AND ${chatMessageSql} AND m.created_at BETWEEN $3::timestamptz-interval '1 day' AND $3::timestamptz+interval '1 day' ORDER BY (m.id=$4) DESC,abs(extract(epoch FROM m.created_at-$3::timestamptz)),m.id LIMIT 60`,
-      [ownerId, thread.id, hit.created_at, id],
+      `SELECT ${messageFields} FROM messages m LEFT JOIN messages target ON target.id=m.reply_to_message_id AND target.owner_id=m.owner_id AND target.hidden_at IS NULL WHERE m.owner_id=$1 AND m.thread_id=$2 AND m.hidden_at IS NULL AND ${chatMessageSql('$5::uuid')} AND m.created_at BETWEEN $3::timestamptz-interval '1 day' AND $3::timestamptz+interval '1 day' ORDER BY (m.id=$4) DESC,abs(extract(epoch FROM m.created_at-$3::timestamptz)),m.id LIMIT 60`,
+      [ownerId, thread.id, hit.created_at, id, chat.conversationId],
     );
     return messageViews(rows);
   });
   app.get('/api/messages', async (request) => {
-    const query = z
-      .object({
+    const query = agentQuery
+      .extend({
         before: z.iso.datetime({ offset: true }).optional(),
         beforeId: z.uuid().optional(),
         threadId: z.uuid().optional(),
@@ -605,12 +631,13 @@ export async function createApp(dependencies: AppDependencies = {}) {
         new Error('This conversation has been reset. Reload it before continuing.'),
         { statusCode: 409 },
       );
+    const chat = await resolveChat(pool, ownerId, thread.id, query.agentId);
     const rows = await pool.query(
       `SELECT ${messageFields} FROM messages m
       LEFT JOIN messages target ON target.id=m.reply_to_message_id AND target.owner_id=m.owner_id AND target.hidden_at IS NULL
-      WHERE m.owner_id=$1 AND m.thread_id=$4 AND m.hidden_at IS NULL AND m.created_at>=COALESCE((SELECT chat_cleared_at FROM threads WHERE id=$4 AND owner_id=$1),'-infinity') AND ${chatMessageSql} AND ($2::timestamptz IS NULL OR date_trunc('milliseconds',m.created_at) < $2 OR (date_trunc('milliseconds',m.created_at) = $2 AND $3::uuid IS NOT NULL AND m.id < $3))
+      WHERE m.owner_id=$1 AND m.thread_id=$4 AND m.hidden_at IS NULL AND m.created_at>=COALESCE((SELECT chat_cleared_at FROM threads WHERE id=$4 AND owner_id=$1),'-infinity') AND ${chatMessageSql('$5::uuid')} AND ($2::timestamptz IS NULL OR date_trunc('milliseconds',m.created_at) < $2 OR (date_trunc('milliseconds',m.created_at) = $2 AND $3::uuid IS NOT NULL AND m.id < $3))
       ORDER BY date_trunc('milliseconds',m.created_at) DESC,m.id DESC LIMIT 61`,
-      [ownerId, query.before ?? null, query.beforeId ?? null, thread.id],
+      [ownerId, query.before ?? null, query.beforeId ?? null, thread.id, chat.conversationId],
     );
     const page = rows.rows.slice(0, 60);
     return {
@@ -654,10 +681,11 @@ export async function createApp(dependencies: AppDependencies = {}) {
   const cardInteractions = createCardInteractions(pool, ownerId);
   app.post('/api/interactions/:id/select', async (request, reply) => {
     const { id } = z.object({ id: z.uuid() }).parse(request.params);
-    const { optionIds } = z
-      .object({ optionIds: z.array(z.string().min(1)).min(1).max(6) })
+    const { optionIds, agentId } = agentQuery
+      .extend({ optionIds: z.array(z.string().min(1)).min(1).max(6) })
       .strict()
       .parse(request.body);
+    const chat = await resolveChat(pool, ownerId, (await activeThread(pool)).id, agentId, true);
     if (!publicConfiguration().llmReady)
       return reply.code(503).send({
         error: 'Choose a model in Models before sending a message.',
@@ -674,6 +702,7 @@ export async function createApp(dependencies: AppDependencies = {}) {
         questionAnswer: { choiceIds: outcome.selected.map((opt) => opt.id) },
         channel: 'web',
         client,
+        ...(chat.sessionId ? { sessionId: chat.sessionId, binding: chat.binding } : {}),
       });
       return { ...outcome, submitted };
     }, pool);
@@ -712,6 +741,7 @@ export async function createApp(dependencies: AppDependencies = {}) {
   app.post('/api/messages', textMessageOptions, async (request) => {
     const arrival = stopSignal();
     const input = messageInput
+      .extend(agentQuery.shape)
       .refine((value) => value.text.length > 0 || value.attachmentIds.length > 0)
       .refine(
         (value) =>
@@ -736,7 +766,18 @@ export async function createApp(dependencies: AppDependencies = {}) {
             value.attachmentIds.length === 0),
       )
       .parse(request.body);
+    const chat = await resolveChat(
+      pool,
+      ownerId,
+      (await activeThread(pool)).id,
+      input.agentId,
+      true,
+    );
     const clientMessageId = input.clientMessageId ?? randomUUID();
+    if (chat.agent && input.text.trim().toLowerCase() === '/clear')
+      throw Object.assign(new Error('Use /clear in the main chat. It clears every chat.'), {
+        statusCode: 400,
+      });
     if (
       input.text.trim().toLowerCase() === '/clear' &&
       (!input.questionAnswer ||
@@ -794,6 +835,7 @@ export async function createApp(dependencies: AppDependencies = {}) {
         cardChoice: input.cardChoice,
         approvalAnswer: input.approvalAnswer,
         stopSignal: arrival,
+        ...(chat.sessionId ? { sessionId: chat.sessionId, binding: chat.binding } : {}),
       },
     );
     return {
@@ -818,25 +860,37 @@ export async function createApp(dependencies: AppDependencies = {}) {
       Connection: 'keep-alive',
       'X-Accel-Buffering': 'no',
     });
+    let ordered = Promise.resolve();
     const send = (event: ServerEvent) => {
       const payload =
         event.type === 'refresh'
           ? { type: 'refresh' }
           : event.type === 'activity' && event.ownerId === ownerId
-            ? { type: 'activity', items: event.items }
+            ? conversationLookup
+                .activity(event.items)
+                .then((items) => ({ type: 'activity', items }))
             : event.type === 'delta' && event.ownerId === ownerId && event.channel === 'web'
-              ? {
+              ? conversationLookup.delta({
                   type: 'delta',
                   threadId: event.threadId,
                   turnId: event.turnId,
                   text: event.text,
                   streamId: event.streamId,
                   done: event.done,
-                }
+                })
               : event.type === 'trace' && event.ownerId === ownerId
                 ? { type: 'trace', turnId: event.turnId }
                 : undefined;
-      if (payload && !reply.raw.destroyed) reply.raw.write(`data: ${JSON.stringify(payload)}\n\n`);
+      if (!payload) return;
+      const data: Promise<unknown> | object = payload;
+      ordered = ordered
+        .then(() => data)
+        .then(
+          (data) => {
+            if (!reply.raw.destroyed) reply.raw.write(`data: ${JSON.stringify(data)}\n\n`);
+          },
+          (error) => logFailure('crew_event_annotation', error),
+        );
     };
     send({ type: 'refresh' });
     events.on('event', send);

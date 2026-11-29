@@ -1,0 +1,113 @@
+import type { Pool } from 'pg';
+import { visibleInSql } from './bindings.ts';
+import type { RuntimeAgent } from '../../shared/crew/runtime.ts';
+import type { CrewScope } from '../../shared/crew/scope.ts';
+import type { CrewPlace } from '../../shared/crew/visibility.ts';
+import type { ModelSelection } from '../../shared/models.ts';
+
+interface AgentRow {
+  id: string | null;
+  name: string | null;
+  role: string | null;
+  persona: string | null;
+  is_primary: boolean | null;
+  scope: CrewScope | null;
+  model: ModelSelection | null;
+  place: CrewPlace | null;
+}
+
+export function withAgentModel<
+  T extends { kind: string; task?: ModelSelection | null; schedule?: ModelSelection | null },
+>(origin: T, model: ModelSelection | null | undefined): T {
+  if (!model || origin.task || (origin.kind === 'schedule' && origin.schedule)) return origin;
+  return { ...origin, task: model };
+}
+
+export function createCrewRuntime(pool: Pool, ownerId: string) {
+  async function profile(turnId: string) {
+    const row = (
+      await pool.query<AgentRow>(
+        `SELECT a.id,a.name,a.role,a.persona,a.is_primary,a.scope,a.model,ct.place
+         FROM crew_turns ct
+         JOIN crew_agents a ON a.owner_id=ct.owner_id
+           AND ((ct.agent_id IS NOT NULL AND a.id=ct.agent_id)
+             OR (ct.agent_id IS NULL AND a.is_primary AND a.archived_at IS NULL))
+         WHERE ct.owner_id=$1 AND ct.turn_id=$2`,
+        [ownerId, turnId],
+      )
+    ).rows[0];
+    return row?.id ? row : undefined;
+  }
+
+  async function agent(turnId: string): Promise<RuntimeAgent | undefined> {
+    const row = await profile(turnId);
+    if (!row) return undefined;
+    const roster = (
+      await pool.query<{ name: string; role: string }>(
+        `SELECT name,role FROM crew_agents WHERE owner_id=$1 AND archived_at IS NULL
+         ORDER BY is_primary DESC,created_at,id`,
+        [ownerId],
+      )
+    ).rows;
+    return {
+      id: row.id!,
+      name: row.name!,
+      role: row.role ?? '',
+      persona: row.persona ?? '',
+      primary: Boolean(row.is_primary),
+      place: row.place ?? 'legacy',
+      scope: row.scope!,
+      roster,
+    };
+  }
+
+  async function model(turnId: string) {
+    return (await profile(turnId))?.model ?? null;
+  }
+
+  async function visibleTasks<T extends { id: string }>(
+    turnId: string,
+    tasks: T[] | undefined,
+  ): Promise<T[] | undefined> {
+    if (!tasks?.length) return tasks;
+    const row = await profile(turnId);
+    if (!row || row.is_primary) return tasks;
+    const { rows } = await pool.query<{ id: string }>(
+      `SELECT t.id FROM tasks t JOIN crew_turns ct ON ct.owner_id=t.owner_id AND ct.turn_id=t.turn_id
+       WHERE t.owner_id=$1 AND t.id=ANY($2::uuid[]) AND ct.agent_id=$3`,
+      [ownerId, tasks.map((task) => task.id), row.id],
+    );
+    const owned = new Set(rows.map((entry) => entry.id));
+    return tasks.filter((task) => owned.has(task.id));
+  }
+
+  async function relatedIn<T extends { id?: string }>(sourceMessageId: string | null, items: T[]) {
+    if (!items.length || !sourceMessageId) return items;
+    const { rows } = await pool.query<{ id: string; main: boolean }>(
+      `WITH source AS (
+         SELECT COALESCE(ct.conversation_id,m.thread_id) AS conversation,m.thread_id FROM messages m
+         LEFT JOIN crew_turns ct ON ct.owner_id=m.owner_id AND ct.turn_id=m.turn_id
+         WHERE m.owner_id=$1 AND m.id=$2
+       )
+       SELECT o.id,source.conversation=source.thread_id AS main FROM source
+       JOIN messages o ON o.owner_id=$1 AND o.id=ANY($3::uuid[])
+         AND ${visibleInSql('o.owner_id', 'o.turn_id', 'o.thread_id', 'source.conversation')}`,
+      [ownerId, sourceMessageId, items.flatMap((item) => (item.id ? [item.id] : []))],
+    );
+    const visible = new Set(rows.map((row) => row.id));
+    const main =
+      rows[0]?.main ??
+      Boolean(
+        (
+          await pool.query(
+            `SELECT 1 FROM messages m LEFT JOIN crew_turns ct ON ct.owner_id=m.owner_id AND ct.turn_id=m.turn_id
+             WHERE m.owner_id=$1 AND m.id=$2 AND COALESCE(ct.conversation_id,m.thread_id)=m.thread_id`,
+            [ownerId, sourceMessageId],
+          )
+        ).rowCount,
+      );
+    return items.filter((item) => (item.id ? visible.has(item.id) : main));
+  }
+
+  return { agent, model, visibleTasks, relatedIn };
+}

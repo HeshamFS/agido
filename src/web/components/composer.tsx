@@ -1,3 +1,4 @@
+// Modified by Hesham Salama: see MODIFICATIONS.md
 import {
   forwardRef,
   useEffect,
@@ -95,6 +96,8 @@ interface ComposerProps {
   ): Promise<ComposerSendResult>;
   onStop?(): void;
   stopping?: boolean;
+  voiceNotes?: boolean;
+  stopLabel?: string;
 }
 
 export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Composer(
@@ -114,6 +117,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     replyPreviewPending = false,
     retryReplyPreview,
     privateReply = false,
+    voiceNotes = true,
+    stopLabel = 'Stop all work',
   },
   ref,
 ) {
@@ -806,6 +811,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     const key = (event: KeyboardEvent) => {
       if (
         !active ||
+        !voiceNotes ||
         !ready ||
         !recorder.supported ||
         event.defaultPrevented ||
@@ -846,7 +852,17 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     };
     window.addEventListener('keydown', key);
     return () => window.removeEventListener('keydown', key);
-  }, [active, ready, recorder.supported, recorder.phase, sendingAudio, canRecord, editor, mac]);
+  }, [
+    active,
+    voiceNotes,
+    ready,
+    recorder.supported,
+    recorder.phase,
+    sendingAudio,
+    canRecord,
+    editor,
+    mac,
+  ]);
   const recordingPending = recorder.phase === 'requesting' || recorder.phase === 'finishing';
   const microphoneDisabled =
     !active || !ready || !recorder.supported || recordingPending || sendingAudio;
@@ -1125,90 +1141,92 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                 <Paperclip size={16} />
               </Button>
             )}
-            <MicrophonePicker
-              recorder={recorder}
-              disabled={!active || !ready || !recorder.supported || hasRecording}
-              triggerDisabled={microphoneDisabled}
-              hint={microphoneTitle}
-              shortcut={shortcutLabel('d', mac)}
-              setupOpen={showAudioSetup}
-              onSetupOpenChange={setShowAudioSetup}
-              setup={<VoiceSetup error={recorder.error} onRetry={retryAudio} />}
-            >
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon"
-                className={`record-button${recorder.phase === 'recording' ? ' is-recording' : ''}${audioFailure ? ' has-error' : ''}`}
-                aria-label={microphoneLabel}
-                aria-description={microphoneTitle}
-                aria-haspopup={canRecord ? 'menu' : 'dialog'}
-                aria-expanded={showAudioSetup || undefined}
-                aria-keyshortcuts={`${mac ? 'Meta+D' : 'Control+D'} Shift+F10 Alt+ArrowDown`}
-                disabled={microphoneDisabled}
-                onPointerDown={(event) => {
-                  heldMicrophoneClick.current = false;
-                  if (
-                    event.button !== 0 ||
-                    event.ctrlKey ||
-                    !canRecord ||
-                    recorder.phase === 'recording'
-                  )
-                    return;
-                  heldMicrophoneClick.current = true;
-                  void startRecording('pointer');
-                }}
-                onKeyDown={(event) => {
-                  if (
-                    !event.repeat &&
-                    !event.altKey &&
-                    !event.ctrlKey &&
-                    !event.metaKey &&
-                    (event.key === ' ' || event.key === 'Enter')
-                  ) {
-                    event.preventDefault();
-                    activateMicrophone('keyboard');
-                  }
-                }}
-                onKeyUp={(event) => {
-                  if (event.key === ' ' || event.key === 'Enter') event.preventDefault();
-                }}
-                onClick={(event) => {
-                  if (event.detail && heldMicrophoneClick.current) {
-                    heldMicrophoneClick.current = false;
-                    return;
-                  }
-                  activateMicrophone();
-                }}
+            {voiceNotes && (
+              <MicrophonePicker
+                recorder={recorder}
+                disabled={!active || !ready || !recorder.supported || hasRecording}
+                triggerDisabled={microphoneDisabled}
+                hint={microphoneTitle}
+                shortcut={shortcutLabel('d', mac)}
+                setupOpen={showAudioSetup}
+                onSetupOpenChange={setShowAudioSetup}
+                setup={<VoiceSetup error={recorder.error} onRetry={retryAudio} />}
               >
-                {audioFailure ? (
-                  <CircleAlert size={18} />
-                ) : recorder.phase === 'recording' ? (
-                  <Square size={14} solid />
-                ) : recordingPending || (preparingSpeech && audioProgress === undefined) ? (
-                  <LoaderCircle size={18} className="spin" />
-                ) : (
-                  <Mic size={18} />
-                )}
-                {preparingSpeech && audioProgress !== undefined && (
-                  <svg className="record-button-progress" viewBox="0 0 32 32" aria-hidden="true">
-                    <circle className="record-button-progress-track" cx="16" cy="16" r="14" />
-                    <circle
-                      cx="16"
-                      cy="16"
-                      r="14"
-                      pathLength="100"
-                      strokeDasharray={`${audioProgress} 100`}
-                    />
-                  </svg>
-                )}
-              </Button>
-              <span className="sr-only" role="status">
-                {preparingSpeech
-                  ? `Preparing audio messages${audioProgress === undefined ? '' : ` · ${audioProgress}%`}`
-                  : microphoneLabel}
-              </span>
-            </MicrophonePicker>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  className={`record-button${recorder.phase === 'recording' ? ' is-recording' : ''}${audioFailure ? ' has-error' : ''}`}
+                  aria-label={microphoneLabel}
+                  aria-description={microphoneTitle}
+                  aria-haspopup={canRecord ? 'menu' : 'dialog'}
+                  aria-expanded={showAudioSetup || undefined}
+                  aria-keyshortcuts={`${mac ? 'Meta+D' : 'Control+D'} Shift+F10 Alt+ArrowDown`}
+                  disabled={microphoneDisabled}
+                  onPointerDown={(event) => {
+                    heldMicrophoneClick.current = false;
+                    if (
+                      event.button !== 0 ||
+                      event.ctrlKey ||
+                      !canRecord ||
+                      recorder.phase === 'recording'
+                    )
+                      return;
+                    heldMicrophoneClick.current = true;
+                    void startRecording('pointer');
+                  }}
+                  onKeyDown={(event) => {
+                    if (
+                      !event.repeat &&
+                      !event.altKey &&
+                      !event.ctrlKey &&
+                      !event.metaKey &&
+                      (event.key === ' ' || event.key === 'Enter')
+                    ) {
+                      event.preventDefault();
+                      activateMicrophone('keyboard');
+                    }
+                  }}
+                  onKeyUp={(event) => {
+                    if (event.key === ' ' || event.key === 'Enter') event.preventDefault();
+                  }}
+                  onClick={(event) => {
+                    if (event.detail && heldMicrophoneClick.current) {
+                      heldMicrophoneClick.current = false;
+                      return;
+                    }
+                    activateMicrophone();
+                  }}
+                >
+                  {audioFailure ? (
+                    <CircleAlert size={18} />
+                  ) : recorder.phase === 'recording' ? (
+                    <Square size={14} solid />
+                  ) : recordingPending || (preparingSpeech && audioProgress === undefined) ? (
+                    <LoaderCircle size={18} className="spin" />
+                  ) : (
+                    <Mic size={18} />
+                  )}
+                  {preparingSpeech && audioProgress !== undefined && (
+                    <svg className="record-button-progress" viewBox="0 0 32 32" aria-hidden="true">
+                      <circle className="record-button-progress-track" cx="16" cy="16" r="14" />
+                      <circle
+                        cx="16"
+                        cy="16"
+                        r="14"
+                        pathLength="100"
+                        strokeDasharray={`${audioProgress} 100`}
+                      />
+                    </svg>
+                  )}
+                </Button>
+                <span className="sr-only" role="status">
+                  {preparingSpeech
+                    ? `Preparing audio messages${audioProgress === undefined ? '' : ` · ${audioProgress}%`}`
+                    : microphoneLabel}
+                </span>
+              </MicrophonePicker>
+            )}
             {showStop && (
               <span className="stop-slot">
                 <Button
@@ -1216,8 +1234,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                   variant="ghost"
                   size="icon"
                   className="stop-button"
-                  aria-label="Stop all work"
-                  title="Stop all work"
+                  aria-label={stopLabel}
+                  title={stopLabel}
                   disabled={stopping}
                   onClick={onStop}
                 >

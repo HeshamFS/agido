@@ -1,5 +1,6 @@
 import type { Pool, PoolClient } from 'pg';
-import { visibleIn, type CrewPlace } from '../../shared/crew/visibility.ts';
+import { conversationsOf, visibleIn, type CrewPlace } from '../../shared/crew/visibility.ts';
+import { admitAgent } from './admission.ts';
 
 export interface TurnBinding {
   agentId: string | null;
@@ -70,6 +71,7 @@ export async function bindTurn(
   explicit?: TurnBinding,
 ) {
   let binding = explicit;
+  if (binding?.agentId) await admitAgent(client, ownerId, binding.agentId);
   if (!binding) {
     const facts = (
       await client.query<BindingFacts>(
@@ -175,7 +177,7 @@ export async function continuesIn(
     conversationId: row.conversation_id,
     originConversationId: row.origin_conversation_id,
   };
-  if (!visibleIn(binding, threadId, conversationId)) return false;
+  if (!visibleIn(conversationsOf(binding, threadId), conversationId)) return false;
   return incoming?.place !== 'group' || (row?.agent_id ?? null) === incoming.agentId;
 }
 
