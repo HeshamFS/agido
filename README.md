@@ -1,5 +1,5 @@
 > [!NOTE]
-> This repository is an independent fork of [Nod](https://github.com/n8n-io/nod) by n8n, used under the Apache License 2.0. It is not affiliated with or endorsed by n8n. Hesham Salama changed this README by adding this note; the rest is upstream's text until the fork's own name and documentation land.
+> This repository is **Agido**, an independent fork of [Nod](https://github.com/n8n-io/nod) by n8n, used under the Apache License 2.0. It is not affiliated with or endorsed by n8n, and "Nod" and "n8n" are n8n's names. The source keeps upstream's text; Agido's builds show the name Agido. Hesham Salama changed this README by adding this note; the rest is upstream's text until Agido's own documentation lands.
 
 <p align="center">
   <a href="https://nod.n8n.io#gh-dark-mode-only"><img src="docs/src/assets/readme/hero-dark.webp" alt="n8n presents Nod: open source personal agent with its own computer" width="100%" /></a>
