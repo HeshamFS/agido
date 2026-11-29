@@ -1259,14 +1259,19 @@ async function turnBindingCases(
     );
     const approval = await seedApproval(threadId, pending.turnId, 'Send reply', card);
     await thread.submitUserMessage('yes', [], writerOptions, approvals.chat);
-    await assert.rejects(
-      thread.submitUserMessage(
-        'yes',
-        [],
-        { ...writerOptions, replyToMessageId: card },
-        approvals.chat,
-      ),
-      (error: { statusCode?: number }) => error.statusCode === 404,
+    const crossed = await thread.submitUserMessage(
+      'yes',
+      [],
+      { ...writerOptions, replyToMessageId: card, replyQuote: 'Can I send' },
+      approvals.chat,
+    );
+    assert.deepEqual(
+      (
+        await pool.query('SELECT reply_to_message_id,reply_quote FROM messages WHERE id=$1', [
+          crossed.messageId,
+        ])
+      ).rows[0],
+      { reply_to_message_id: null, reply_quote: null },
     );
     await assert.rejects(
       thread.submitUserMessage(
@@ -1501,13 +1506,15 @@ async function turnBindingCases(
     const routedOf = async (turnId: string) =>
       (await pool.query('SELECT session_id,parent_turn_id FROM turns WHERE id=$1', [turnId]))
         .rows[0] as { session_id: string; parent_turn_id: string | null };
-    await assert.rejects(
-      thread.submitUserMessage('The one on Elm Street.', [], {
-        ...writerOptions,
-        replyToMessageId: question,
-      }),
-      (error: { statusCode?: number }) => error.statusCode === 404,
-    );
+    const fromWriter = await thread.submitUserMessage('The one on Elm Street.', [], {
+      ...writerOptions,
+      replyToMessageId: question,
+    });
+    assert.deepEqual(await routedOf(fromWriter.turnId), {
+      session_id: writerChat,
+      parent_turn_id: null,
+    });
+    assert.equal((await bindingOf(fromWriter.turnId))?.agent_id, writer);
     assert.equal((await statusOf(asking)).status, 'waiting');
     const choosing = await seedTurn(threadId, {
       session: choiceLane,
@@ -1543,16 +1550,17 @@ async function turnBindingCases(
         recorded++;
       },
     });
-    await assert.rejects(
-      thread.submitUserMessage(
-        'Add the deposit too.',
-        [],
-        { ...writerOptions, replyToMessageId: taskMessage },
-        undefined,
-        taskReply,
-      ),
-      (error: { statusCode?: number }) => error.statusCode === 404,
+    const ordinary = await thread.submitUserMessage(
+      'Add the deposit too.',
+      [],
+      { ...writerOptions, replyToMessageId: taskMessage },
+      undefined,
+      taskReply,
     );
+    assert.deepEqual(await routedOf(ordinary.turnId), {
+      session_id: writerChat,
+      parent_turn_id: null,
+    });
     assert.equal(recorded, 0);
     const own = await thread.submitUserMessage(
       'Add the deposit too.',
@@ -2918,7 +2926,8 @@ async function agentChatCases(
     assert.equal(implicit.statusCode, 200, implicit.body);
     await finished(implicit.json().turnId);
     const replied = await send('yes', writer, { replyToMessageId: pending.card });
-    assert.equal(replied.statusCode, 404, replied.body);
+    assert.equal(replied.statusCode, 200, replied.body);
+    await finished(replied.json().turnId);
     const clicked = await send('Yes', writer, {
       replyToMessageId: pending.card,
       approvalAnswer: { approvalId: pending.approval, approved: true },
@@ -3026,16 +3035,37 @@ async function agentChatCases(
     const jobBefore = await taskOf(jobTask.child.session_id);
     const stray = await send('Synthetic stray reply', writer, {
       replyToMessageId: jobTask.task.message_id,
+      replyQuote: 'Synthetic stray quote',
     });
-    assert.equal(stray.statusCode, 404, stray.body);
-    assert.equal(
-      (await pool.query("SELECT 1 FROM messages WHERE text='Synthetic stray reply'")).rowCount,
-      0,
+    assert.equal(stray.statusCode, 200, stray.body);
+    await finished(stray.json().turnId);
+    assert.deepEqual(await bindingOf(stray.json().turnId), {
+      agent_id: writer,
+      place: 'chat',
+      conversation_id: writerChat,
+      origin_conversation_id: null,
+    });
+    assert.deepEqual(
+      (
+        await pool.query(
+          "SELECT reply_to_message_id,reply_quote FROM messages WHERE text='Synthetic stray reply'",
+        )
+      ).rows,
+      [{ reply_to_message_id: null, reply_quote: null }],
     );
     assert.deepEqual(await taskOf(jobTask.child.session_id), jobBefore);
+    const strayPrompt = (await running(stray.json().turnId)).text;
+    const strayData = strayPrompt.slice(strayPrompt.indexOf('Request data (JSON):\n') + 21);
+    const strayRequest = JSON.parse(strayData.slice(0, strayData.lastIndexOf('}') + 1));
     const jobText = (
       await pool.query('SELECT text FROM messages WHERE id=$1', [jobTask.task.message_id])
     ).rows[0].text as string;
+    assert.ok(!strayRequest.replyTo, 'the stray reply kept its target');
+    assert.ok(!strayPrompt.includes('Synthetic stray quote'), 'the stray quote reached the model');
+    assert.ok(
+      !JSON.stringify([strayRequest.replyTo, strayRequest.recentConversation]).includes(jobText),
+      'the stray target reached the model',
+    );
     const seededTurn = randomUUID();
     const seededMessage = randomUUID();
     const threadId = (await thread.activeThread()).id;
@@ -3180,6 +3210,36 @@ async function agentChatCases(
     await pool.query("UPDATE turns SET status='cancelled' WHERE id=$1", [pending.turnId]);
   });
 
+  const reactsQuietly = async (agentId: string, conversationId: string) => {
+    const target = (
+      await pool.query(
+        `SELECT m.id FROM messages m JOIN crew_turns ct ON ct.turn_id=m.turn_id
+         WHERE m.role='assistant' AND ct.agent_id=$1 AND ct.conversation_id=$2 AND m.hidden_at IS NULL
+         ORDER BY m.created_at DESC LIMIT 1`,
+        [agentId, conversationId],
+      )
+    ).rows[0].id as string;
+    await pool.query('UPDATE messages SET reaction=NULL WHERE id=$1', [target]);
+    const reacted = await request('POST', `/api/messages/${target}/reaction`, {
+      reaction: '👍',
+      agentId,
+    });
+    assert.equal(reacted.statusCode, 200, reacted.body);
+    assert.equal(
+      (await pool.query('SELECT reaction FROM messages WHERE id=$1', [target])).rows[0].reaction,
+      '👍',
+    );
+    assert.equal(
+      (
+        await pool.query('SELECT count(*)::int AS n FROM turns WHERE source_id LIKE $1', [
+          `reaction-reply:${target}:%`,
+        ])
+      ).rows[0].n,
+      0,
+      'a reaction outside the agent’s current chat woke work',
+    );
+  };
+
   await t.test('reactions stay in the conversation of the message', async () => {
     const writerChat = (await sessionOf(writer))!;
     const target = (
@@ -3190,7 +3250,27 @@ async function agentChatCases(
         [writer, writerChat],
       )
     ).rows[0].id as string;
-    const reacted = await request('POST', `/api/messages/${target}/reaction`, { reaction: '👍' });
+    const reactionOf = async () =>
+      (await pool.query('SELECT reaction FROM messages WHERE id=$1', [target])).rows[0].reaction;
+    const wakes = async () =>
+      (
+        await pool.query('SELECT count(*)::int AS n FROM turns WHERE source_id LIKE $1', [
+          `reaction-reply:${target}:%`,
+        ])
+      ).rows[0].n as number;
+    for (const extra of [{}, { agentId: jobHunter }]) {
+      const refused = await request('POST', `/api/messages/${target}/reaction`, {
+        reaction: '👍',
+        ...extra,
+      });
+      assert.equal(refused.statusCode, 404, refused.body);
+    }
+    assert.equal(await reactionOf(), null);
+    assert.equal(await wakes(), 0);
+    const reacted = await request('POST', `/api/messages/${target}/reaction`, {
+      reaction: '👍',
+      agentId: writer,
+    });
     assert.equal(reacted.statusCode, 200, reacted.body);
     const woke = (
       await pool.query('SELECT id,session_id FROM turns WHERE source_id LIKE $1', [
@@ -3590,6 +3670,7 @@ async function agentChatCases(
       )
     ).rows[0];
     assert.deepEqual(old, { agent_id: writer, conversation_id: oldChat });
+    await reactsQuietly(writer, oldChat);
   });
 
   await t.test('archiving an agent stops its work and admits nothing new', async () => {
@@ -3604,6 +3685,7 @@ async function agentChatCases(
     const read = await request('GET', `/api/messages?agentId=${jobHunter}`);
     assert.equal(read.statusCode, 200, read.body);
     assert.ok(read.json().messages.length > 0);
+    await reactsQuietly(jobHunter, (await sessionOf(jobHunter))!);
     const refused = await send('Synthetic message to an archived agent', jobHunter);
     assert.equal(refused.statusCode, 409, refused.body);
     assert.equal(refused.json().error ?? refused.json().message, 'Job Hunter is archived.');

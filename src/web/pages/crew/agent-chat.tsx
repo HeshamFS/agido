@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { CrewAgent, CrewOptionsResponse, CrewResponse } from '../../../shared/crew/contract';
 import { isAllScope } from '../../../shared/crew/scope';
 import { CrewAvatar } from '../../components/crew/crew-card';
@@ -17,6 +17,7 @@ import { useAppState } from '../../hooks/use-app-state';
 import { usePageData } from '../../hooks/use-page-data';
 import { errorMessage, post } from '../../lib/api';
 import { navigate } from '../../lib/navigation';
+import { ChatAgentContext } from '../../lib/crew-chat';
 import { Chat } from '../chat';
 
 export const restrictedChatText =
@@ -168,23 +169,26 @@ function AgentConversation({
     agent.id,
   );
   const [actions, setActions] = useState<HTMLDivElement | null>(null);
+  const chatAgent = useMemo(() => ({ id: agent.id, name: agent.name }), [agent.id, agent.name]);
   useEffect(() => onRefresh(refresh), [refresh]);
   return (
     <div className="chat-route agent-chat-route">
       <div className="agent-chat-tools" ref={setActions} />
       {state ? (
-        <Chat
-          key={conversationId}
-          ownerId={ownerId}
-          agent={{ id: agent.id, name: agent.name }}
-          conversationId={conversationId || undefined}
-          state={state}
-          streams={streams}
-          connected={connected}
-          refresh={refresh}
-          toolbarActions={actions}
-          readOnly={readOnly}
-        />
+        <ChatAgentContext.Provider value={chatAgent}>
+          <Chat
+            key={conversationId}
+            ownerId={ownerId}
+            agent={chatAgent}
+            conversationId={conversationId || undefined}
+            state={state}
+            streams={streams}
+            connected={connected}
+            refresh={refresh}
+            toolbarActions={actions}
+            readOnly={readOnly}
+          />
+        </ChatAgentContext.Provider>
       ) : error ? (
         <div className="initial-loading">
           <Notice>{error}</Notice>

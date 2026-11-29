@@ -290,3 +290,34 @@ export function createAgentControls(dependencies: AgentControlDependencies) {
 
   return { stop, reset, archive };
 }
+
+export const chatReactionSql = (owner: string, conversation: string, agent: string) =>
+  `CASE WHEN ${agent} IS NULL THEN ${visibleInSql('m.owner_id', 'm.turn_id', 'm.thread_id', conversation)}
+   ELSE EXISTS (SELECT 1 FROM crew_sessions shown WHERE shown.owner_id=${owner} AND shown.agent_id=${agent}
+     AND shown.kind='chat' AND ${visibleInSql('m.owner_id', 'm.turn_id', 'm.thread_id', 'shown.session_id')}) END`;
+
+export async function reactionWakes(
+  client: Query,
+  ownerId: string,
+  messageId: string,
+  source: { conversationId?: string; agentId?: string },
+) {
+  if (!source.agentId) return true;
+  const agent = (
+    await client.query<{ session_id: string | null; archived: boolean; current: boolean }>(
+      `SELECT ca.session_id,ca.archived_at IS NOT NULL AS archived,
+         EXISTS (SELECT 1 FROM messages m WHERE m.owner_id=ca.owner_id AND m.id=$3
+           AND ${visibleInSql('m.owner_id', 'm.turn_id', 'm.thread_id', 'ca.session_id')}) AS current
+       FROM crew_agents ca WHERE ca.owner_id=$1 AND ca.id=$2 FOR SHARE OF ca`,
+      [ownerId, source.agentId, messageId],
+    )
+  ).rows[0];
+  if (!agent || agent.archived || !agent.current || agent.session_id !== source.conversationId)
+    return false;
+  await admitAgent(client, ownerId, {
+    agentId: source.agentId,
+    place: 'chat',
+    conversationId: agent.session_id,
+  });
+  return true;
+}

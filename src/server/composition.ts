@@ -2483,7 +2483,8 @@ async function initializeApplication(
     reaction: Parameters<typeof reactToAssistantMessage>[1],
     wake = adapters.model.configured,
     replyChannel?: string,
-  ) => reactToAssistantMessage(messageId, reaction, wake, userMessages, replyChannel);
+    source?: Parameters<typeof reactToAssistantMessage>[5],
+  ) => reactToAssistantMessage(messageId, reaction, wake, userMessages, replyChannel, source);
   let startThreadConsumers: (() => Promise<void>) | undefined;
   if (options.workers !== false) {
     if (options.heartbeat !== false) await triage.initializeHeartbeat();

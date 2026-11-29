@@ -176,23 +176,36 @@ export async function turnConversations(
   );
 }
 
-export async function messageChat(client: Query, ownerId: string, messageId: string) {
-  const row = (
-    await client.query<{ agent_id: string | null; conversation_id: string; is_primary: boolean }>(
-      `SELECT ct.agent_id,ct.conversation_id,ca.is_primary FROM messages m
-       JOIN crew_turns ct ON ct.owner_id=m.owner_id AND ct.turn_id=m.turn_id
-       LEFT JOIN crew_agents ca ON ca.owner_id=ct.owner_id AND ca.id=ct.agent_id
-       WHERE m.owner_id=$1 AND m.id=$2`,
-      [ownerId, messageId],
+export async function withoutForeignReply<
+  T extends {
+    replyToMessageId?: string;
+    replyQuote?: string;
+    approvalAnswer?: unknown;
+    questionAnswer?: unknown;
+    cardChoice?: boolean;
+    conversationId?: string;
+    binding?: TurnBinding;
+  },
+>(client: Query, ownerId: string, options: T): Promise<T> {
+  if (
+    !options.replyToMessageId ||
+    options.approvalAnswer ||
+    options.questionAnswer !== undefined ||
+    options.cardChoice
+  )
+    return options;
+  const conversation = options.binding?.conversationId ?? options.conversationId;
+  const target = (
+    await client.query<{ visible: boolean }>(
+      `SELECT ${visibleInSql('m.owner_id', 'm.turn_id', 'm.thread_id', conversation ? '$3::uuid' : 'm.thread_id')} AS visible
+       FROM messages m WHERE m.owner_id=$1 AND m.id=$2`,
+      conversation
+        ? [ownerId, options.replyToMessageId, conversation]
+        : [ownerId, options.replyToMessageId],
     )
   ).rows[0];
-  if (!row?.agent_id || row.is_primary) return {};
-  const binding: TurnBinding = {
-    agentId: row.agent_id,
-    place: 'chat',
-    conversationId: row.conversation_id,
-  };
-  return { sessionId: row.conversation_id, conversationId: row.conversation_id, binding };
+  if (!target || target.visible) return options;
+  return { ...options, replyToMessageId: undefined, replyQuote: undefined };
 }
 
 export const turnAgentSql = (owner: string, turn: string) =>

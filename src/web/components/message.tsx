@@ -1,3 +1,4 @@
+// Modified by Hesham Salama: see MODIFICATIONS.md
 import {
   lazy,
   memo,
@@ -9,6 +10,7 @@ import {
   type ReactNode,
 } from 'react';
 import { TaskMark } from './task-mark';
+import { useChatAgentSource } from '../lib/crew-chat';
 import { createPortal } from 'react-dom';
 import { Copy, Check, CornerUpLeft, Ellipsis, SmilePlus } from './icons';
 import Markdown from 'react-markdown';
@@ -402,6 +404,7 @@ export function MessageBubble({
   handoff?: boolean;
   handoffPaused?: boolean;
 }) {
+  const chatSource = useChatAgentSource();
   const dateFormat = useDateFormat();
   const run =
     message.role === 'assistant' && message.presentation?.type === 'schedule-run'
@@ -875,7 +878,7 @@ export function MessageBubble({
     setError('');
     try {
       if (delay) await new Promise((done) => setTimeout(done, delay));
-      await post(`/api/messages/${message.id}/reaction`, { reaction: next });
+      await post(`/api/messages/${message.id}/reaction`, { reaction: next, ...chatSource });
       setReaction(next);
       setSelectedName(next ? name : '');
       capture('message_reaction_changed', {

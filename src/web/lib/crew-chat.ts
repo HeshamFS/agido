@@ -1,9 +1,17 @@
+import { createContext, useContext } from 'react';
 import type { Activity } from '../../shared/contracts';
 import { visibleIn } from '../../shared/crew/visibility';
 
 export interface ChatAgent {
   id: string;
   name: string;
+}
+
+export const ChatAgentContext = createContext<ChatAgent | undefined>(undefined);
+
+export function useChatAgentSource() {
+  const agent = useContext(ChatAgentContext);
+  return agent ? { agentId: agent.id } : {};
 }
 
 export function agentPath(path: string, agentId?: string) {

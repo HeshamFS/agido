@@ -271,6 +271,7 @@ export interface AppDependencies {
     reaction: MessageReaction | null,
     wake: boolean,
     replyChannel: string,
+    source?: Parameters<typeof reactToAssistantMessage>[5],
   ) => ReturnType<typeof reactToAssistantMessage>;
   verification?: Awaited<ReturnType<typeof createChatVerification>>;
   computer?: Pick<
@@ -652,19 +653,26 @@ export async function createApp(dependencies: AppDependencies = {}) {
     } satisfies MessageHistoryPage;
   });
   app.post<{ Params: { id: string } }>('/api/messages/:id/reaction', async (request) => {
-    const { reaction } = z
-      .object({ reaction: z.string().max(64).refine(isMessageReaction).nullable() })
+    const { reaction, agentId } = agentQuery
+      .extend({ reaction: z.string().max(64).refine(isMessageReaction).nullable() })
       .strict()
       .parse(request.body);
+    const chat = await resolveChat(pool, ownerId, (await activeThread(pool)).id, agentId);
     const react =
       dependencies.reactToMessage ??
-      ((id: string, value: MessageReaction | null, wake: boolean, channel: string) =>
-        reactToAssistantMessage(id, value, wake, undefined, channel));
+      ((
+        id: string,
+        value: MessageReaction | null,
+        wake: boolean,
+        channel: string,
+        source?: Parameters<typeof reactToAssistantMessage>[5],
+      ) => reactToAssistantMessage(id, value, wake, undefined, channel, source));
     return react(
       z.uuid().parse(request.params.id),
       reaction,
       publicConfiguration().llmReady,
       'web',
+      { conversationId: chat.conversationId, agentId: chat.agent?.id },
     );
   });
   app.post('/api/conversation/reset', async (request, reply) => {

@@ -96,13 +96,14 @@ import {
   replyVisibleSql,
   turnConversations,
   turnConversationsSql,
-  messageChat,
+  withoutForeignReply,
   withMemberSupersession,
   sameBindingSql,
   turnConversationSql,
   visibleInSql,
   type TurnBinding,
 } from './crew/bindings.ts';
+import { chatReactionSql, reactionWakes } from './crew/chats.ts';
 
 const queue = 'thread-drain';
 const cardInteractions = createCardInteractions(pool, ownerId);
@@ -895,6 +896,7 @@ export async function submitUserMessage(
 ): Promise<SubmitUserMessageResult> {
   const stop = options.stopSignal ?? stopSignal();
   validateSource(options.sourceId, options.channel);
+  options = await withoutForeignReply(options.client ?? pool, ownerId, options);
   if (
     options.binding &&
     options.conversationId !== undefined &&
@@ -1425,6 +1427,7 @@ export async function reactToAssistantMessage(
     'answer' | 'submit' | 'accepted'
   > = createUserMessageService(),
   replyChannel?: string,
+  source: { conversationId?: string; agentId?: string } = {},
 ) {
   if (reaction !== null && !isMessageReaction(reaction))
     throw httpError('Choose one emoji reaction.', 400);
@@ -1437,12 +1440,23 @@ export async function reactToAssistantMessage(
             `SELECT COALESCE(u.channel,m.delivered_channel,'web') AS channel FROM messages m
              JOIN threads th ON th.id=m.thread_id AND th.owner_id=m.owner_id
              LEFT JOIN turns u ON u.id=m.turn_id AND u.owner_id=m.owner_id
-             WHERE m.id=$1 AND m.owner_id=$2 AND m.role='assistant' AND th.archived_at IS NULL AND m.hidden_at IS NULL`,
-            [messageId, ownerId],
+             WHERE m.id=$1 AND m.owner_id=$2 AND m.role='assistant' AND th.archived_at IS NULL AND m.hidden_at IS NULL
+               AND ${visibleInSql('m.owner_id', 'm.turn_id', 'm.thread_id', 'COALESCE($3::uuid,m.thread_id)')}`,
+            [messageId, ownerId, source.conversationId ?? null],
           )
         ).rows[0]
       : undefined;
-  const chat = reaction && wake && target ? await messageChat(pool, ownerId, messageId) : {};
+  const chat = source.agentId
+    ? {
+        sessionId: source.conversationId,
+        conversationId: source.conversationId,
+        binding: {
+          agentId: source.agentId,
+          place: 'chat' as const,
+          conversationId: source.conversationId!,
+        },
+      }
+    : {};
   const answer =
     reaction && wake && target
       ? await messages.answer(reaction, {
@@ -1458,18 +1472,20 @@ export async function reactToAssistantMessage(
     const message = (
       await client.query(
         `SELECT m.id,m.reaction,m.reaction_revision,COALESCE(u.channel,m.delivered_channel,'web') AS channel FROM messages m LEFT JOIN turns u ON u.id=m.turn_id AND u.owner_id=m.owner_id
-         WHERE m.id=$1 AND m.owner_id=$2 AND m.role='assistant' AND m.thread_id=$3 AND m.hidden_at IS NULL`,
-        [messageId, ownerId, thread.id],
+         WHERE m.id=$1 AND m.owner_id=$2 AND m.role='assistant' AND m.thread_id=$3 AND m.hidden_at IS NULL
+           AND ${chatReactionSql('$2', '$4::uuid', '$5::uuid')}`,
+        [messageId, ownerId, thread.id, source.conversationId ?? thread.id, source.agentId ?? null],
       )
     ).rows[0];
     if (!message) throw httpError('Message not found.', 404);
+    const waking = wake && (await reactionWakes(client, ownerId, messageId, source));
     if (
       message.reaction === reaction ||
       (message.reaction && reaction && reactionEmoji(message.reaction) === reactionEmoji(reaction))
     )
       return { ok: true, reaction: message.reaction };
     const revision = message.reaction_revision + 1;
-    if (reaction && wake) {
+    if (reaction && waking) {
       const channel = replyChannel ?? message.channel;
       accepted = messages.accepted?.();
       await messages.submit(reaction, [], {
