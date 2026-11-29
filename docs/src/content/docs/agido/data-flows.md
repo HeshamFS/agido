@@ -31,7 +31,7 @@ Agido runs on your own machine, but some work needs outside services. Agido adds
 How you run the machine adds its own flows. Write them down for your install, for example:
 
 - **Remote access.** A tunnel or reverse proxy carries all traffic to your public address. If TLS ends at that service, it can see the traffic. Keeping the install on your home network or a private network avoids this.
-- **Off-site backups.** Encrypting the archive on your machine before upload keeps its contents private. The storage service still sees the file's name, size, upload time and your account, so keep personal details out of file names. Settings → General shows the last result your backup script reported. See [Back up](/deploy/server-operations/#back-up).
+- **Off-site backups.** Encrypting the archive on your machine before upload keeps its contents private. The storage service still sees the file's name, size, upload time and your account, so keep personal details out of file names. **Settings → Backup** shows the last result your backup script reported. See [Back up](/deploy/server-operations/#back-up).
 
 ## Keys and saved secrets
 

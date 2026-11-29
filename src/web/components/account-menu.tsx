@@ -1,3 +1,4 @@
+// Modified by Hesham Salama: see MODIFICATIONS.md
 import type { AccountTheme, AccountUser } from '../../shared/account';
 
 export type AccountTab =
@@ -7,7 +8,8 @@ export type AccountTab =
   | 'Voice & audio'
   | 'Memory'
   | 'Computer use'
-  | 'Privacy & data';
+  | 'Privacy & data'
+  | 'Backup';
 export interface AccountControls {
   user: AccountUser;
   theme: AccountTheme;

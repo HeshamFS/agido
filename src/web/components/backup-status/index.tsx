@@ -37,7 +37,7 @@ export function BackupStatus() {
       backup.errorLabel !== 'report-retried');
   return (
     <section className="account-region" aria-labelledby={`${id}-backup`}>
-      <h3 id={`${id}-backup`}>Backup</h3>
+      <h3 id={`${id}-backup`}>Last run</h3>
       {data ? (
         <p className="field-hint">
           {backup ? (
