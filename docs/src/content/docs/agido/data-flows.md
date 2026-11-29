@@ -1,6 +1,7 @@
 ---
 title: What leaves your install
 description: Where to control the outside services an Agido install uses, what goes to n8n, and what your own setup adds.
+editUrl: false
 sidebar:
   order: 2
 ---
@@ -30,12 +31,12 @@ Agido runs on your own machine, but some work needs outside services. Agido adds
 How you run the machine adds its own flows. Write them down for your install, for example:
 
 - **Remote access.** A tunnel or reverse proxy carries all traffic to your public address. If TLS ends at that service, it can see the traffic. Keeping the install on your home network or a private network avoids this.
-- **Off-site backups.** Encrypting the archive on your machine before upload keeps its contents private. The storage service still sees the file's name, size, upload time and your account, so keep personal details out of file names. Settings → General shows whether the last run succeeded. See [Back up](/deploy/server-operations/#back-up).
+- **Off-site backups.** Encrypting the archive on your machine before upload keeps its contents private. The storage service still sees the file's name, size, upload time and your account, so keep personal details out of file names. Settings → General shows the last result your backup script reported. See [Back up](/deploy/server-operations/#back-up).
 
 ## Keys and saved secrets
 
 - The keys that protect your install, such as the Vault key, the owner key and the database password, stay in its local configuration. On a server they are in the `.env` file, so a server backup carries them: encrypt it before it leaves. See [Vault](/trust/vault/) for where each kind of install keeps its keys.
-- No tool returns a saved password, code or card to the model. When the agent signs in or pays, Vault enters the saved value on the website it belongs to.
+- No tool returns a saved password, code or card to the model. Vault fills a saved login only on its matching website, and card details only in the checkout fields of a payment you approved, which can belong to a payment processor. See [Payments](/trust/payments/).
 
 ## Related resources
 

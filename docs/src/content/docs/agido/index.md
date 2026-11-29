@@ -1,6 +1,7 @@
 ---
 title: About Agido
 description: What Agido is, how it relates to Nod by n8n, what it adds and where its licences are.
+editUrl: false
 sidebar:
   order: 1
 ---
@@ -11,12 +12,13 @@ Agido is a personal agent you use through one chat. It is an independent fork of
 
 - **Same core.** Agido takes each upstream release of Nod by n8n and adds its own features on top, in separate modules. The other sections of these docs come from upstream and describe what Agido shares with Nod by n8n.
 - **Its own name.** The source keeps upstream's text. When Agido is built, the product name in the app, the agent's instructions and the docs it searches is changed to Agido. The name stays Nod in "Nod team" and where it sits next to n8n's name, such as n8n's Nod Traces service, because there it means n8n's project. A few other sentences about n8n's own builds can still read Agido.
+- **A server install.** Agido is released as a server bundle. It has no desktop app of its own.
 - **Fixes go upstream.** When Agido finds a bug in the shared core, the fix is offered to the upstream project and carried in Agido until upstream releases it.
 
 ## What Agido adds
 
-- **Backup status in Settings.** Settings → General shows when the last backup ran, whether the local and off-site copies succeeded, and its size. Your backup script reports each run to the server. See [Back up](/deploy/server-operations/#back-up).
-- **A list of what leaves your install.** [What leaves your install](/agido/data-flows/) lists each outside service an install can talk to and where you switch it off.
+- **Backup status in Settings.** Your backup script reports each run to the server, and Settings → General shows the last result it reported: when the run finished and whether the local and off-site copies succeeded. See [Back up](/deploy/server-operations/#back-up).
+- **A list of what leaves your install.** [What leaves your install](/agido/data-flows/) shows where you control the main outside services and what goes to n8n. [Privacy and data](/trust/privacy/) has the full list.
 
 ## Licences and credits
 
