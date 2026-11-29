@@ -402,6 +402,9 @@
   flex: 1;
   min-height: 0;
 }
+.composer-wrap[data-voice='off'] .composer-microphone {
+  display: none;
+}
 .agent-chat-tools:empty {
   display: none;
 }
