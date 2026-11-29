@@ -408,11 +408,6 @@
 .agent-chat-tools:empty {
   display: none;
 }
-.agent-chat-disabled {
-  margin: 24px 16px;
-  max-width: 62ch;
-  color: var(--text-secondary);
-}
 .agent-chat-dialog-actions {
   display: flex;
   justify-content: flex-end;

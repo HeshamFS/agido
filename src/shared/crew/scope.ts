@@ -103,3 +103,33 @@ export function summarizeScope(scope: CrewScope, appNames = new Map<string, stri
   ].filter(Boolean);
   return parts.length ? parts.join('; ') : 'nothing';
 }
+
+export function groupNeed(group: ToolGroup) {
+  if (group === 'browser') return 'the browser';
+  return `the ${toolGroups.find((entry) => entry.id === group)!.label} group`;
+}
+
+export function groupAllowed(scope: CrewScope, group: ToolGroup) {
+  return (
+    !primaryOnlyGroups.includes(group) && (scope.tools === 'all' || scope.tools.includes(group))
+  );
+}
+
+export function listed(choice: 'all' | string[], id: string | undefined) {
+  return choice === 'all' || (id !== undefined && choice.includes(id));
+}
+
+export const unmappedNeed = 'a tool or action that has no scope group yet';
+
+export function outOfScope(need: string, agent: string) {
+  return `This needs ${need}, which is outside ${agent}'s scope. Nothing was opened or sent.`;
+}
+
+export function noLongerInScope(need: string, agent: string) {
+  return `${need.charAt(0).toUpperCase()}${need.slice(1)} is no longer in ${agent}'s scope. Nothing was sent.`;
+}
+
+export function primaryOnly(group: ToolGroup, agent: string, action: string) {
+  const label = group === 'computer' ? 'The computer and local files' : 'Schedules and settings';
+  return `${label} are for the primary agent only in this version, so ${agent} cannot run ${action}. Nothing was run or changed.`;
+}

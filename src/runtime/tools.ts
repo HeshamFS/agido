@@ -1,4 +1,7 @@
+// Modified by Hesham Salama: see MODIFICATIONS.md
 import { isEnterKey } from '../shared/browser-keys.ts';
+import { outOfScope } from '../shared/crew/scope.ts';
+import { skillAllowed } from './crew/index.ts';
 import {
   Kind,
   Type,
@@ -1415,6 +1418,8 @@ export function nodTools(
               : enriched;
           }
           if (p.file) throw new Error('A learned skill has no reference files.');
+          if (!skillAllowed(context.agent, p.name, skills?.core))
+            throw new Error(outOfScope(`the ${p.name} skill`, context.agent!.name));
           return untrustedBlock(
             'learned skill',
             JSON.stringify(await context.manage('skill_read', { name: p.name })),

@@ -1,6 +1,6 @@
 // Modified by Hesham Salama: see MODIFICATIONS.md
 import type { FlightSearch } from '../ports/flights.ts';
-import { crewTools } from './crew/index.ts';
+import { crewTools, scopedSkills, toolRefusal } from './crew/index.ts';
 import { presentationInputSchema, type Presentation } from '../shared/presentation.ts';
 import { proactiveUpdateSchema, sourceReadSchema } from '../shared/proactivity.ts';
 import { appPages } from '../shared/app-links.ts';
@@ -918,9 +918,20 @@ export function createAgentRuntime(dependencies: {
         };
         return { gate, settle: () => decide(gate.asked) };
       };
+      const agentSkills = scopedSkills(skills, context.agent);
       const sandboxTool =
         (source: ExecutionScope, cwd: string): AgentSessionOptions['runTool'] =>
         (name, params, run, options) => {
+          const refusal = toolRefusal(context.agent, name);
+          if (refusal)
+            return guard(
+              name,
+              params,
+              async () => {
+                throw new Error(refusal);
+              },
+              { ...options, execution: source },
+            );
           const admitted = name === 'bash' ? admission() : undefined;
           const pending = guard(
             name,
@@ -944,7 +955,7 @@ export function createAgentRuntime(dependencies: {
         };
       const bind = (turn: Turn, take: () => Promise<unknown>): AgentTool[] =>
         crewTools(context.agent, [
-          ...nodTools(turn, skills, dependencies.documentation, dependencies.flights),
+          ...nodTools(turn, agentSkills, dependencies.documentation, dependencies.flights),
           ...(context.proactivity ? [] : connectedTools(turn)),
         ])
           .filter(
@@ -1036,7 +1047,7 @@ export function createAgentRuntime(dependencies: {
         context.proactivity?.instructions ??
         systemPrompt(
           workspace,
-          dependencies.skills,
+          agentSkills,
           context.taskContext,
           context.background,
           false,
@@ -1047,7 +1058,7 @@ export function createAgentRuntime(dependencies: {
           context.proactivity?.instructions ??
           systemPrompt(
             workspace,
-            dependencies.skills,
+            agentSkills,
             context.taskContext,
             context.background,
             true,

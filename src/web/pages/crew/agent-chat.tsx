@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { CrewAgent, CrewOptionsResponse, CrewResponse } from '../../../shared/crew/contract';
-import { isAllScope } from '../../../shared/crew/scope';
 import { CrewAvatar } from '../../components/crew/crew-card';
 import { CrewEditor } from '../../components/crew/crew-editor';
 import { ChatSkeleton } from '../../components/startup';
@@ -20,9 +19,6 @@ import { navigate } from '../../lib/navigation';
 import { ChatAgentContext } from '../../lib/crew-chat';
 import { Chat } from '../chat';
 
-export const restrictedChatText =
-  "This agent's limits take effect in the next update. Set its scope to All to chat with it now.";
-
 export function AgentChat({ id, ownerId }: { id: string; ownerId: string }) {
   const crew = usePageData<CrewResponse>('/api/crew');
   const options = usePageData<CrewOptionsResponse>('/api/crew/options');
@@ -38,7 +34,6 @@ export function AgentChat({ id, ownerId }: { id: string; ownerId: string }) {
   useEffect(() => {
     if (agent?.isPrimary) navigate('/');
   }, [agent?.isPrimary]);
-  const chattable = Boolean(agent && !agent.isPrimary && isAllScope(agent.scope));
 
   async function control(action: 'stop' | 'reset') {
     setBusy(action);
@@ -79,7 +74,7 @@ export function AgentChat({ id, ownerId }: { id: string; ownerId: string }) {
           {agent.role && <p>{agent.role}</p>}
         </div>
         <div className="agent-chat-actions">
-          {!archived && chattable && (
+          {!archived && (
             <>
               <Button
                 variant="outline"
@@ -111,16 +106,12 @@ export function AgentChat({ id, ownerId }: { id: string; ownerId: string }) {
           again.
         </Notice>
       )}
-      {chattable ? (
-        <AgentConversation
-          ownerId={ownerId}
-          agent={agent}
-          readOnly={archived}
-          onRefresh={(refresh) => setRefreshChat(() => refresh)}
-        />
-      ) : (
-        <p className="agent-chat-disabled">{restrictedChatText}</p>
-      )}
+      <AgentConversation
+        ownerId={ownerId}
+        agent={agent}
+        readOnly={archived}
+        onRefresh={(refresh) => setRefreshChat(() => refresh)}
+      />
       <Dialog open={confirming} onOpenChange={setConfirming}>
         <DialogContent>
           <DialogTitle>Start fresh with {agent.name}?</DialogTitle>
