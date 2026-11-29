@@ -378,6 +378,7 @@ test(
       const agent = (await create({ name: 'Keeper' })).json().agent;
       const before = (await db.pool.query('SELECT * FROM crew_agents')).rows;
       const base = { name: 'Valid', role: 'Role', persona: 'Persona', accent: 'teal' };
+      const fullScope = { apps: [], tools: ['web'], skills: 'all', mcp: [] };
       const invalid: Array<[string, Record<string, unknown>]> = [
         ['empty name', { name: '' }],
         ['blank name', { name: '   ' }],
@@ -385,9 +386,9 @@ test(
         ['121 character role', { role: 'r'.repeat(121) }],
         ['4001 character persona', { persona: 'p'.repeat(4001) }],
         ['unknown accent', { accent: 'green' }],
-        ['unknown tool group', { scope: { tools: ['telepathy'] } }],
-        ['settings group', { scope: { tools: ['settings'] } }],
-        ['computer group', { scope: { tools: ['web', 'computer'] } }],
+        ['unknown tool group', { scope: { ...fullScope, tools: ['telepathy'] } }],
+        ['settings group', { scope: { ...fullScope, tools: ['settings'] } }],
+        ['computer group', { scope: { ...fullScope, tools: ['web', 'computer'] } }],
         ['unknown voice', { voice: 'not-a-voice' }],
         ['custom voice id', { voice: 'elevenlabs-direct:abc123' }],
         ['bad app id', { scope: { apps: ['has space'] } }],
@@ -400,6 +401,10 @@ test(
         assert.equal(created.statusCode, 400, `create: ${label}`);
         const patched = await call('PATCH', `/api/crew/agents/${agent.id}`, { ...base, ...extra });
         assert.equal(patched.statusCode, 400, `patch: ${label}`);
+        if (label.endsWith(' group') && label !== 'unknown tool group') {
+          assert.match(created.json().error, /Only the primary agent/, `create: ${label}`);
+          assert.match(patched.json().error, /Only the primary agent/, `patch: ${label}`);
+        }
       }
       assert.equal(
         (
@@ -407,7 +412,7 @@ test(
             ...base,
             template: 'writer',
             primary: false,
-            scope: { tools: ['computer'] },
+            scope: { ...fullScope, tools: ['computer'] },
           })
         ).statusCode,
         400,
