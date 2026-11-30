@@ -7375,144 +7375,177 @@ async function delegationCases(
       },
     );
 
-    await t.test('a delegated payment code is used only from the agent’s own chat', async () => {
-      const { paymentChatError } = await import('../src/server/crew/chats.ts');
-      const elsewhere =
-        'A payment in another chat is waiting for its security code. Nod did not use this code: answer it in that chat.';
-      const threadId = (await thread.activeThread()).id;
-      const done = await delegate('Synthetic conference fee', 'Job Hunter', keepOpen);
-      await finished(done.child!.id);
-      const jobChat = (await sessionOf(jobHunter))!;
-      const saved = await request('POST', '/api/vault', {
-        kind: 'card',
-        label: 'Synthetic card',
-        cardholder: 'Synthetic owner',
-        cardNumber: '4111111111111111',
-        expiryMonth: 12,
-        expiryYear: new Date().getUTCFullYear() + 3,
-      });
-      assert.equal(saved.statusCode, 200, saved.body);
-      const ciphertext = (
-        await pool.query('SELECT ciphertext FROM vault_cards WHERE id=$1', [saved.json().id])
-      ).rows[0].ciphertext as string;
-      const seedRequest = async (
+    const { paymentChatError } = await import('../src/server/crew/chats.ts');
+    let unused!: (label: string) => Promise<void>;
+    let payment!: {
+      done: { child?: { id: string; session_id: string } };
+      delegated: { turn: string; message: string; id: string };
+      seedRequest: (
         session: string,
         agentId: string | null,
         conversation: string,
         origin: string | null,
         text: string,
-        age = 0,
-      ) => {
-        const turn = randomUUID();
-        await pool.query(
-          `INSERT INTO turns(id,owner_id,thread_id,session_id,source,prompt,status,waiting_reason,channel,started_at,background,created_at)
+        age?: number,
+      ) => Promise<{ turn: string; message: string; id: string }>;
+      fills: () => number;
+      submissions: (id: string) => Promise<number>;
+    };
+    const elsewhere =
+      'A payment in another chat is waiting for its security code. Nod did not use this code: answer it in that chat.';
+
+    await t.test(
+      'a code spoken or typed in the main chat never reaches a delegated payment',
+      async () => {
+        const threadId = (await thread.activeThread()).id;
+        const done = await delegate('Synthetic conference fee', 'Job Hunter', keepOpen);
+        await finished(done.child!.id);
+        const jobChat = (await sessionOf(jobHunter))!;
+        const saved = await request('POST', '/api/vault', {
+          kind: 'card',
+          label: 'Synthetic card',
+          cardholder: 'Synthetic owner',
+          cardNumber: '4111111111111111',
+          expiryMonth: 12,
+          expiryYear: new Date().getUTCFullYear() + 3,
+        });
+        assert.equal(saved.statusCode, 200, saved.body);
+        const ciphertext = (
+          await pool.query('SELECT ciphertext FROM vault_cards WHERE id=$1', [saved.json().id])
+        ).rows[0].ciphertext as string;
+        const seedRequest = async (
+          session: string,
+          agentId: string | null,
+          conversation: string,
+          origin: string | null,
+          text: string,
+          age = 0,
+        ) => {
+          const turn = randomUUID();
+          await pool.query(
+            `INSERT INTO turns(id,owner_id,thread_id,session_id,source,prompt,status,waiting_reason,channel,started_at,background,created_at)
            VALUES($1,$2,$3,$4,'task',$5,'waiting','credentials','web',now(),true,now()-make_interval(secs=>$6))`,
-          [turn, ownerId, threadId, session, text, age],
-        );
-        await pool.query(
-          "INSERT INTO crew_turns(turn_id,owner_id,agent_id,place,conversation_id,origin_conversation_id) VALUES($1,$2,$3,'task',$4,$5)",
-          [turn, ownerId, agentId, conversation, origin],
-        );
-        const message = randomUUID();
-        await pool.query(
-          `INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id) VALUES($1,$2,'assistant',$3,$4,$5)`,
-          [message, ownerId, text, threadId, turn],
-        );
-        const id = randomUUID();
-        await pool.query(
-          `INSERT INTO vault_payments(id,owner_id,thread_id,turn_id,origin,amount_minor,currency,card_id,fields,document,destinations,card_version)
+            [turn, ownerId, threadId, session, text, age],
+          );
+          await pool.query(
+            "INSERT INTO crew_turns(turn_id,owner_id,agent_id,place,conversation_id,origin_conversation_id) VALUES($1,$2,$3,'task',$4,$5)",
+            [turn, ownerId, agentId, conversation, origin],
+          );
+          const message = randomUUID();
+          await pool.query(
+            `INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id) VALUES($1,$2,'assistant',$3,$4,$5)`,
+            [message, ownerId, text, threadId, turn],
+          );
+          const id = randomUUID();
+          await pool.query(
+            `INSERT INTO vault_payments(id,owner_id,thread_id,turn_id,origin,amount_minor,currency,card_id,fields,document,destinations,card_version)
            VALUES($1,$2,$3,$4,'https://shop.example',1200,'EUR',$5,'{}','fixture','{}',$6)`,
-          [
-            id,
-            ownerId,
-            threadId,
-            turn,
-            saved.json().id,
-            createHash('sha256').update(ciphertext).digest('hex'),
-          ],
-        );
-        await pool.query(
-          'INSERT INTO chat_verification_questions(message_id,request_id) VALUES($1,$2)',
-          [message, id],
-        );
-        return { turn, message, id };
-      };
-      const fills = () => computerCalls.filter((call) => call === 'fill').length;
-      const submissions = async (id: string) =>
-        (
+            [
+              id,
+              ownerId,
+              threadId,
+              turn,
+              saved.json().id,
+              createHash('sha256').update(ciphertext).digest('hex'),
+            ],
+          );
           await pool.query(
-            'SELECT count(*)::int AS n FROM chat_verification_submissions WHERE request_id=$1',
-            [id],
-          )
-        ).rows[0].n as number;
-      const codeMessages = async () =>
-        (
-          await pool.query(
-            "SELECT count(*)::int AS n FROM messages WHERE thread_id=$1 AND role='user' AND text LIKE '%123%'",
-            [threadId],
-          )
-        ).rows[0].n as number;
-      let release!: () => void;
-      transcribing = new Promise<void>((resolve) => {
-        release = resolve;
-      });
-      spoken = '123';
-      const heard = transcriptions;
-      const during = voice();
-      await until(
-        async () => transcriptions,
-        (count) => count > heard,
-        'the paused transcription',
-      );
-      const delegated = await seedRequest(
-        done.child!.session_id,
-        jobHunter,
-        jobChat,
-        threadId,
-        'Synthetic fee: enter the card security code.',
-      );
-      release();
-      transcribing = undefined;
-      const unused = async (label: string) => {
-        assert.equal(await submissions(delegated.id), 0, label);
-        assert.equal(
-          (await pool.query('SELECT status FROM vault_payments WHERE id=$1', [delegated.id]))
-            .rows[0].status,
-          'pending',
-          label,
+            'INSERT INTO chat_verification_questions(message_id,request_id) VALUES($1,$2)',
+            [message, id],
+          );
+          return { turn, message, id };
+        };
+        const fills = () => computerCalls.filter((call) => call === 'fill').length;
+        const submissions = async (id: string) =>
+          (
+            await pool.query(
+              'SELECT count(*)::int AS n FROM chat_verification_submissions WHERE request_id=$1',
+              [id],
+            )
+          ).rows[0].n as number;
+        const codeMessages = async () =>
+          (
+            await pool.query(
+              "SELECT count(*)::int AS n FROM messages WHERE thread_id=$1 AND role='user' AND text LIKE '%123%'",
+              [threadId],
+            )
+          ).rows[0].n as number;
+        let release!: () => void;
+        transcribing = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        spoken = '123';
+        const heard = transcriptions;
+        const during = voice();
+        await until(
+          async () => transcriptions,
+          (count) => count > heard,
+          'the paused transcription',
         );
-        assert.equal((await statusOf(delegated.turn)).status, 'waiting', label);
-        assert.equal(fills(), 0, label);
-        assert.equal(await codeMessages(), 0, label);
-      };
-      const spokenDuring = await during;
-      assert.equal(spokenDuring.statusCode, 409, spokenDuring.body);
-      assert.equal(spokenDuring.json().error ?? spokenDuring.json().message, elsewhere);
-      await unused('a code spoken while the request started waiting');
-      spoken = 'Synthetic dictated note about the Leiden visit';
-      const dictated = await voice();
-      assert.equal(dictated.statusCode, 200, dictated.body);
-      assert.equal(dictated.json().messageText, spoken);
-      assert.equal(transcriptions, heard + 2);
-      await finished(dictated.json().turnId);
-      await unused('ordinary dictation');
-      const plain = await send('123');
-      assert.equal(plain.statusCode, 409, plain.body);
-      assert.equal(plain.json().error ?? plain.json().message, elsewhere);
-      await unused('a code in the main chat');
-      const replied = await send('123', undefined, { replyToMessageId: delegated.message });
-      assert.equal(replied.statusCode, 409, replied.body);
-      assert.equal(replied.json().error ?? replied.json().message, elsewhere);
-      await unused('a reply to the projected request');
-      const requests = async (url: string) =>
-        ((await request('GET', url)).json().verificationRequests as Array<{ id: string }>).map(
-          (item) => item.id,
+        const delegated = await seedRequest(
+          done.child!.session_id,
+          jobHunter,
+          jobChat,
+          threadId,
+          'Synthetic fee: enter the card security code.',
         );
-      assert.deepEqual(await requests('/api/state'), []);
-      assert.deepEqual(await requests(`/api/state?agentId=${jobHunter}`), [delegated.id]);
-      assert.ok(
-        (await texts('/api/messages')).includes('Synthetic fee: enter the card security code.'),
-      );
+        release();
+        transcribing = undefined;
+        payment = { done, delegated, seedRequest, fills, submissions };
+        unused = async (label: string) => {
+          assert.equal(await submissions(payment.delegated.id), 0, label);
+          assert.equal(
+            (
+              await pool.query('SELECT status FROM vault_payments WHERE id=$1', [
+                payment.delegated.id,
+              ])
+            ).rows[0].status,
+            'pending',
+            label,
+          );
+          assert.equal((await statusOf(payment.delegated.turn)).status, 'waiting', label);
+          assert.equal(fills(), 0, label);
+          assert.equal(await codeMessages(), 0, label);
+        };
+        const spokenDuring = await during;
+        assert.equal(spokenDuring.statusCode, 409, spokenDuring.body);
+        assert.equal(spokenDuring.json().error ?? spokenDuring.json().message, elsewhere);
+        await unused('a code spoken while the request started waiting');
+        spoken = 'Synthetic dictated note about the Leiden visit';
+        const dictated = await voice();
+        assert.equal(dictated.statusCode, 200, dictated.body);
+        assert.equal(dictated.json().messageText, spoken);
+        assert.equal(transcriptions, heard + 2);
+        await finished(dictated.json().turnId);
+        await unused('ordinary dictation');
+        const plain = await send('123');
+        assert.equal(plain.statusCode, 409, plain.body);
+        assert.equal(plain.json().error ?? plain.json().message, elsewhere);
+        await unused('a code in the main chat');
+        const replied = await send('123', undefined, { replyToMessageId: delegated.message });
+        assert.equal(replied.statusCode, 409, replied.body);
+        assert.equal(replied.json().error ?? replied.json().message, elsewhere);
+        await unused('a reply to the projected request');
+        const requests = async (url: string) =>
+          ((await request('GET', url)).json().verificationRequests as Array<{ id: string }>).map(
+            (item) => item.id,
+          );
+        assert.deepEqual(await requests('/api/state'), []);
+        assert.deepEqual(await requests(`/api/state?agentId=${jobHunter}`), [delegated.id]);
+        assert.ok(
+          (await texts('/api/messages')).includes('Synthetic fee: enter the card security code.'),
+        );
+        spoken = '123';
+        const voiced = await voice();
+        assert.equal(voiced.statusCode, 409, voiced.body);
+        assert.equal(transcriptions, heard + 3);
+        assert.equal(voiced.json().error ?? voiced.json().message, elsewhere);
+        await unused('a voice note code in the main chat');
+      },
+    );
+
+    await t.test('the payment form takes a delegated code only from the agent’s chat', async () => {
+      const { delegated } = payment;
       const formPath = `/api/payment-requests/${delegated.id}`;
       const opened = await request('GET', formPath);
       assert.equal(opened.statusCode, 409, opened.body);
@@ -7522,12 +7555,24 @@ async function delegationCases(
       assert.equal(formed.json().error, paymentChatError('Job Hunter'));
       await unused('the payment form from the main chat');
       assert.equal((await request('GET', `${formPath}?agentId=${jobHunter}`)).statusCode, 200);
-      spoken = '123';
-      const voiced = await voice();
-      assert.equal(voiced.statusCode, 409, voiced.body);
-      assert.equal(transcriptions, heard + 3);
-      assert.equal(voiced.json().error ?? voiced.json().message, elsewhere);
-      await unused('a voice note code in the main chat');
+    });
+
+    await t.test('a code without a reply never goes to a payment it may not mean', async () => {
+      const { done, seedRequest, fills, submissions } = payment;
+      const threadId = (await thread.activeThread()).id;
+      await pool.query("UPDATE vault_payments SET status='cancelled' WHERE id=$1", [
+        payment.delegated.id,
+      ]);
+      await pool.query("UPDATE turns SET status='cancelled' WHERE id=$1", [payment.delegated.turn]);
+      const delegated = await seedRequest(
+        done.child!.session_id,
+        jobHunter,
+        (await sessionOf(jobHunter))!,
+        threadId,
+        'Synthetic second fee: enter the card security code.',
+      );
+      payment.delegated = delegated;
+      const before = fills();
       const primarySession = randomUUID();
       const primary = await seedRequest(
         primarySession,
@@ -7545,14 +7590,14 @@ async function delegationCases(
       const own = await send('123', undefined, { replyToMessageId: primary.message });
       assert.equal(own.statusCode, 200, own.body);
       assert.equal(own.json().verificationStatus, 'submitted', own.body);
-      assert.equal(fills(), 1);
+      assert.equal(fills(), before + 1);
       assert.equal(await submissions(delegated.id), 0);
       const paid = await send('123', jobHunter);
       assert.equal(paid.statusCode, 200, paid.body);
       assert.equal(paid.json().verificationStatus, 'submitted', paid.body);
-      assert.equal(fills(), 2);
+      assert.equal(fills(), before + 2);
       await send('123', jobHunter);
-      assert.equal(fills(), 2);
+      assert.equal(fills(), before + 2);
       assert.equal(await submissions(delegated.id), 1);
       await settle(done.child!.session_id);
       await settle(primarySession);
