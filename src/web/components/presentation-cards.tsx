@@ -1,3 +1,4 @@
+// Modified by Hesham Salama: see MODIFICATIONS.md
 import { createContext, Fragment, useContext, useEffect, useState, type ReactNode } from 'react';
 import { appPagePath, appPages } from '../../shared/app-links';
 import {
@@ -21,6 +22,7 @@ export interface CardPick {
   write(text: string): void;
   send(fallback?: string): void;
   skip(): void;
+  elsewhere?: ReactNode;
 }
 
 export const CardPickContext = createContext<CardPick | null>(null);
@@ -95,14 +97,16 @@ export function CardPickSend({
                 send();
               }}
             />
-            <button
-              type="button"
-              className="choice-card-skip"
-              aria-disabled={pick.disabled || undefined}
-              onClick={skip}
-            >
-              Dismiss
-            </button>
+            {pick.elsewhere ?? (
+              <button
+                type="button"
+                className="choice-card-skip"
+                aria-disabled={pick.disabled || undefined}
+                onClick={skip}
+              >
+                Dismiss
+              </button>
+            )}
             <button
               type="button"
               className="choice-card-done"

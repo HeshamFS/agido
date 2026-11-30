@@ -1,3 +1,4 @@
+// Modified by Hesham Salama: see MODIFICATIONS.md
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import {
   choiceAnswerText,
@@ -16,6 +17,7 @@ export interface AnswerChoicesProps {
   disabled?: boolean;
   onAnswer(text: string, answer: QuestionAnswer): Promise<boolean | 'unavailable'>;
   onDismiss?(): Promise<boolean>;
+  elsewhere?: ReactNode;
 }
 
 type GivenAnswer = NonNullable<Message['choiceAnswer']>;
@@ -51,6 +53,7 @@ export function AnswerChoices({
   disabled = false,
   onAnswer,
   onDismiss,
+  elsewhere,
 }: AnswerChoicesProps) {
   const id = useId();
   const root = useRef<HTMLElement>(null);
@@ -257,14 +260,16 @@ export function AnswerChoices({
             {error}
           </p>
         )}
-        <button
-          type="button"
-          className="choice-card-skip"
-          aria-disabled={locked || undefined}
-          onClick={() => void dismiss()}
-        >
-          Dismiss
-        </button>
+        {elsewhere ?? (
+          <button
+            type="button"
+            className="choice-card-skip"
+            aria-disabled={locked || undefined}
+            onClick={() => void dismiss()}
+          >
+            Dismiss
+          </button>
+        )}
         <button
           type="button"
           className="answer-choices-done choice-card-done"

@@ -89,6 +89,9 @@ This repository is a modified version of [Nod](https://github.com/n8n-io/nod) by
 - `src/web/pages/chat.tsx`: Dismiss sends the agent or group chat it was sent from; a group chat's composer never treats `/clear` as ready without a model.
 - `src/web/pages/schedule.tsx`: every link to a run's question or attachment opens the chat of the agent whose run it is, and says so when that chat was closed by Start fresh.
 - `src/server/app.ts`: the state read returns the phone offer only in the main chat.
+- `src/web/components/message.tsx`: a delegated agent's question or choice card shown in the main chat offers a link to the agent's chat in place of Dismiss.
+- `src/web/components/answer-choices.tsx`: a question can show another control in place of Dismiss.
+- `src/web/components/presentation-cards.tsx`: a card's pick can show another control in place of Dismiss.
 
 ## Removed
 

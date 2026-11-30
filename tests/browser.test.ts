@@ -9157,14 +9157,24 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
         threadId, conversationId, turns: [], activity: [], tasks,
         verificationRequests: [], configuration: { llmReady: true }, messages,
       });
+      const cities = { options: [{ id: 'leiden', label: 'Leiden' }, { id: 'delft', label: 'Delft' }], multiple: false };
+      const cityCard = { version: 1, type: 'items', title: 'Synthetic cities', sources: [],
+        pick: { question: 'Which city?' }, items: [{ title: 'Leiden' }, { title: 'Delft' }] };
+      const asked = (extra) => [
+        message('question', 'Which city first?', 4, { agent: job, answerChoices: cities, answerChoicesPending: true, ...extra }),
+        message('pick', '', 5, { agent: job, turnId: 'turn-pick', presentation: cityCard, ...extra }),
+        message('pick-question', 'Which city?', 6, { agent: job, turnId: 'turn-pick', answerChoices: cities, answerChoicesPending: true, ...extra }),
+      ];
       const mainState = state(threadId, [
         message('ack', 'Asking Job Hunter.', 1),
         message('result', 'Synthetic delegated result.', 2, { agent: job, projected: true }),
         message('card', 'Send the synthetic email?', 3, { agent: job, projected: true, approval: card }),
+        ...asked({ projected: true }),
       ], [task]);
       const jobState = state(jobChat, [
         message('result', 'Synthetic delegated result.', 2, { agent: job }),
         message('card', 'Send the synthetic email?', 3, { agent: job, approval: card }),
+        ...asked({}),
       ], [task]);
       const writerState = state(writerChat, [], []);
       globalThis.fetch = async (path) => {
@@ -9227,6 +9237,15 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
         assert.ok(projected.querySelector('a[href="/crew/' + job.id + '"]'));
         assert.ok(article('job', 'card').querySelectorAll('.choice-card-row').length > 0,
           'the agent’s own chat keeps the approval buttons');
+        const dismisses = (name, id) => [...article(name, id).querySelectorAll('button')]
+          .filter((button) => button.textContent.trim() === 'Dismiss').length;
+        assert.ok(article('main', 'pick').querySelector('.card-pick-send'), 'the projected card offers its pick');
+        for (const id of ['question', 'pick']) {
+          assert.equal(dismisses('main', id), 0, 'a projected ' + id + ' has no Dismiss');
+          assert.ok(article('main', id).querySelector('a.choice-card-skip[href="/crew/' + job.id + '"]'),
+            'a projected ' + id + ' links to the agent’s chat');
+          assert.equal(dismisses('job', id), 1, 'the agent’s own chat keeps Dismiss on its ' + id);
+        }
         await broadcast({ type: 'delta', threadId, turnId: 'stream-turn', streamId: 'stream-1',
           text: 'Synthetic streamed words', conversations: [jobChat, threadId] });
         assert.ok(shows('main', 'Synthetic streamed words'));

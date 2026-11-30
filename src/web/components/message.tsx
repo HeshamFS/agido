@@ -479,6 +479,17 @@ export function MessageBubble({
   const note = message.role === 'assistant' ? noteOf(message.presentation) : undefined;
   const projectedApproval =
     speaker && message.projected && message.approval?.state === 'pending' ? speaker : undefined;
+  const asked = pickQuestion ?? message;
+  const dismissElsewhere =
+    message.role === 'assistant' && asked.projected ? (
+      asked.agent ? (
+        <AgentChatLink agentId={asked.agent.id} className="choice-card-skip">
+          Open chat
+        </AgentChatLink>
+      ) : (
+        false
+      )
+    ) : undefined;
   const visibleReply =
     message.replyTo && !(message.role === 'assistant' && message.replyTo.role === 'assistant')
       ? message.replyTo
@@ -571,6 +582,7 @@ export function MessageBubble({
           written,
           multiple,
           sent: cardPickSent,
+          elsewhere: dismissElsewhere,
           disabled: openChoices.length
             ? answersDisabled === true || sending || openAnswered
             : gone ||
@@ -1091,6 +1103,7 @@ export function MessageBubble({
                   disabled={answersDisabled}
                   onAnswer={onAnswer!}
                   onDismiss={onDismiss}
+                  elsewhere={dismissElsewhere}
                 />
               ) : card === 'answered' ? (
                 <ChoiceAnswer
