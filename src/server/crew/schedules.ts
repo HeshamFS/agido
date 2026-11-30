@@ -43,10 +43,18 @@ export type ScheduleAdmission =
       model: ModelSelection | null;
       token: string;
       agentId: string | null;
+      scope?: CrewScope;
     }
   | { refused: true };
 
 export const missingScheduleError = 'This schedule does not exist.';
+export const unknownScheduleRunError =
+  'This scheduled run does not name its schedule, so it did not run. Nothing was sent or changed.';
+
+const crewActivated = async (client: Query, ownerId: string) =>
+  Boolean(
+    (await client.query('SELECT 1 FROM crew_activation WHERE owner_id=$1', [ownerId])).rowCount,
+  );
 
 export const scheduleSourceId = (sourceId: string | null) => {
   const id = sourceId?.split(':')[1];
@@ -60,21 +68,25 @@ async function schedulesReady(client: Query) {
   );
 }
 
-const assignmentSql =
-  'SELECT agent_id,updated_at FROM crew_schedules WHERE owner_id=$1 AND schedule_id=$2';
+const assignmentSql = `SELECT cs.agent_id,
+    COALESCE((SELECT g.generation FROM crew_schedule_generations g
+      WHERE g.owner_id=$1 AND g.schedule_id=$2),0)::text AS generation
+  FROM (SELECT 1) one
+  LEFT JOIN crew_schedules cs ON cs.owner_id=$1 AND cs.schedule_id=$2`;
 
-async function primaryAgent(client: Query, ownerId: string) {
+async function primaryAgent(client: Query, ownerId: string, generation: string) {
   const row = (
     await client.query<{ model: ModelSelection | null; updated_at: Date }>(
       'SELECT model,updated_at FROM crew_agents WHERE owner_id=$1 AND is_primary AND archived_at IS NULL',
       [ownerId],
     )
   ).rows[0];
+  const revision = row?.updated_at.toISOString() ?? 'none';
   return {
     kind: 'primary' as const,
     model: row?.model ?? null,
-    token: 'primary',
-    generation: { assignment: 'primary', revision: row?.updated_at.toISOString() ?? 'none' },
+    token: `primary:${generation}:${revision}`,
+    generation: { assignment: generation, revision },
   };
 }
 
@@ -84,10 +96,12 @@ async function scheduleAgent(
   scheduleId: string,
 ): Promise<ScheduleAgent> {
   const assigned = (
-    await client.query<{ agent_id: string; updated_at: Date }>(assignmentSql, [ownerId, scheduleId])
-  ).rows[0];
-  if (!assigned) return primaryAgent(client, ownerId);
-  const token = `${assigned.agent_id}:${assigned.updated_at.toISOString()}`;
+    await client.query<{ agent_id: string | null; generation: string }>(assignmentSql, [
+      ownerId,
+      scheduleId,
+    ])
+  ).rows[0]!;
+  if (!assigned.agent_id) return primaryAgent(client, ownerId, assigned.generation);
   const agent = (
     await client.query<{
       name: string;
@@ -104,9 +118,10 @@ async function scheduleAgent(
   if (!agent) return { kind: 'refused', reason: 'missing' };
   if (agent.archived_at) return { kind: 'refused', reason: 'archived', name: agent.name };
   const generation = {
-    assignment: assigned.updated_at.toISOString(),
+    assignment: assigned.generation,
     revision: agent.updated_at.toISOString(),
   };
+  const token = `${assigned.agent_id}:${generation.assignment}:${generation.revision}`;
   if (agent.is_primary) return { kind: 'primary', model: agent.model, token, generation };
   const chat = await ensureChatSession(client, ownerId, assigned.agent_id);
   return {
@@ -120,7 +135,10 @@ async function scheduleAgent(
   };
 }
 
-function bindingOf(found: ScheduleAgent, threadId: string): TurnBinding {
+function bindingOf(
+  found: Exclude<ScheduleAgent, { kind: 'refused' }>,
+  threadId: string,
+): TurnBinding {
   return found.kind === 'agent'
     ? {
         agentId: found.agentId,
@@ -128,9 +146,7 @@ function bindingOf(found: ScheduleAgent, threadId: string): TurnBinding {
         conversationId: found.conversationId,
         generation: found.generation,
       }
-    : found.kind === 'primary'
-      ? { agentId: null, place: 'schedule', conversationId: threadId, generation: found.generation }
-      : { agentId: null, place: 'schedule', conversationId: threadId };
+    : { agentId: null, place: 'schedule', conversationId: threadId, generation: found.generation };
 }
 
 export async function scheduleBinding(
@@ -140,9 +156,11 @@ export async function scheduleBinding(
   threadId: string,
 ) {
   const scheduleId = scheduleSourceId(sourceId);
+  if (sourceId && !scheduleId && (await crewActivated(client, ownerId)))
+    throw crewFailure(404, unknownScheduleRunError);
   const found = scheduleId
     ? await scheduleAgent(client, ownerId, scheduleId)
-    : await primaryAgent(client, ownerId);
+    : await primaryAgent(client, ownerId, 'none');
   if (found.kind === 'refused')
     throw found.reason === 'archived'
       ? crewFailure(409, `${archivedError(found.name!)} Its schedule did not run.`)
@@ -150,7 +168,26 @@ export async function scheduleBinding(
   return bindingOf(found, threadId);
 }
 
-export type WatchBlock = 'watch_out_of_scope';
+export type ScheduleBlock = 'watch_out_of_scope' | 'lookup_failed';
+
+async function watchedAppsInScope(
+  client: Query,
+  ownerId: string,
+  scope: CrewScope,
+  connectionIds: string[],
+) {
+  const apps = (
+    await client.query<{ id: string; slug: string }>(
+      'SELECT id::text AS id,slug FROM app_connections WHERE owner_id=$1 AND id::text=ANY($2::text[])',
+      [ownerId, connectionIds],
+    )
+  ).rows;
+  return (
+    new Set(apps.map((app) => app.id)).size === new Set(connectionIds).size &&
+    groupAllowed(scope, 'apps') &&
+    apps.every((app) => listed(scope.apps, app.slug))
+  );
+}
 
 export async function scheduleWatchState(
   pool: Pool,
@@ -158,31 +195,28 @@ export async function scheduleWatchState(
   admission: ScheduleAdmission,
   connectionIds: string[],
   poll: (connectionIds: string[]) => Promise<string | null | undefined>,
-): Promise<{ marker: string | null; blocked?: WatchBlock }> {
+): Promise<{ marker: string | null; failed?: boolean }> {
   if (admission.refused) return { marker: null };
   if (!admission.agentId) return { marker: (await poll(connectionIds)) ?? null };
   const agentId = admission.agentId;
   return sharedScope(agentId, async () => {
-    const agent = (
-      await pool.query<{ scope: unknown; archived_at: Date | null }>(
-        'SELECT scope,archived_at FROM crew_agents WHERE owner_id=$1 AND id=$2',
-        [ownerId, agentId],
-      )
-    ).rows[0];
-    const apps = (
-      await pool.query<{ id: string; slug: string }>(
-        'SELECT id::text AS id,slug FROM app_connections WHERE owner_id=$1 AND id::text=ANY($2::text[])',
-        [ownerId, connectionIds],
-      )
-    ).rows;
-    const scope = agent && !agent.archived_at ? readScope(agent.scope) : undefined;
-    const allowed =
-      scope &&
-      new Set(apps.map((app) => app.id)).size === new Set(connectionIds).size &&
-      groupAllowed(scope, 'apps') &&
-      apps.every((app) => listed(scope.apps, app.slug));
-    if (!allowed) return { marker: null, blocked: 'watch_out_of_scope' as const };
-    return { marker: (await poll(connectionIds)) ?? null };
+    let allowed: boolean;
+    try {
+      const agent = (
+        await pool.query<{ scope: unknown; archived_at: Date | null }>(
+          'SELECT scope,archived_at FROM crew_agents WHERE owner_id=$1 AND id=$2',
+          [ownerId, agentId],
+        )
+      ).rows[0];
+      allowed = Boolean(
+        agent &&
+        !agent.archived_at &&
+        (await watchedAppsInScope(pool, ownerId, readScope(agent.scope), connectionIds)),
+      );
+    } catch {
+      return { marker: null, failed: true };
+    }
+    return { marker: allowed ? ((await poll(connectionIds)) ?? null) : null };
   });
 }
 
@@ -190,6 +224,29 @@ const lookupCode = (error: unknown) => {
   const code = (error as { code?: unknown }).code;
   return typeof code === 'string' && /^[0-9A-Z]{5}$/.test(code) ? code : 'lookup_failed';
 };
+
+async function markBlocked(
+  client: Query,
+  ownerId: string,
+  scheduleId: string,
+  reason: ScheduleBlock,
+  code: string,
+) {
+  await client.query('SAVEPOINT crew_schedule_mark');
+  try {
+    await client.query(
+      'UPDATE crew_schedules SET blocked_reason=$3 WHERE owner_id=$1 AND schedule_id=$2',
+      [ownerId, scheduleId, reason],
+    );
+    await client.query('RELEASE SAVEPOINT crew_schedule_mark');
+  } catch {
+    await client.query('ROLLBACK TO SAVEPOINT crew_schedule_mark');
+  }
+  logFailure('crew_schedule_run_blocked', {
+    name: reason === 'lookup_failed' ? 'CrewScheduleLookupFailed' : 'CrewScheduleRunBlocked',
+    code,
+  });
+}
 
 export async function scheduleAdmission(
   client: Query,
@@ -207,21 +264,7 @@ export async function scheduleAdmission(
     await client.query('RELEASE SAVEPOINT crew_schedule_run');
   } catch (error) {
     await client.query('ROLLBACK TO SAVEPOINT crew_schedule_run');
-    if (!record) return { refused: true };
-    await client.query('SAVEPOINT crew_schedule_mark');
-    try {
-      await client.query(
-        "UPDATE crew_schedules SET blocked_reason='lookup_failed' WHERE owner_id=$1 AND schedule_id=$2",
-        [ownerId, scheduleId],
-      );
-      await client.query('RELEASE SAVEPOINT crew_schedule_mark');
-    } catch {
-      await client.query('ROLLBACK TO SAVEPOINT crew_schedule_mark');
-    }
-    logFailure('crew_schedule_run_blocked', {
-      name: 'CrewScheduleLookupFailed',
-      code: lookupCode(error),
-    });
+    if (record) await markBlocked(client, ownerId, scheduleId, 'lookup_failed', lookupCode(error));
     return { refused: true };
   }
   if (found.kind === 'refused') {
@@ -238,20 +281,43 @@ export async function scheduleAdmission(
     model: found.model,
     token: found.token,
     agentId: found.kind === 'agent' ? found.agentId : null,
+    ...(found.kind === 'agent' ? { scope: found.scope } : {}),
   };
 }
 
-export async function scheduleWatchBlocked(
+export async function scheduleWatchAllowed(
   client: Query,
   ownerId: string,
   scheduleId: string,
-  reason: WatchBlock,
+  admission: ScheduleAdmission,
+  connectionIds: string[] | null,
+  preflightFailed = false,
 ) {
+  if (admission.refused || !connectionIds?.length) return true;
+  if (preflightFailed) {
+    await markBlocked(client, ownerId, scheduleId, 'lookup_failed', 'watch_lookup');
+    return false;
+  }
+  if (!admission.agentId || !admission.scope) return true;
+  await client.query('SAVEPOINT crew_schedule_watch');
+  let allowed: boolean;
+  try {
+    allowed = await watchedAppsInScope(client, ownerId, admission.scope, connectionIds);
+    await client.query('RELEASE SAVEPOINT crew_schedule_watch');
+  } catch (error) {
+    await client.query('ROLLBACK TO SAVEPOINT crew_schedule_watch');
+    await markBlocked(client, ownerId, scheduleId, 'lookup_failed', lookupCode(error));
+    return false;
+  }
+  if (!allowed) {
+    await markBlocked(client, ownerId, scheduleId, 'watch_out_of_scope', 'watch_out_of_scope');
+    return false;
+  }
   await client.query(
-    'UPDATE crew_schedules SET blocked_reason=$3 WHERE owner_id=$1 AND schedule_id=$2',
-    [ownerId, scheduleId, reason],
+    "UPDATE crew_schedules SET blocked_reason=NULL WHERE owner_id=$1 AND schedule_id=$2 AND blocked_reason='watch_out_of_scope'",
+    [ownerId, scheduleId],
   );
-  logFailure('crew_schedule_run_blocked', { name: 'CrewScheduleRunBlocked', code: reason });
+  return true;
 }
 
 export const sameAdmission = (earlier: ScheduleAdmission | undefined, current: ScheduleAdmission) =>
@@ -432,6 +498,12 @@ export function registerScheduleRoutes(app: FastifyInstance, pool: Pool, ownerId
           ownerId,
           scheduleId,
         ]);
+      await client.query(
+        `INSERT INTO crew_schedule_generations(schedule_id,owner_id,generation) VALUES($1,$2,1)
+         ON CONFLICT (schedule_id) DO UPDATE SET generation=crew_schedule_generations.generation+1
+         WHERE crew_schedule_generations.owner_id=EXCLUDED.owner_id`,
+        [scheduleId, ownerId],
+      );
       await client.query('DELETE FROM crew_quiesced WHERE owner_id=$1 AND schedule_id=$2', [
         ownerId,
         scheduleId,
