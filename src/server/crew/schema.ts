@@ -72,6 +72,13 @@ export async function ensureCrewSchema(pool: Pool) {
       updated_at timestamptz NOT NULL DEFAULT now()
     );
     CREATE INDEX IF NOT EXISTS crew_schedules_agent ON crew_schedules(owner_id, agent_id);
+    CREATE TABLE IF NOT EXISTS crew_run_generations (
+      turn_id uuid PRIMARY KEY,
+      owner_id text NOT NULL,
+      agent_id uuid,
+      assignment_generation text NOT NULL,
+      agent_revision text NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS crew_quiesced (
       schedule_id uuid PRIMARY KEY,
       owner_id text NOT NULL,

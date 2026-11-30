@@ -4552,7 +4552,10 @@ async function crewScheduleCases(
     const hold = new Promise<void>((resolve) => {
       release = resolve;
     });
-    intercept('SELECT name,is_primary,archived_at,model FROM crew_agents', { hold, entered });
+    intercept('SELECT name,is_primary,archived_at,model,scope,updated_at FROM crew_agents', {
+      hold,
+      entered,
+    });
     const firing = fire(interleaved.id);
     const pid = await inside;
     const resetting = request('POST', `/api/crew/agents/${writer}/reset`);
@@ -4796,7 +4799,12 @@ async function crewScheduleCases(
     await assigned(observed.id, jobHunter);
     const recorded = new Map<string, { text: string; error?: string; missing?: true }>();
     let value = 'Synthetic first value';
+    let holdNext = false;
     behaviours.set('Synthetic observed search', async (entry) => {
+      if (holdNext) {
+        holdNext = false;
+        await gate(entry.turnId).promise;
+      }
       recorded.set(
         entry.turnId,
         await tool(entry, 'nod', {
@@ -4848,6 +4856,31 @@ async function crewScheduleCases(
     await settled(scout);
     assert.equal(await saved(scout), 'Synthetic scout value');
     assert.ok(!recorded.get(scout)!.text.includes('Synthetic second value'));
+    await assigned(observed.id, jobHunter);
+    value = 'Synthetic returned value';
+    const returned = (await fire(observed.id))!;
+    await settled(returned);
+    assert.equal(await saved(returned), 'Synthetic returned value');
+    assert.ok(!recorded.get(returned)!.text.includes('Synthetic second value'));
+    holdNext = true;
+    value = 'Synthetic held value';
+    const held = (await fire(observed.id))!;
+    await started(held);
+    const edited = await request('PATCH', `/api/crew/agents/${jobHunter}`, {
+      role: 'Finds and screens job posts',
+    });
+    assert.equal(edited.statusCode, 200, edited.body);
+    gate(held).release();
+    await settled(held);
+    assert.equal(await saved(held), 'Synthetic held value');
+    value = 'Synthetic edited value';
+    const afterEdit = (await fire(observed.id))!;
+    await settled(afterEdit);
+    assert.ok(!recorded.get(afterEdit)!.text.includes('Synthetic held value'));
+    value = 'Synthetic steady value';
+    const steady = (await fire(observed.id))!;
+    await settled(steady);
+    assert.ok(recorded.get(steady)!.text.includes('Synthetic edited value'));
     behaviours.set('Synthetic hunter chat observation', async (entry) => {
       recorded.set(entry.turnId, await tool(entry, 'nod', { action: 'schedule_list', args: {} }));
     });
@@ -4855,6 +4888,94 @@ async function crewScheduleCases(
     await settled(chat.json().turnId);
     assert.equal(recorded.get(chat.json().turnId)?.missing, true);
     await request('DELETE', `/api/schedules/${observed.id}`);
+  });
+
+  await t.test('a watch polls only apps in its agent’s scope, under the scope gate', async () => {
+    const polls: string[][] = [];
+    let duringPoll: (() => Promise<void>) | undefined;
+    const polling = t.mock.method(application.integrations, 'watchState', async (ids: string[]) => {
+      polls.push(ids);
+      const step = duringPoll;
+      duringPoll = undefined;
+      await step?.();
+      return `synthetic-scope-marker-${polls.length}`;
+    });
+    try {
+      const narrow = await create({
+        name: 'Synthetic Narrow Watcher',
+        role: 'Synthetic',
+        scope: { apps: [], tools: ['web', 'memory'], skills: [], mcp: [] },
+      });
+      const watched = await schedule('Synthetic scoped watch');
+      await pool.query('UPDATE schedules SET watch=$2::jsonb WHERE id=$1', [
+        watched.id,
+        JSON.stringify([gmail]),
+      ]);
+      await assigned(watched.id, narrow);
+      const before = await jobOf(watched.id);
+      assert.equal(await fire(watched.id), undefined);
+      assert.deepEqual(polls, []);
+      assert.deepEqual(await runRows(watched.id), []);
+      const after = await jobOf(watched.id);
+      assert.ok(after.job_id && after.job_id !== before.job_id);
+      assert.equal(
+        ((await view()).schedules[narrow].assigned as Array<{ id: string; blocked?: string }>).find(
+          (item) => item.id === watched.id,
+        )?.blocked,
+        'watch_out_of_scope',
+      );
+      await assigned(watched.id, jobHunter);
+      behaviours.set('Synthetic scoped watch', async () => 'Synthetic scoped report.');
+      let narrowing: Promise<Reply> | undefined;
+      let settledDuringPoll = false;
+      let seenAtPollEnd: boolean | undefined;
+      duringPoll = async () => {
+        narrowing = request('PATCH', `/api/crew/agents/${jobHunter}`, {
+          scope: { apps: ['gmail'], tools: ['apps', 'web', 'memory'], skills: [], mcp: [] },
+        });
+        void narrowing.then(() => {
+          settledDuringPoll = true;
+        });
+        await delay(300);
+        seenAtPollEnd = settledDuringPoll;
+      };
+      const run = (await fire(watched.id))!;
+      assert.ok(run);
+      assert.equal(polls.length, 1);
+      assert.equal(seenAtPollEnd, false, 'a scope edit waits for the poll');
+      assert.equal((await narrowing!).statusCode, 200);
+      await settled(run);
+      await request('DELETE', `/api/schedules/${watched.id}`);
+    } finally {
+      polling.mock.restore();
+    }
+  });
+
+  await t.test('a paused fire leaves the earlier waiting run and its card alone', async () => {
+    const waiting = await schedule('Synthetic paused supersede');
+    await assigned(waiting.id, jobHunter);
+    behaviours.set('Synthetic paused supersede', sendsOutreach('Synthetic paused application'));
+    review = () => ({ run: false, terms: [] });
+    const first = (await fire(waiting.id))!;
+    assert.equal((await settled(first)).status, 'waiting');
+    const pausing = t.mock.method(models, 'paused', () => true);
+    try {
+      const before = await jobOf(waiting.id);
+      assert.equal(await fire(waiting.id), undefined);
+      const after = await jobOf(waiting.id);
+      assert.ok(after.job_id && after.job_id !== before.job_id);
+    } finally {
+      pausing.mock.restore();
+    }
+    assert.equal((await statusOf(first)).status, 'waiting');
+    assert.equal((await approvalsOf(first))[0]!.status, 'pending');
+    behaviours.set('Synthetic paused supersede', async () => 'Synthetic replacing report.');
+    const second = (await fire(waiting.id))!;
+    assert.ok(second);
+    assert.equal((await statusOf(first)).status, 'cancelled');
+    assert.equal((await approvalsOf(first))[0]!.status, 'expired');
+    await settled(second);
+    await request('DELETE', `/api/schedules/${waiting.id}`);
   });
 
   await t.test('Needs your input opens the chat of the agent whose run asked', async () => {
