@@ -4,7 +4,8 @@ import {
   type AttentionState,
   type CrewAgent,
 } from '../../shared/crew/contract.ts';
-import { crewFailure, missingAgentError, uuidPattern } from './admission.ts';
+import { waitingTurnSql } from '../turn-chain.ts';
+import { archivedError, crewFailure, missingAgentError, uuidPattern } from './admission.ts';
 
 export interface Attention {
   state: AttentionState;
@@ -27,7 +28,7 @@ export async function readAttention(pool: Pool, ownerId: string) {
   const [flags, unread] = await Promise.all([
     pool.query<{ agent_id: string | null; needs: boolean; working: boolean }>(
       `SELECT ct.agent_id,
-         COALESCE(bool_or(u.status='waiting' AND (u.waiting_reason IS DISTINCT FROM 'approval'
+         COALESCE(bool_or((${waitingTurnSql('u')}) AND (u.waiting_reason IS DISTINCT FROM 'approval'
            OR EXISTS (SELECT 1 FROM approvals p WHERE p.owner_id=u.owner_id AND p.turn_id=u.id AND p.status='pending'))),false) AS needs,
          COALESCE(bool_or(u.status IN ('queued','running')),false) AS working
        FROM turns u
@@ -63,19 +64,39 @@ export async function readAttention(pool: Pool, ownerId: string) {
   };
 }
 
-export async function markSeen(pool: Pool, ownerId: string, targetId: string) {
+export interface SeenInput {
+  targetId: string;
+  conversationId: string;
+  messageId: string;
+}
+
+export async function markSeen(pool: Pool, ownerId: string, input: SeenInput) {
+  const { targetId, conversationId, messageId } = input;
   if (!uuidPattern.test(targetId)) throw crewFailure(404, missingAgentError);
   const row = (
-    await pool.query<{ is_primary: boolean }>(
-      'SELECT is_primary FROM crew_agents WHERE owner_id=$1 AND id=$2',
+    await pool.query<{
+      name: string;
+      is_primary: boolean;
+      archived_at: Date | null;
+      session_id: string | null;
+    }>(
+      'SELECT name,is_primary,archived_at,session_id FROM crew_agents WHERE owner_id=$1 AND id=$2',
       [ownerId, targetId],
     )
   ).rows[0];
   if (!row) throw crewFailure(404, missingAgentError);
   if (row.is_primary) throw crewFailure(400, primarySeenError);
-  await pool.query('UPDATE crew_agents SET seen_at=now() WHERE owner_id=$1 AND id=$2', [
-    ownerId,
-    targetId,
-  ]);
-  return { ok: true as const };
+  if (row.archived_at) throw crewFailure(409, archivedError(row.name));
+  if (!uuidPattern.test(conversationId) || row.session_id !== conversationId)
+    return { ok: true as const, advanced: false };
+  if (!uuidPattern.test(messageId)) throw crewFailure(404, 'This message is not in this chat.');
+  const result = await pool.query(
+    `UPDATE crew_agents a SET seen_at=GREATEST(COALESCE(a.seen_at,m.created_at),m.created_at)
+     FROM messages m JOIN crew_turns ct ON ct.owner_id=m.owner_id AND ct.turn_id=m.turn_id
+     WHERE a.owner_id=$1 AND a.id=$2 AND a.archived_at IS NULL AND a.session_id=$3
+       AND m.owner_id=a.owner_id AND m.id=$4 AND ct.agent_id=a.id AND ct.conversation_id=$3`,
+    [ownerId, targetId, conversationId, messageId],
+  );
+  if (!result.rowCount) throw crewFailure(404, 'This message is not in this chat.');
+  return { ok: true as const, advanced: true };
 }

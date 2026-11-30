@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { CrewAgent, CrewOptionsResponse, CrewResponse } from '../../../shared/crew/contract';
 import { CrewAvatar } from '../../components/crew/crew-card';
 import { CrewEditor } from '../../components/crew/crew-editor';
@@ -167,19 +167,31 @@ function AgentConversation({
   const [actions, setActions] = useState<HTMLDivElement | null>(null);
   const chatAgent = useMemo(() => ({ id: agent.id, name: agent.name }), [agent.id, agent.name]);
   useEffect(() => onRefresh(refresh), [refresh]);
-  const latest = state?.messages.at(-1)?.id;
+  const latest = state?.messages.findLast((message) => message.role === 'assistant')?.id;
+  const acknowledged = useRef(new Map<string, string>());
+  const sending = useRef(false);
+  const [acknowledgments, setAcknowledgments] = useState(0);
   useEffect(() => {
-    if (!state) return;
+    if (readOnly || !state || !conversationId || !latest) return;
     const mark = () => {
       if (document.visibilityState !== 'visible') return;
-      void post('/api/crew/seen', { targetId: agent.id })
-        .then(onSeen)
-        .catch(() => {});
+      if (sending.current || acknowledged.current.get(conversationId) === latest) return;
+      sending.current = true;
+      void post('/api/crew/seen', { targetId: agent.id, conversationId, messageId: latest })
+        .then(() => {
+          acknowledged.current.set(conversationId, latest);
+          onSeen();
+          setAcknowledgments((count) => count + 1);
+        })
+        .catch(() => {})
+        .finally(() => {
+          sending.current = false;
+        });
     };
     mark();
     document.addEventListener('visibilitychange', mark);
     return () => document.removeEventListener('visibilitychange', mark);
-  }, [agent.id, latest, state === null]);
+  }, [agent.id, conversationId, latest, readOnly, state, acknowledgments]);
   return (
     <div className="chat-route agent-chat-route">
       <div className="agent-chat-tools" ref={setActions} />

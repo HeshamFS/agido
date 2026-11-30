@@ -133,7 +133,11 @@ export interface CrewResponse {
   untied: { spentUsd: number; planUsd: number };
 }
 
-export const seenSchema = z.strictObject({ targetId: z.string().min(1).max(80) });
+export const seenSchema = z.strictObject({
+  targetId: z.string().min(1).max(80),
+  conversationId: z.string().min(1).max(80),
+  messageId: z.string().min(1).max(80),
+});
 export const primarySeenError =
   "The primary agent's unread messages are the main chat's: open the main chat.";
 

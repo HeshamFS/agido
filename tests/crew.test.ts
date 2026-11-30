@@ -2731,13 +2731,28 @@ async function attentionCases(
   };
   const turn = async (
     who: Seat | null,
-    input: { status: string; waiting?: string; place?: string; conversation?: string },
+    input: {
+      status: string;
+      waiting?: string;
+      place?: string;
+      conversation?: string;
+      session?: string;
+      started?: Date;
+    },
   ) => {
     const id = randomUUID();
     await pool.query(
-      `INSERT INTO turns(id,owner_id,thread_id,session_id,source,prompt,status,waiting_reason,channel)
-       VALUES($1,$2,$3,$3,'user','Synthetic attention turn',$4,$5,'web')`,
-      [id, ownerId, threadId, input.status, input.waiting ?? null],
+      `INSERT INTO turns(id,owner_id,thread_id,session_id,source,prompt,status,waiting_reason,channel,started_at)
+       VALUES($1,$2,$3,$4,'user','Synthetic attention turn',$5,$6,'web',$7)`,
+      [
+        id,
+        ownerId,
+        threadId,
+        input.session ?? threadId,
+        input.status,
+        input.waiting ?? null,
+        input.started ?? null,
+      ],
     );
     await pool.query(
       `INSERT INTO crew_turns(turn_id,owner_id,agent_id,place,conversation_id) VALUES($1,$2,$3,$4,$5)`,
@@ -2760,11 +2775,13 @@ async function attentionCases(
     );
   };
   const reply = async (turnId: string, at: Date) => {
+    const id = randomUUID();
     await pool.query(
       `INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id,created_at)
        VALUES($1,$2,'assistant','Synthetic reply',$3,$4,$5)`,
-      [randomUUID(), ownerId, threadId, turnId, at],
+      [id, ownerId, threadId, turnId, at],
     );
+    return id;
   };
   const view = async () => (await call('GET', '/api/crew')).json();
 
@@ -2808,20 +2825,80 @@ async function attentionCases(
     assert.equal(primaryStatus.unread, 0);
   });
 
-  await t.test('seen clears an unread count and refuses other owners and the primary', async () => {
-    const seen = (targetId: unknown) => call('POST', '/api/crew/seen', { targetId });
-    assert.equal((await seen(writer.id)).statusCode, 200);
-    const { status } = await view();
-    assert.equal(status[writer.id].unread, 0);
-    assert.equal(status[writer.id].attention, 'idle');
-    assert.equal((await seen(stranger.id)).statusCode, 404);
-    assert.equal((await seen(randomUUID())).statusCode, 404);
-    assert.equal((await seen(lead.id)).statusCode, 400);
-    assert.equal((await call('POST', '/api/crew/seen', {})).statusCode, 400);
-    const row = await pool.query('SELECT seen_at FROM crew_agents WHERE id=$1', [stranger.id]);
-    assert.equal(row.rows[0].seen_at, null);
+  await t.test('seen clears unread only through the message the client loaded', async () => {
+    const seen = (targetId: unknown, conversationId: unknown, messageId: unknown) =>
+      call('POST', '/api/crew/seen', { targetId, conversationId, messageId });
+    const seenAt = async (id: string) =>
+      (await pool.query('SELECT seen_at FROM crew_agents WHERE id=$1', [id])).rows[0].seen_at;
+    const earlier = await reply(answered, new Date(Date.now() - 20_000));
+    const upTo = await reply(answered, new Date(Date.now() - 10_000));
+    assert.equal((await view()).status[writer.id].unread, 4);
+    assert.equal((await seen(writer.id, writer.session, earlier)).statusCode, 200);
+    assert.equal((await view()).status[writer.id].unread, 1);
+    assert.equal((await seen(writer.id, writer.session, upTo)).statusCode, 200);
+    assert.equal((await view()).status[writer.id].unread, 0);
+    const kept = await seenAt(writer.id);
+    assert.equal((await seen(writer.id, writer.session, earlier)).statusCode, 200);
+    assert.deepEqual(await seenAt(writer.id), kept);
     await reply(answered, new Date(Date.now() + 1000));
     assert.equal((await view()).status[writer.id].unread, 1);
+    assert.equal((await seen(stranger.id, stranger.session, upTo)).statusCode, 404);
+    assert.equal((await seen(randomUUID(), writer.session, upTo)).statusCode, 404);
+    assert.equal((await seen(lead.id, writer.session, upTo)).statusCode, 400);
+    assert.equal((await seen(writer.id, writer.session, randomUUID())).statusCode, 404);
+    assert.equal((await call('POST', '/api/crew/seen', { targetId: writer.id })).statusCode, 400);
+    assert.equal((await call('POST', '/api/crew/seen', {})).statusCode, 400);
+    assert.equal(await seenAt(stranger.id), null);
+  });
+
+  await t.test(
+    'a seen from before Start fresh or for an archived agent changes nothing',
+    async () => {
+      const seen = (who: Seat, conversationId: string, messageId: string) =>
+        call('POST', '/api/crew/seen', { targetId: who.id, conversationId, messageId });
+      const seenAt = async (id: string) =>
+        (await pool.query('SELECT seen_at FROM crew_agents WHERE id=$1', [id])).rows[0].seen_at;
+      const stale = await agent('Stale');
+      const old = await turn(stale, { status: 'succeeded' });
+      const oldReply = await reply(old, new Date(Date.now() - 5000));
+      const oldSession = stale.session!;
+      await startFresh(stale);
+      const current = (
+        await pool.query('SELECT session_id FROM crew_agents WHERE id=$1', [stale.id])
+      ).rows[0].session_id as string;
+      const next = await turn({ id: stale.id, session: current }, { status: 'succeeded' });
+      await reply(next, new Date());
+      assert.equal((await view()).status[stale.id].unread, 1);
+      const response = await seen(stale, oldSession, oldReply);
+      assert.equal(response.statusCode, 200);
+      assert.equal(response.json().advanced, false);
+      assert.equal(await seenAt(stale.id), null);
+      assert.equal((await view()).status[stale.id].unread, 1);
+      const archived = await agent('Archived');
+      const archivedTurn = await turn(archived, { status: 'succeeded' });
+      const archivedReply = await reply(archivedTurn, new Date(Date.now() - 5000));
+      await pool.query('UPDATE crew_agents SET archived_at=now() WHERE id=$1', [archived.id]);
+      assert.equal((await seen(archived, archived.session!, archivedReply)).statusCode, 409);
+      assert.equal(await seenAt(archived.id), null);
+    },
+  );
+
+  await t.test('a superseded wait no longer needs you', async () => {
+    const superseded = await agent('Superseded');
+    const session = randomUUID();
+    await turn(superseded, {
+      status: 'waiting',
+      waiting: 'question',
+      session,
+      started: new Date(Date.now() - 60_000),
+    });
+    assert.equal((await view()).status[superseded.id].attention, 'needs_you');
+    await turn(superseded, {
+      status: 'running',
+      session,
+      started: new Date(Date.now() - 30_000),
+    });
+    assert.equal((await view()).status[superseded.id].attention, 'working');
   });
 
   await t.test(
@@ -2871,6 +2948,32 @@ async function attentionCases(
     await usage(null, 0.0625, { category: 'memory' });
     await usage(null, null, { estimateUsd: 0.2 });
     await usage(hunterChat, 9, {}, new Date(Date.now() - 70 * 86_400_000));
+    const zoneBefore = (
+      await pool.query('SELECT time_zone FROM preferences WHERE owner_id=$1', [ownerId])
+    ).rows[0];
+    await pool.query(
+      `INSERT INTO preferences(owner_id,time_zone) VALUES($1,'Pacific/Kiritimati')
+       ON CONFLICT (owner_id) DO UPDATE SET time_zone='Pacific/Kiritimati'`,
+      [ownerId],
+    );
+    const local = (
+      await pool.query(
+        `SELECT (date_trunc('month', now() AT TIME ZONE 'Pacific/Kiritimati') AT TIME ZONE 'Pacific/Kiritimati') AS month_start,
+           ((date_trunc('day', now() AT TIME ZONE 'Pacific/Kiritimati') + interval '1 day') AT TIME ZONE 'Pacific/Kiritimati') AS tomorrow`,
+      )
+    ).rows[0] as { month_start: Date; tomorrow: Date };
+    await usage(hunterChat, 0.03125, {}, new Date(local.month_start.getTime() + 60_000));
+    await usage(hunterChat, 4, {}, new Date(local.month_start.getTime() - 60_000));
+    const afterToday = new Date(local.tomorrow.getTime() + 3_600_000);
+    await usage(writerChat, 5, {}, afterToday);
+    const counted = (
+      await pool.query(
+        `SELECT extract(day FROM $1::timestamptz AT TIME ZONE 'Pacific/Kiritimati')
+           <= extract(day FROM now() AT TIME ZONE 'Pacific/Kiritimati') AS counted`,
+        [afterToday],
+      )
+    ).rows[0].counted as boolean;
+    await usage(null, null, { estimateUsd: 0.5 }, new Date(local.month_start.getTime() + 60_000));
     const { status, primaryStatus, untied } = await view();
     const month = (await app.inject({ method: 'GET', url: '/api/trust', headers })).json().month;
     const entries = [...Object.values(status), primaryStatus] as Array<{
@@ -2882,14 +2985,20 @@ async function attentionCases(
     assert.ok(month.spentUsd > 1.6);
     assert.ok(Math.abs(spent - month.spentUsd) < 1e-9);
     assert.ok(Math.abs(plan - month.planUsd) < 1e-9);
-    assert.equal(status[hunter.id].spentUsd, 0.75);
-    assert.equal(status[writer.id].spentUsd, 0.125);
+    assert.equal(status[hunter.id].spentUsd, 0.78125);
+    assert.equal(status[writer.id].spentUsd, counted ? 5.125 : 0.125);
     assert.equal(status[writer.id].planUsd, 0.4);
     assert.equal(primaryStatus.spentUsd, 0.75);
     assert.equal(untied.spentUsd, 0.0625);
-    assert.equal(untied.planUsd, 0.2);
+    assert.equal(untied.planUsd, 0.7);
     await startFresh(hunter);
-    assert.equal((await view()).status[hunter.id].spentUsd, 0.75);
+    assert.equal((await view()).status[hunter.id].spentUsd, 0.78125);
+    if (zoneBefore)
+      await pool.query('UPDATE preferences SET time_zone=$2 WHERE owner_id=$1', [
+        ownerId,
+        zoneBefore.time_zone,
+      ]);
+    else await pool.query('DELETE FROM preferences WHERE owner_id=$1', [ownerId]);
   });
   await cleanup();
 }

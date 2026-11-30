@@ -13,7 +13,7 @@ export async function readCosts(pool: Pool, ownerId: string) {
     `SELECT CASE WHEN a.id IS NULL AND ct.agent_id IS NOT NULL THEN NULL
                  WHEN ct.turn_id IS NULL THEN NULL
                  ELSE COALESCE(a.id::text,'primary') END AS agent_id,
-       COALESCE(sum(m.cost_usd),0)::float8 AS spent,
+       COALESCE(sum(m.cost_usd) FILTER (WHERE extract(day FROM m.created_at AT TIME ZONE ${zone})<=extract(day FROM now() AT TIME ZONE ${zone})),0)::float8 AS spent,
        COALESCE(sum(CASE WHEN m.cost_usd IS NULL AND (m.details->>'estimateUsd')::float8>0
          THEN (m.details->>'estimateUsd')::float8 END),0)::float8 AS plan
      FROM model_usage m

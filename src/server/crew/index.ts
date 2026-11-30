@@ -22,7 +22,7 @@ export async function registerCrew(
   const identifier = (request: { params: unknown }) => (request.params as { id: string }).id;
   app.get('/api/crew', async () => store.list());
   app.post('/api/crew/seen', async (request) =>
-    markSeen(options.pool, options.ownerId, seenSchema.parse(request.body ?? {}).targetId),
+    markSeen(options.pool, options.ownerId, seenSchema.parse(request.body ?? {})),
   );
   app.get('/api/crew/templates', async () => store.listTemplates());
   app.get('/api/crew/options', async () => store.options());
