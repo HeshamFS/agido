@@ -55,7 +55,14 @@ import { BrowserHandoff } from './browser-handoff';
 import { MessageAttachments } from './attachment-card';
 import { AudioPlayer } from './audio-player';
 import { AnswerChoices, ChoiceAnswer, type AnswerChoicesProps } from './answer-choices';
-import { ApprovalCard, ApprovalChoiceCard, ApprovalFields, CodeRequestCard } from './action-card';
+import {
+  ApprovalCard,
+  ApprovalChoiceCard,
+  ApprovalFields,
+  CodeRequestCard,
+  ProjectedApprovalCard,
+} from './action-card';
+import { AgentChatLink, CrewAvatar } from './crew/crew-card';
 import { MessageLinkTooltip } from './message-link-tooltip';
 import { Tooltip } from './tooltip';
 import type { ImagePreview } from './attachment-images';
@@ -320,6 +327,7 @@ export interface MessageWork {
   done?: boolean;
   live?: Activity;
   onOpen?(): void;
+  chat?: string;
 }
 
 export function WorkLabel({ work, mark = true }: { work: MessageWork; mark?: boolean }) {
@@ -336,6 +344,11 @@ export function WorkLabel({ work, mark = true }: { work: MessageWork; mark?: boo
         <span className="message-work-step">
           <LiveLine item={work.live} history={false} />
         </span>
+      )}
+      {work.chat && (
+        <AgentChatLink agentId={work.chat} className="message-work-open">
+          Open chat
+        </AgentChatLink>
       )}
     </>
   );
@@ -449,6 +462,8 @@ export function MessageBubble({
   const canCopy = Boolean(
     visibleText.trim() || presentationSchema.safeParse(message.presentation).success,
   );
+  const speaker = message.role === 'assistant' && message.projected ? message.agent : undefined;
+  const projectedApproval = speaker && message.approval?.state === 'pending' ? speaker : undefined;
   const visibleReply =
     message.replyTo && !(message.role === 'assistant' && message.replyTo.role === 'assistant')
       ? message.replyTo
@@ -928,13 +943,21 @@ export function MessageBubble({
     <article
       ref={articleElement}
       className={`message message-${message.role}${grouped ? ' message-grouped' : ''}${arriving ? ' message-arriving' : ''}${panel ? ' message-panel-open' : ''}`}
-      aria-label={streaming ? 'Nod is responding' : message.role === 'user' ? 'You' : 'Nod'}
+      aria-label={
+        streaming ? 'Nod is responding' : message.role === 'user' ? 'You' : (speaker?.name ?? 'Nod')
+      }
       data-message-id={streaming ? undefined : message.id}
       onMouseUp={selectQuote}
       onKeyUp={selectQuote}
       tabIndex={-1}
     >
       <div className="message-content">
+        {speaker && (
+          <div className="message-agent">
+            <CrewAvatar agent={speaker} />
+            <span className="message-agent-name">{speaker.name}</span>
+          </div>
+        )}
         {work && <WorkLabel work={work} />}
         {run && <ScheduleRunTrack run={run} />}
         <div className="message-row" hidden={run?.outcome === 'failed' || !hasBubbleContent}>
@@ -1005,7 +1028,11 @@ export function MessageBubble({
               {message.role === 'user' && message.attachments.length > 0 && (
                 <MessageAttachments attachments={message.attachments} />
               )}
-              {card === 'approval' ? (
+              {card === 'approval' && projectedApproval ? (
+                <ProjectedApprovalCard approval={message.approval!} agent={projectedApproval}>
+                  {cardTitle}
+                </ProjectedApprovalCard>
+              ) : card === 'approval' ? (
                 <ApprovalChoiceCard
                   approval={message.approval!}
                   disabled={answersDisabled}
@@ -1214,15 +1241,30 @@ export function MessageBubble({
               <MessagePresentation value={message.presentation} messageId={message.id} />
             </CardPickContext.Provider>
           )}
-        {message.role === 'assistant' && !streaming && message.approval?.fields && (
-          <ApprovalCard approval={message.approval} disabled={answersDisabled} onAnswer={onApprove}>
-            <ApprovalFields
-              fields={message.approval.fields}
-              body={message.approval.body}
-              bodyCut={message.approval.bodyCut}
-            />
-          </ApprovalCard>
-        )}
+        {message.role === 'assistant' &&
+          !streaming &&
+          message.approval?.fields &&
+          (projectedApproval ? (
+            <ProjectedApprovalCard approval={message.approval} agent={projectedApproval}>
+              <ApprovalFields
+                fields={message.approval.fields}
+                body={message.approval.body}
+                bodyCut={message.approval.bodyCut}
+              />
+            </ProjectedApprovalCard>
+          ) : (
+            <ApprovalCard
+              approval={message.approval}
+              disabled={answersDisabled}
+              onAnswer={onApprove}
+            >
+              <ApprovalFields
+                fields={message.approval.fields}
+                body={message.approval.body}
+                bodyCut={message.approval.bodyCut}
+              />
+            </ApprovalCard>
+          ))}
         {message.role === 'assistant' && !streaming && codeRequest && <CodeRequestCard />}
         {quote &&
           onReply &&

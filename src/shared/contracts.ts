@@ -1,6 +1,8 @@
+// Modified by Hesham Salama: see MODIFICATIONS.md
 import type { Presentation } from './presentation';
 import type { TaskSuggestions } from './onboarding';
 import type { TrustBecause } from './trust';
+import type { Accent } from './crew/contract';
 import type { AnswerChoices } from './answer-choices';
 import type { ModelIssue, ModelSelection, WorkKind } from './models';
 export type TurnStatus = 'queued' | 'running' | 'succeeded' | 'waiting' | 'failed' | 'cancelled';
@@ -49,6 +51,13 @@ export interface Message {
   cardChoice?: true;
   retryable?: boolean;
   work?: { kind: 'task' | 'schedule'; id: string; title: string; turnId?: string };
+  agent?: MessageAgent;
+  projected?: true;
+}
+export interface MessageAgent {
+  id: string;
+  name: string;
+  accent: Accent;
 }
 export type ApprovalState = 'pending' | 'working' | 'done' | 'declined' | 'expired' | 'uncertain';
 export interface MessageApproval {
@@ -303,6 +312,7 @@ export interface Task {
   model?: ModelSelection | null;
   work?: WorkKind;
   scheduleModel?: ModelSelection;
+  agent?: MessageAgent;
 }
 export interface TaskDetail {
   task: Task;

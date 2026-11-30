@@ -23,6 +23,7 @@ import type {
   Message,
   MessageHistoryPage,
   SubmitMessageResponse,
+  Task,
 } from '../../shared/contracts';
 import type { SuggestedTask, TaskSuggestions } from '../../shared/onboarding';
 import type { TrustView } from '../../shared/trust';
@@ -91,6 +92,17 @@ function verificationFailure(
     return 'The result could not be confirmed. Check the payment before trying again.';
   return 'The security code could not be confirmed. Check the payment request and try again.';
 }
+const delegatedStates: Record<Task['status'], string> = {
+  queued: 'queued',
+  working: 'running',
+  needs_you: 'needs you',
+  waiting: 'waiting',
+  scheduled: 'scheduled',
+  failed: 'failed',
+  done: 'done',
+  cancelled: 'stopped',
+};
+
 function scrollBehavior(): ScrollBehavior {
   return window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth';
 }
@@ -838,9 +850,22 @@ export function Chat({
     message.approval && message.work?.kind === 'task'
       ? state.tasks?.find((task) => task.id === message.work!.id)
       : undefined;
+  const delegationOf = (message: Message): MessageWork | undefined => {
+    const task = startedTask(message);
+    if (!task?.agent || task.agent.id === agent?.id) return undefined;
+    const item = live.find((entry) => entry.taskId === task.id);
+    return {
+      title: `Delegated to ${task.agent.name}: ${task.title}, ${delegatedStates[task.status]}`,
+      status:
+        task.status === 'needs_you' ? 'needs_you' : task.status === 'working' ? 'working' : 'idle',
+      ...(task.status === 'done' ? { done: true } : {}),
+      live: item,
+      chat: task.agent.id,
+    };
+  };
   const chipOf = (message: Message) => {
     const task = startedTask(message);
-    if (!task) return undefined;
+    if (!task || delegationOf(message)) return undefined;
     const answer = allMessages.findLast(
       (item) => item.role === 'assistant' && item.replyToMessageId === message.id,
     );
@@ -2466,7 +2491,7 @@ export function Chat({
                   ) : (
                     <MessageBubble
                       message={message}
-                      work={startedTask(message) ? undefined : workOf(message)}
+                      work={startedTask(message) ? delegationOf(message) : workOf(message)}
                       task={chipOf(message)}
                       onStopTask={
                         approvalTask(message)

@@ -1,7 +1,9 @@
+// Modified by Hesham Salama: see MODIFICATIONS.md
 import { Fragment, useEffect, useId, useRef, useState, type ReactNode } from 'react';
-import type { ApprovalState, MessageApproval } from '../../shared/contracts';
+import type { ApprovalState, MessageAgent, MessageApproval } from '../../shared/contracts';
 import { errorMessage } from '../lib/api';
 import { ChoiceBadge, ChoiceCopy } from './answer-choices';
+import { AgentChatLink } from './crew/crew-card';
 import { AlertCircle, ArrowDown, Check, LoaderCircle, X } from './icons';
 import { ServiceLogo } from './service-logo';
 import { Button } from './ui';
@@ -344,6 +346,34 @@ export function ApprovalCard({ approval, disabled = false, onAnswer, children }:
           {approval.failure}
         </p>
       )}
+    </ActionCard>
+  );
+}
+
+export function ProjectedApprovalCard({
+  approval,
+  agent,
+  children,
+}: {
+  approval: MessageApproval;
+  agent: MessageAgent;
+  children: ReactNode;
+}) {
+  return (
+    <ActionCard
+      label={approval.app ? `${approval.app}: ${approval.title}` : approval.title}
+      title={approval.title}
+      logo={approval.slug ? <ServiceLogo slug={approval.slug} size={20} /> : undefined}
+      footer={
+        <div className="action-card-footer projected-approval">
+          <p className="projected-approval-note">{agent.name} needs your approval</p>
+          <AgentChatLink agentId={agent.id} className="projected-approval-link">
+            Open chat
+          </AgentChatLink>
+        </div>
+      }
+    >
+      {children}
     </ActionCard>
   );
 }
