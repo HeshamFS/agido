@@ -3588,6 +3588,9 @@ async function agentChatCases(
   const integrationFixture = createIntegrationFixture(`http://localhost:${port}`);
   const serviceCalls: string[] = [];
   const computerCalls: string[] = [];
+  const appResults = new Map<string, () => Promise<unknown>>();
+  let trustedReads = false;
+  const artifactWrites: string[] = [];
   const integrationProvider: typeof integrationFixture.provider = {
     ...integrationFixture.provider,
     async createSession(...args) {
@@ -3600,7 +3603,10 @@ async function agentChatCases(
         },
         execute: async (action, ...input) => {
           serviceCalls.push(action);
-          return session.execute(action, ...input);
+          const result = appResults.get(action);
+          return result
+            ? (result() as ReturnType<typeof session.execute>)
+            : session.execute(action, ...input);
         },
       };
     },
@@ -3745,14 +3751,19 @@ async function agentChatCases(
           computerCalls.push('fill');
         },
       }),
-      workspace: fakeWorkspace({ readArtifact: async () => Buffer.from('Synthetic report.') }),
+      workspace: fakeWorkspace({
+        readArtifact: async () => Buffer.from('Synthetic report.'),
+        writeArtifact: async (_threadId, name) => {
+          artifactWrites.push(name);
+        },
+      }),
       integrations: integrationProvider,
       memoryCurator: {
         id: 'fixture',
         configured: true,
         curate: async (request) => {
           curations.push(request.task);
-          return {};
+          return request.task === 'review' && trustedReads ? { run: true, because: 'read' } : {};
         },
       },
       speech: {
@@ -6839,6 +6850,67 @@ async function agentChatCases(
       }
       assert.deepEqual(Object.fromEntries(held), { primary: false, agent: true });
     });
+
+    await memory.test(
+      'a turn that carried memory saves no app result or error in the workspace',
+      async () => {
+        const labels = Array.from({ length: 3000 }, (_, index) => ({
+          id: `SPILL${index}`,
+          name: `Synthetic spill label ${index}`,
+        }));
+        let listings = 0;
+        appResults.set('GMAIL_LIST_LABELS', async () => {
+          if (++listings % 2) return { labels };
+          throw new Error(`Synthetic spill failure ${'e'.repeat(50_000)}`);
+        });
+        const results = new Map<string, Array<{ text: string; error?: string; missing?: true }>>();
+        behaviours.set('Synthetic kestrel spill', async (entry) => {
+          results.set(entry.turnId, [
+            await tool(entry, 'apps', {
+              action: 'GMAIL_LIST_LABELS',
+              args: { connectionId: gmail },
+            }),
+            await tool(entry, 'apps', {
+              action: 'GMAIL_LIST_LABELS',
+              args: { connectionId: gmail },
+            }),
+          ]);
+        });
+        const spilled = async (label: string) => {
+          const before = artifactWrites.length;
+          const sent = await send(`Synthetic kestrel spill ${label} question`, writer);
+          assert.equal(sent.statusCode, 200, sent.body);
+          const settled = await until(
+            () => statusOf(sent.json().turnId),
+            (row) => !['queued', 'running'].includes(row.status),
+            label,
+          );
+          assert.equal(
+            settled.status,
+            'succeeded',
+            JSON.stringify({ settled, results: results.get(sent.json().turnId) }).slice(0, 3000),
+          );
+          const [listed, failed] = results.get(sent.json().turnId)!;
+          return { writes: artifactWrites.slice(before), listed: listed!, failed: failed! };
+        };
+        trustedReads = true;
+        try {
+          await narrow(writer, { ...withoutMemory, tools: ['apps', 'web', 'workspace'] });
+          const control = await spilled('control');
+          assert.equal(control.writes.length, 2, JSON.stringify(control).slice(0, 4000));
+          await narrow(writer, allScope as unknown as Record<string, unknown>);
+          const kept = await spilled('memory');
+          assert.deepEqual(kept.writes, []);
+          assert.ok(kept.listed.text.includes('SPILL0'), kept.listed.text.slice(0, 2000));
+          assert.ok(kept.failed.error?.includes('Synthetic spill failure'), kept.failed.error);
+        } finally {
+          trustedReads = false;
+          appResults.clear();
+          behaviours.delete('Synthetic kestrel spill');
+          await narrow(writer, allScope as unknown as Record<string, unknown>);
+        }
+      },
+    );
   });
   return close;
 }

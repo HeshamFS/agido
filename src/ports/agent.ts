@@ -411,6 +411,7 @@ export interface AgentSession {
   readsImages?: boolean;
   readsAudio?: boolean;
   compactContext?: boolean;
+  carriesMemory?(): boolean;
   prompt(
     text: string,
     images: AgentImage[],

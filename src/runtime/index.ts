@@ -401,6 +401,9 @@ export function createAgentRuntime(dependencies: {
       } catch {}
     };
     const children = new Set<AgentSession>();
+    let memoryCarried = false;
+    const carried = () =>
+      (memoryCarried ||= [session, ...children].some((open) => open?.carriesMemory?.() === true));
     const abortSession = () => {
       for (const child of [session, ...children])
         void Promise.resolve()
@@ -567,7 +570,8 @@ export function createAgentRuntime(dependencies: {
 
     const spill = async (text: string) => {
       if (text.length <= inlineChars) return text;
-      if (dependencies.workspace.available?.() === false) return text.slice(0, inlineChars);
+      if (dependencies.workspace.available?.() === false || carried())
+        return text.slice(0, inlineChars);
       const name = `${randomUUID()}-error.txt`;
       try {
         await dependencies.workspace.writeArtifact(threadId, name, Buffer.from(text), signal);
@@ -1149,7 +1153,7 @@ export function createAgentRuntime(dependencies: {
                     await gate?.(asks, read);
                   }
                 : gate,
-              nestedCalls.getStore(),
+              nestedCalls.getStore() || carried(),
             );
           },
           manage: async (action: string, args: Record<string, unknown>) => {
@@ -1298,7 +1302,7 @@ export function createAgentRuntime(dependencies: {
             automatic: Boolean(context.automatic),
             ephemeral: true,
             requestStarted: helperStarted,
-            memory: carriesMemory(helperContext),
+            memory: (memoryCarried ||= carriesMemory(helperContext)) || carried(),
             systemPrompt: childSystem(false),
             ownerContext: ownerContext(helperContext),
             compactInstructions: {
@@ -1397,6 +1401,7 @@ export function createAgentRuntime(dependencies: {
         } finally {
           helperAdmission.release();
           clearTimeout(childTimer);
+          carried();
           if (child) children.delete(child);
           await Promise.resolve()
             .then(() => child?.dispose())
@@ -1532,7 +1537,7 @@ export function createAgentRuntime(dependencies: {
         ...(context.proactivity ? { restricted: true } : {}),
         newRequest: !context.resumed,
         requestStarted,
-        memory: carriesMemory(context),
+        memory: (memoryCarried ||= carriesMemory(context)),
         ...(memoryAdmission.allowed ? {} : { withoutMemory: true }),
         ...(context.scheduleCache ? { scheduleCache: context.scheduleCache } : {}),
         ...(sessionId === threadId && !context.proactivity && dependencies.keepWarm

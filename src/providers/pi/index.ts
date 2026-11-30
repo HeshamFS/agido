@@ -1532,6 +1532,7 @@ export function createPiAgent(options: {
         readsImages: model.input.includes('image'),
         readsAudio: readsNativeAudio(model) && Boolean(input.readAudio),
         compactContext: budget.compact,
+        carriesMemory: () => carried,
         async prompt(text, images, audio, stablePrefixes) {
           cached.stable = stablePrefixes;
           const owner = input.ownerContext;
