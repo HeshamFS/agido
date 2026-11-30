@@ -61,13 +61,6 @@ export async function ensureCrewSchema(pool: Pool) {
       turn_id uuid NOT NULL,
       at timestamptz NOT NULL DEFAULT now()
     );
-    DO $$ BEGIN
-      IF to_regclass('tasks') IS NOT NULL THEN
-        UPDATE tasks t SET turn_id=q.turn_id FROM crew_quiesced_tasks q
-        WHERE t.owner_id=q.owner_id AND t.id=q.task_id AND t.turn_id IS NULL
-          AND EXISTS (SELECT 1 FROM turns u WHERE u.owner_id=q.owner_id AND u.id=q.turn_id);
-      END IF;
-    END $$;
   `);
 }
 
@@ -90,6 +83,16 @@ export async function activateCrew(client: PoolClient, ownerId: string) {
 
 export async function initializeCrew(pool: Pool, ownerId: string) {
   const counts = await transaction(async (client) => {
+    const tasks = await client.query<{ present: boolean }>(
+      "SELECT to_regclass('tasks') IS NOT NULL AS present",
+    );
+    if (tasks.rows[0]?.present)
+      await client.query(
+        `UPDATE tasks t SET turn_id=q.turn_id FROM crew_quiesced_tasks q
+         WHERE q.owner_id=$1 AND t.owner_id=q.owner_id AND t.id=q.task_id AND t.turn_id IS NULL
+           AND EXISTS (SELECT 1 FROM turns u WHERE u.owner_id=q.owner_id AND u.id=q.turn_id)`,
+        [ownerId],
+      );
     const agents = await client.query('SELECT 1 FROM crew_agents WHERE owner_id=$1 LIMIT 1', [
       ownerId,
     ]);

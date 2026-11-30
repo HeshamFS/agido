@@ -4663,6 +4663,33 @@ async function agentChatCases(
       [task.task.id],
     );
     const bound = (await taskOf(task.child.session_id)).turn_id;
+    const neighbour = `crew-neighbour-${randomUUID()}`;
+    const [neighbourThread, neighbourTurn, neighbourTask] = [
+      randomUUID(),
+      randomUUID(),
+      randomUUID(),
+    ];
+    await pool.query('INSERT INTO threads(id,owner_id) VALUES($1,$2)', [
+      neighbourThread,
+      neighbour,
+    ]);
+    await pool.query(
+      `INSERT INTO turns(id,owner_id,thread_id,session_id,source,prompt,status)
+       VALUES($1,$2,$3,$4,'task','Synthetic neighbour task','succeeded')`,
+      [neighbourTurn, neighbour, neighbourThread, neighbourTask],
+    );
+    await pool.query(
+      `INSERT INTO crew_turns(turn_id,owner_id,agent_id,place,conversation_id) VALUES($1,$2,$3,'task',$4)`,
+      [neighbourTurn, neighbour, randomUUID(), neighbourThread],
+    );
+    await pool.query(
+      `INSERT INTO tasks(id,owner_id,turn_id,session_id,title,done_when,now_text,state)
+       VALUES($1,$2,$3,$1,'Synthetic neighbour task','Done','Working','done')`,
+      [neighbourTask, neighbour, neighbourTurn],
+    );
+    const neighbourLink = async () =>
+      (await pool.query('SELECT turn_id FROM tasks WHERE id=$1', [neighbourTask])).rows[0]
+        .turn_id as string | null;
     const client = await pool.connect();
     try {
       await client.query(quiesce);
@@ -4680,9 +4707,20 @@ async function agentChatCases(
     await wakeDue();
     await delay(200);
     assert.equal(await queuedIn(task.child.session_id), 0);
-    const { ensureCrewSchema } = await import('../src/server/crew/schema.ts');
+    assert.equal(await neighbourLink(), null);
+    const { ensureCrewSchema, initializeCrew } = await import('../src/server/crew/schema.ts');
     await ensureCrewSchema(pool);
+    assert.equal((await taskOf(task.child.session_id)).turn_id, null);
+    await initializeCrew(pool, ownerId);
     assert.equal((await taskOf(task.child.session_id)).turn_id, bound);
+    assert.equal(await neighbourLink(), null);
+    await initializeCrew(pool, neighbour);
+    assert.equal(await neighbourLink(), neighbourTurn);
+    await pool.query('DELETE FROM crew_quiesced_tasks WHERE owner_id=$1', [neighbour]);
+    await pool.query('DELETE FROM tasks WHERE owner_id=$1', [neighbour]);
+    await pool.query('DELETE FROM crew_turns WHERE owner_id=$1', [neighbour]);
+    await pool.query('DELETE FROM turns WHERE owner_id=$1', [neighbour]);
+    await pool.query('DELETE FROM threads WHERE owner_id=$1', [neighbour]);
   });
 
   for (const slug of ['gmail', 'googlecalendar']) {
