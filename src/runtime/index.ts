@@ -1537,7 +1537,13 @@ export function createAgentRuntime(dependencies: {
         Object.assign(
           context,
           noMemory(),
-          memoryAdmission.contextRestart ? { contextRestart: memoryAdmission.contextRestart } : {},
+          memoryAdmission.contextRestart
+            ? {
+                contextRestart: [context.contextRestart, memoryAdmission.contextRestart]
+                  .filter(Boolean)
+                  .join(' '),
+              }
+            : {},
         );
         compactInstructions.ownerContext = compactOwnerContext(context);
       }

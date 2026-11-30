@@ -728,6 +728,13 @@ test('a turn without Memory never resumes a shared session that carried memory',
   assert.equal(script.length, 0);
   const helped = await turn('Synthetic member turn after a helper', 'denied');
   assert.ok(!helped.includes('delegating member turn'), helped);
+  const restarted = await turn('Synthetic restarted member turn', 'denied', 'chat-restart:fixture');
+  assert.ok(!restarted.includes('turn after a helper'), restarted);
+  assert.ok(
+    (await turn('Synthetic member turn after restart', 'denied', 'chat-restart:fixture')).includes(
+      'restarted member turn',
+    ),
+  );
 });
 
 test('only an admission that holds a changeable scope has a send deadline', async (t) => {
