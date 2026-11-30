@@ -10,7 +10,7 @@ export interface AgentReactionInput {
   messageId: string;
   reaction: MessageReaction | null;
   signal?: AbortSignal;
-  fenceToken?: number;
+  fenceToken: number | undefined;
 }
 
 export function createAgentReactionService(dependencies: {
@@ -37,7 +37,7 @@ export function createAgentReactionService(dependencies: {
           ? await client.query(
               `SELECT u.channel,u.source FROM turns u
                WHERE u.id=$1 AND u.owner_id=$2 AND u.thread_id=$3 AND u.status='running'
-                 AND (u.lease_expires_at IS NULL OR u.lease_expires_at>now())
+                 AND (u.lease_expires_at IS NULL OR u.lease_expires_at>clock_timestamp())
                  AND ($4::integer IS NULL OR u.fence_token=$4)
                FOR NO KEY UPDATE`,
               [input.turnId, dependencies.ownerId, thread.id, input.fenceToken ?? null],

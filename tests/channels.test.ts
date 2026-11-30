@@ -5246,7 +5246,13 @@ test(
         'running',
       );
       const react = (reaction: string | null) =>
-        reactions.react({ threadId, turnId: reactionTurn, messageId: ownerMessage, reaction });
+        reactions.react({
+          threadId,
+          turnId: reactionTurn,
+          messageId: ownerMessage,
+          reaction,
+          fenceToken: undefined,
+        });
       const storedReaction = async () =>
         (
           await pool.query(
@@ -5283,6 +5289,7 @@ test(
           turnId: reactionTurn,
           messageId: nextMessage,
           reaction: '👍',
+          fenceToken: undefined,
         }),
         { status: 'updated' },
       );
