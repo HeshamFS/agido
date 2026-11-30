@@ -30,8 +30,9 @@ const changed = (gate: Gate, waitMs?: number) =>
     });
   });
 
-const notify = (gate: Gate) => {
+const notify = (key: string, gate: Gate) => {
   for (const wake of gate.changed.splice(0)) wake();
+  if (!gate.readers && !gate.writers && !gate.writing && !gate.changed.length) gates.delete(key);
 };
 
 export async function sharedScope<T>(key: string, run: () => Promise<T>): Promise<T> {
@@ -44,7 +45,7 @@ export async function sharedScope<T>(key: string, run: () => Promise<T>): Promis
     return await holding.run(new Set([...(held ?? []), key]), run);
   } finally {
     gate.readers--;
-    notify(gate);
+    notify(key, gate);
   }
 }
 
@@ -70,6 +71,6 @@ export async function exclusiveScope<T>(
     }
   } finally {
     gate.writers--;
-    notify(gate);
+    notify(key, gate);
   }
 }

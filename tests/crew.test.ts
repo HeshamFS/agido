@@ -13,7 +13,7 @@ import type {
   RuntimeContext,
 } from '../src/ports/agent.ts';
 import { get, type IncomingMessage } from 'node:http';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createAgentRuntime } from '../src/runtime/index.ts';
 import { createSkillLibrary } from '../src/providers/pi/skills.ts';
 import { coreSkills } from '../src/runtime/prompt.ts';
@@ -544,11 +544,12 @@ test(
           .replace('  await ensureCrewSchema(pool);\n', '')
           .replace(
             "from 'pg'",
-            `from '${createRequire(join(process.cwd(), 'package.json')).resolve('pg')}'`,
+            `from '${pathToFileURL(createRequire(join(process.cwd(), 'package.json')).resolve('pg')).href}'`,
           )
           .replaceAll(
             /from '\.\/([^']+)'/g,
-            `from '${process.cwd().replaceAll('\\', '/')}/src/server/$1'`,
+            (_match, name) =>
+              `from '${pathToFileURL(join(process.cwd(), 'src', 'server', name)).href}'`,
           );
         assert.doesNotMatch(source, /ensureCrewSchema|crew\//);
         const script = join(root, 'baseline-db.mts');

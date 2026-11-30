@@ -108,6 +108,8 @@ function translate(error: unknown, name: string): never {
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+export const isAgentId = (id: string) => uuid.test(id);
+
 export function createCrewStore(pool: Pool, ownerId: string, readers: CrewReaders) {
   async function options(): Promise<CrewOptionsResponse> {
     const [apps, mcp, skills] = await Promise.all([
