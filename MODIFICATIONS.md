@@ -75,6 +75,8 @@ This repository is a modified version of [Nod](https://github.com/n8n-io/nod) by
 - `src/server/thread.ts`: when a cancellation decides which waiting requests to withdraw, a later turn of another group member no longer counts as superseding.
 - `src/server/card-interactions.ts`: in a group, a new message closes and a finished turn fulfills only the cards of its own member.
 - `src/server/thread.ts`: a retried message ID counts as a retry only when the stored message is visible in the requested conversation; a finished turn fulfills only its own member's group cards; cancelling listed turns clears a browser only for a turn that was running or waiting and while no other turn in that session is still running or waiting.
+- `src/runtime/tools.ts`: a `select`, `check` or `uncheck` step, and a click on a checkbox, radio or switch, always goes through the trust check, also on a page with no known form submit (upstream n8n-io/nod#1708 skips it).
+- `tests/agent-guard.test.ts`: the browser trust-check cases expect a check for `select`, `check`, `uncheck` and a switch click on a page with no known form submit.
 - `src/server/app.ts`: Dismiss of a question or card takes the chat it was sent from, refuses a message or card outside that conversation and a dismiss from an archived agent's or group's chat, in a group cancels and expires the approvals of only the asking member's work, and clears a stopped browser through the thread's stopped-browser cleanup.
 - `src/server/thread.ts`: a cancellation of listed turns can also keep the withdraw to the asking turns (`withdrawWholeRequest: false`).
 - `src/server/schedules.ts`: the paused-model skip that reports once per outage checks the run's agent model.

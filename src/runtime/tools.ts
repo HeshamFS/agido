@@ -913,9 +913,6 @@ function pageKey(url: string) {
 const inputRoles = new Set([
   'link',
   'tab',
-  'switch',
-  'checkbox',
-  'radio',
   'textbox',
   'searchbox',
   'combobox',
@@ -1215,7 +1212,7 @@ export function nodTools(
       inputRoles.has(control.role) &&
       (!page.submits || (control.role === 'link' && page.submits === 'unknown')) &&
       !page.dialog &&
-      ['click', 'press', 'select', 'check', 'uncheck'].includes(step.action) &&
+      ['click', 'press'].includes(step.action) &&
       !(step.action === 'press' && isEnterKey(step.key))
     )
       return {

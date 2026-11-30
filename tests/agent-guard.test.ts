@@ -1,3 +1,4 @@
+// Modified by Hesham Salama: see MODIFICATIONS.md
 import assert from 'node:assert/strict';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
@@ -2550,8 +2551,28 @@ test('browser checks retain successful named checkbox choices only on their page
   );
   assert.deepEqual(
     seen.map(({ selector }) => selector),
-    ['@blocked', '@ambiguous', '@save', '@other-save'],
+    [
+      '@qty',
+      '@shipping',
+      '@skip',
+      '@old',
+      '@failed',
+      '@blocked',
+      '@ambiguous',
+      '@save',
+      '@other-save',
+    ],
   );
+  assert.deepEqual(seen.find(({ selector }) => selector === '@shipping')?.typed, [
+    'Synthetic query',
+    '7',
+  ]);
+  assert.deepEqual(seen.find(({ selector }) => selector === '@old')?.typed, [
+    'Synthetic query',
+    '7',
+    'Checked: Standard shipping',
+    'Checked: Skip delivery',
+  ]);
   assert.deepEqual(seen.find(({ selector }) => selector === '@save')?.typed, [
     'Synthetic query',
     '7',
@@ -2800,7 +2821,7 @@ test('browser_run executes multi-step scripts with isolation, Trust checks, diff
   assert.equal(acted[2]?.observe, false);
   assert.ok(!acted.some((item) => item.target === '#after-broken'));
   assert.ok(!acted.some((item) => item.target === '#after-approve'));
-  assert.deepEqual(checked, ['#broken', '#refused', '#approve']);
+  assert.deepEqual(checked, ['#broken', '#switch-toggle', '#refused', '#approve']);
   assert.match(outputs[0]!, /Synthetic title/);
   assert.match(outputs[0]!, /https:\/\/example\.com\/results/);
   assert.match(outputs[1]!, /Line A\nLine B\nLine C/);
