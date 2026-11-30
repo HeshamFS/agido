@@ -9970,7 +9970,8 @@ async function noteCases(
         await pool.query('DROP FUNCTION IF EXISTS crew_test_defer_note()');
       };
     };
-    const queueNote = async (to: string, text: string, from = writer) => {
+    const courier = await create({ name: 'Courier', role: 'Synthetic sender' });
+    const queueNote = async (to: string, text: string, from = courier) => {
       let sent: Result | undefined;
       behaviours.set(text, async (entry) => {
         if (entry.place !== 'note') sent = await tool(entry, 'crew', note(to, text));
@@ -10201,53 +10202,56 @@ async function noteCases(
       const turn = await ask(marker, writer);
       await running(turn);
       const crew = contexts.get(turn)!.crew!;
-      const blocker = await pool.connect();
-      let sending: Promise<{ error?: string } | { result: unknown }> | undefined;
       try {
-        await blocker.query('BEGIN');
-        await lockKey(blocker, `thread:${ownerId}`);
-        sending = outcome(() =>
-          crew({ action: 'message', to: 'Job Hunter', text: 'Synthetic note after expiry' }),
-        );
-        await until(
-          async () =>
-            (
-              await pool.query(
-                `SELECT count(*)::int AS n FROM pg_stat_activity
+        const blocker = await pool.connect();
+        let sending: Promise<{ error?: string } | { result: unknown }> | undefined;
+        try {
+          await blocker.query('BEGIN');
+          await lockKey(blocker, `thread:${ownerId}`);
+          sending = outcome(() =>
+            crew({ action: 'message', to: 'Job Hunter', text: 'Synthetic note after expiry' }),
+          );
+          await until(
+            async () =>
+              (
+                await pool.query(
+                  `SELECT count(*)::int AS n FROM pg_stat_activity
                  WHERE datname=current_database() AND wait_event_type='Lock' AND query ILIKE '%nod_locks%'`,
-              )
-            ).rows[0].n as number,
-          (waiting) => waiting >= 1,
-          'the sender waiting on the thread',
-        );
+                )
+              ).rows[0].n as number,
+            (waiting) => waiting >= 1,
+            'the sender waiting on the thread',
+          );
+          await pool.query(
+            "UPDATE turns SET lease_expires_at=clock_timestamp()+interval '200 milliseconds' WHERE id=$1",
+            [turn],
+          );
+          await delay(600);
+          await blocker.query('COMMIT');
+        } catch (error) {
+          await blocker.query('ROLLBACK');
+          throw error;
+        } finally {
+          blocker.release();
+        }
+        assert.ok((await sending!) && 'error' in (await sending!), JSON.stringify(await sending));
+        assert.equal((await noteTurns('Synthetic note after expiry')).length, 0);
         await pool.query(
-          "UPDATE turns SET lease_expires_at=clock_timestamp()+interval '200 milliseconds' WHERE id=$1",
+          "UPDATE turns SET lease_expires_at=now()+interval '1 minute',fence_token=fence_token+1 WHERE id=$1",
           [turn],
         );
-        await delay(600);
-        await blocker.query('COMMIT');
-      } catch (error) {
-        await blocker.query('ROLLBACK');
-        throw error;
+        const stale = await outcome(() =>
+          crew({ action: 'message', to: 'Job Hunter', text: 'Synthetic note from a stale claim' }),
+        );
+        assert.ok('error' in stale, JSON.stringify(stale));
+        assert.equal((await noteTurns('Synthetic note from a stale claim')).length, 0);
       } finally {
-        blocker.release();
+        go.resolve();
+        await pool.query(
+          "UPDATE turns SET status='cancelled',lease_expires_at=NULL,finished_at=now() WHERE id=$1 AND status='running'",
+          [turn],
+        );
       }
-      assert.ok((await sending!) && 'error' in (await sending!), JSON.stringify(await sending));
-      assert.equal((await noteTurns('Synthetic note after expiry')).length, 0);
-      await pool.query(
-        "UPDATE turns SET lease_expires_at=now()+interval '1 minute',fence_token=fence_token+1 WHERE id=$1",
-        [turn],
-      );
-      const stale = await outcome(() =>
-        crew({ action: 'message', to: 'Job Hunter', text: 'Synthetic note from a stale claim' }),
-      );
-      assert.ok('error' in stale, JSON.stringify(stale));
-      assert.equal((await noteTurns('Synthetic note from a stale claim')).length, 0);
-      go.resolve();
-      await pool.query(
-        "UPDATE turns SET status='cancelled',lease_expires_at=NULL,finished_at=now() WHERE id=$1 AND status='running'",
-        [turn],
-      );
     });
 
     await t.test('Stop, Start fresh and Archive cancel a queued note', async () => {
@@ -10286,7 +10290,7 @@ async function noteCases(
           if (entry.place === 'chat') await tool(entry, 'crew', note('Orchestrator', marker));
           if (entry.place === 'note') await held(entry, () => {});
         });
-        await finished(await ask(marker, writer));
+        await finished(await ask(marker, courier));
         const runningNote = await noteFor(marker);
         await running(runningNote.id);
         const cleared = await send('/clear');
