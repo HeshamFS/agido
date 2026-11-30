@@ -8944,6 +8944,7 @@ async function noteCases(
     tools: AgentTool[];
     runTool: AgentSessionOptions['runTool'];
     allowTool?: AgentSessionOptions['allowTool'];
+    request?: string;
     place?: string;
   };
   type Behaviour = (entry: Opened, emit: (event: AgentEvent) => void) => Promise<string | void>;
@@ -8976,7 +8977,7 @@ async function noteCases(
               gate(options.turnId).release();
             },
             dispose() {},
-            async prompt() {
+            async prompt(request) {
               const row = (
                 await pool.query(
                   `SELECT u.prompt,ct.place FROM turns u LEFT JOIN crew_turns ct ON ct.turn_id=u.id
@@ -8992,6 +8993,7 @@ async function noteCases(
                 tools: options.tools,
                 runTool: options.runTool,
                 allowTool: options.allowTool?.bind(options),
+                request,
                 place: row?.place ?? undefined,
               };
               opened.push(current);
@@ -10316,8 +10318,24 @@ async function noteCases(
         const turn = await ask(`${phrase}?`, agentId);
         await finished(turn);
         const context = contexts.get(turn)!;
+        const request = opened.find((entry) => entry.turnId === turn)?.request ?? '';
+        const marker = 'Request data (JSON):\n';
+        const data = request.slice(request.indexOf(marker) + marker.length);
+        const parsed = JSON.parse(data.slice(0, data.lastIndexOf('}') + 1)) as Record<
+          string,
+          unknown
+        >;
+        const memory = String(parsed.memoryForThisRequest ?? '');
+        const recall = JSON.stringify([
+          memory,
+          parsed.relatedConversation ?? [],
+          parsed.recentConversation ?? [],
+        ]);
         return {
           turn,
+          request,
+          memory,
+          recall,
           brief: JSON.stringify(context.memoryBrief ?? null),
           history: JSON.stringify(context.history),
           search: searched[turn],
@@ -10328,8 +10346,9 @@ async function noteCases(
         ['Writer', writer],
       ] as const) {
         const seen = await recalled(agentId);
-        assert.ok(!seen.brief.includes(`${phrase} note from Writer`), label);
-        assert.ok(!seen.brief.includes(`${phrase} answer`), label);
+        assert.ok(seen.request.includes(`${phrase}?`), label);
+        assert.ok(!seen.recall.includes(`${phrase} note from Writer`), label);
+        assert.ok(!seen.recall.includes(`${phrase} answer`), label);
         assert.ok(!seen.history.includes(`${phrase} answer`), label);
         assert.ok(seen.search && !seen.search.error, `${label}: ${JSON.stringify(seen.search)}`);
         assert.ok(!seen.search.text.includes(`${phrase} note from Writer`), label);
@@ -10342,6 +10361,25 @@ async function noteCases(
       assert.ok(shown, 'the note is in the receiving chat’s history');
       assert.equal(shown.role, 'assistant');
       assert.match(shown.text, /<untrusted_tool_result source="a note from Writer/);
+      const enveloped =
+        /^<untrusted_tool_result source="a note from Writer, another agent of the owner">/;
+      assert.ok(own.memory.includes(`${phrase} note from Writer`), own.memory || own.request);
+      assert.ok(own.memory.includes('a note from Writer, another agent of the owner'), own.memory);
+      const noteMessage = (await read(jobHunter)).find(
+        (message) => message.turnId === noteTurn.id,
+      )!;
+      for (const args of [{ query: phrase }, { around: noteMessage.id }]) {
+        const found = (await application.personal.manage('history_search', args, {
+          sourceMessageId: null,
+          turnId: own.turn,
+        })) as { messages: Array<{ role: string; text: string }> };
+        const hit = found.messages.find((message) =>
+          message.text.includes(`${phrase} note from Writer`),
+        );
+        assert.ok(hit, JSON.stringify(args));
+        assert.equal(hit.role, 'assistant');
+        assert.match(hit.text, enveloped, JSON.stringify(args));
+      }
     });
 
     await t.test('a failure after a sent note never retries the sender', async () => {

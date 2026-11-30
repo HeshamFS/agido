@@ -3,6 +3,7 @@ import { z } from 'zod';
 import type { Pool } from 'pg';
 import { withdrawnSql } from './turn-chain.ts';
 import { noteShownSql } from './crew/bindings.ts';
+import { noteContent, noteOf } from '../shared/crew/notes.ts';
 export function activeThreadSql(alias = 'm') {
   return `${alias}.thread_id=(SELECT th.id FROM threads th WHERE th.owner_id=${alias}.owner_id AND th.archived_at IS NULL)`;
 }
@@ -31,6 +32,13 @@ export interface HistoryMessage {
   shortened: boolean;
   created_at: Date;
   match?: boolean;
+}
+
+function enveloped<T extends { role: string; text: string; presentation?: unknown }>(rows: T[]) {
+  return rows.map(({ presentation, ...row }) => {
+    const note = row.role === 'assistant' ? noteOf(presentation) : undefined;
+    return note ? { ...row, text: noteContent(note.from, row.text) } : row;
+  });
 }
 
 export function createHistorySearch({
@@ -67,11 +75,11 @@ export function createHistorySearch({
            UNION ALL (SELECT m.* FROM messages m,hit WHERE m.id=hit.id)
            UNION ALL (SELECT m.* FROM messages m,hit WHERE m.owner_id=$1 AND m.hidden_at IS NULL AND ${activeThreadSql('m')} AND ${shown('m')} AND (m.created_at,m.id)>(hit.created_at,hit.id) ORDER BY m.created_at,m.id LIMIT 5))
          SELECT id,role,CASE WHEN id=(SELECT id FROM hit) THEN text ELSE left(text,6000) END AS text,
-           id<>(SELECT id FROM hit) AND length(text)>6000 AS shortened,turn_id,created_at FROM nearby ORDER BY created_at,id`,
+           id<>(SELECT id FROM hit) AND length(text)>6000 AS shortened,turn_id,created_at,presentation FROM nearby ORDER BY created_at,id`,
         [ownerId, around],
       );
       if (!rows.length) throw new Error('This history result is unavailable.');
-      return { messages: rows, complete: true, totalMatches: 1, nextCursor: null };
+      return { messages: enveloped(rows), complete: true, totalMatches: 1, nextCursor: null };
     }
     const boundary = before
       ? (
@@ -153,14 +161,15 @@ export function createHistorySearch({
        SELECT s.id,s.role,CASE WHEN length(s.text)<=1200 THEN s.text
          ELSE ts_headline('english',s.text,terms.q,'StartSel="",StopSel="",MaxWords=60,MinWords=20,MaxFragments=3,FragmentDelimiter=" … "') END AS text,
          length(s.text)>1200 AS shortened,s.turn_id,s.created_at,
-         split_part(COALESCE(u.channel,'web'),':',1) AS channel,s.match
+         split_part(COALESCE(u.channel,'web'),':',1) AS channel,s.match,
+         (SELECT x.presentation FROM messages x WHERE x.id=s.id AND x.owner_id=$1) AS presentation
        FROM shown s CROSS JOIN terms LEFT JOIN turns u ON u.id=s.turn_id AND u.owner_id=$1
        WHERE TRUE${kept('s')} ORDER BY s.place,s.n`,
       [ownerId, picked.map((row) => row.id), query ? 1 : 0, query ?? null],
     );
     return {
       turns: turns.rows,
-      messages,
+      messages: enveloped(messages),
       complete: !nextCursor,
       totalMatches: page.rows[0]?.total ?? 0,
       nextCursor,
