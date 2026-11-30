@@ -634,6 +634,17 @@
 .crew-refusal p {
   margin: 0;
   overflow-wrap: anywhere;
+.message-note-from {
+  margin: 0 0 4px;
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+.chat-page .message-note .message-body {
+  --message-background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--card-radius);
 }
 
 .crew-groups {

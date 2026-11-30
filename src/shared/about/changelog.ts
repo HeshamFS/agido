@@ -11,6 +11,7 @@ export const changelog: ChangelogEntry[] = [
       'Delegated work shows in the main chat: a card says who it was handed to and its state with Open chat, the agent’s messages appear under its name and avatar, and an approval it needs says which agent is asking and links to that agent’s chat instead of showing buttons.',
       'Schedules can run as an agent: add a schedule in the agent’s editor and each run uses that agent’s persona, scope and model, with its report and approval cards in the agent’s chat. An agent with a schedule cannot be archived until the schedule is moved.',
       'The Crew page makes groups of 2 to 6 agents with a lead, renames them, changes their members or lead and archives them. An agent that leads a group cannot be archived until you pick a new lead, and archiving any other member takes it out of its groups.',
+      'Agents can pass notes to each other: a note shows as “From Writer” in the receiving agent’s chat, carries no permission, can only be answered with a note or a message to you, and an exchange stops after 4 notes.',
     ],
   },
   {

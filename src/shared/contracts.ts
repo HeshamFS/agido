@@ -3,6 +3,7 @@ import type { Presentation } from './presentation';
 import type { TaskSuggestions } from './onboarding';
 import type { TrustBecause } from './trust';
 import type { Accent } from './crew/contract';
+import type { NotePresentation } from './crew/notes';
 import type { AnswerChoices } from './answer-choices';
 import type { ModelIssue, ModelSelection, WorkKind } from './models';
 export type TurnStatus = 'queued' | 'running' | 'succeeded' | 'waiting' | 'failed' | 'cancelled';
@@ -30,7 +31,7 @@ export interface Message {
   turnId: string | null;
   createdAt: string;
   attachments: Artifact[];
-  presentation?: Presentation;
+  presentation?: Presentation | NotePresentation;
   streamId?: string | null;
   reaction?: MessageReaction | null;
   reactions?: Array<{ actor: 'user' | 'assistant'; reaction: MessageReaction }>;

@@ -76,6 +76,7 @@ import { messagePreview } from './message-preview.ts';
 import { validateRequestText } from './request-text.ts';
 import { createCardInteractions } from './card-interactions.ts';
 import { replyIdSql, replyTargetJoin } from './crew/chats.ts';
+import { notePresentationSchema } from '../shared/crew/notes.ts';
 
 const messageFields = (
   conversation: string,
@@ -224,6 +225,8 @@ function messageView(row: MessageRow): Message {
   } = row;
   const visual =
     message.role === 'assistant' ? presentationSchema.safeParse(presentation) : undefined;
+  const note =
+    message.role === 'assistant' ? notePresentationSchema.safeParse(presentation) : undefined;
   const choices =
     message.role === 'assistant' ? answerChoicesSchema.safeParse(answerChoices) : undefined;
   const answered = choices?.success
@@ -234,6 +237,7 @@ function messageView(row: MessageRow): Message {
     ...(message.role === 'user' && typeof displayText === 'string' ? { displayText } : {}),
     ...(typeof audioCaption === 'string' ? { audioCaption } : {}),
     ...(visual?.success ? { presentation: visual.data } : {}),
+    ...(note?.success ? { presentation: note.data } : {}),
     ...(choices?.success
       ? { answerChoices: choices.data, answerChoicesPending: answerChoicesPending === true }
       : {}),

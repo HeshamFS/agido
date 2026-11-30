@@ -206,6 +206,7 @@ import { actingTrust } from './crew/evidence.ts';
 import { createCrewGuard } from './crew/guard.ts';
 import { chatSessionSql } from './crew/bindings.ts';
 import { createCrewRuntime, withAgentModel } from './crew/runtime.ts';
+import { createCrewNotes } from './crew/notes.ts';
 import { feedbackContext } from './feedback-context.ts';
 import { createPersonalService } from './personal.ts';
 import { createOnboardingSuggestions } from './onboarding-suggestions.ts';
@@ -2467,6 +2468,7 @@ async function initializeApplication(
     };
   };
   const crewRuntime = createCrewRuntime(pool, ownerId);
+  const crewNotes = createCrewNotes({ pool, ownerId, lockThread, withTurnLock, enqueueTurn });
   const agentWorkOrigin = async (turnId: string) => {
     const origin = await workOrigin(turnId);
     return origin && withAgentModel(origin, await crewRuntime.model(turnId));
@@ -2606,6 +2608,7 @@ async function initializeApplication(
         const modelChosen = follows !== 'chat' && follows !== 'light';
         const delegateModel = modelChosen ? undefined : (adapters.models?.light() ?? undefined);
         const agent = await crewRuntime.agent(context.turnId);
+        const crewActive = Boolean(agent) || (await crewRuntime.active());
         const agentTasks = await crewRuntime.visibleTasks(context.turnId, context.tasks);
         const run = () =>
           ledger.withTurn(
@@ -2615,6 +2618,15 @@ async function initializeApplication(
                 .runTurn({
                   ...context,
                   ...(agent ? { agent } : {}),
+                  ...(crewActive
+                    ? {
+                        crew: (input: unknown) =>
+                          crewNotes.message(
+                            { threadId: context.threadId, turnId: context.turnId },
+                            input,
+                          ),
+                      }
+                    : {}),
                   ...crewGuard.context(agent, context),
                   ...(agentTasks ? { tasks: agentTasks } : {}),
                   ...(modelChosen ? { modelChosen } : {}),
@@ -3818,6 +3830,7 @@ async function initializeApplication(
   return {
     app,
     runtime,
+    approvals,
     personal,
     memory,
     triage,

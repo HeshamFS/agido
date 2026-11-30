@@ -136,6 +136,9 @@ export const approvalPlaceError = (name: string) =>
 export const scopeRefusal = (message: string) =>
   Object.assign(new Error(message), { notRun: true, scopeRefusal: true });
 
+export const noteTurnError =
+  'This turn answers a note from another agent, so it can only send a note or a message to the owner. Nothing was run or changed.';
+
 const reason = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 const bounded = (value: string) => value.replace(/[^A-Za-z0-9_]/g, '').slice(0, 64);
@@ -180,6 +183,7 @@ export function createCrewGuard(pool: Pool, ownerId: string, readers: CrewGuardR
       )
     ).rows[0]!;
     if (!row.bound && row.activated) throw new Error(unboundTurnError);
+    if (row.place === 'note') throw scopeRefusal(noteTurnError);
     if (!row.agent_id || row.is_primary) return undefined;
     if (database !== pool) {
       const locked = (
@@ -223,6 +227,29 @@ export function createCrewGuard(pool: Pool, ownerId: string, readers: CrewGuardR
       )
     ).rows[0];
     return row && !row.is_primary ? { ...row, scope: readScope(row.scope) } : undefined;
+  }
+
+  async function noteGate(turnId: string, database: Pick<PoolClient, 'query'> = pool) {
+    const noted = await database.query(
+      "SELECT 1 FROM crew_turns WHERE owner_id=$1 AND turn_id=$2 AND place='note'",
+      [ownerId, turnId],
+    );
+    return noted.rowCount ? noteTurnError : undefined;
+  }
+
+  function noteContext(agent: RuntimeAgent): Partial<RuntimeContext> {
+    const refuse = () => Promise.reject(scopeRefusal(noteTurnError));
+    return {
+      connectedApps: [],
+      mcpServers: [],
+      learnedSkills: [],
+      withScope: <T>(name: string, _params: unknown, run: () => Promise<T>) => {
+        const refused = toolRefusal(agent, name);
+        return refused ? Promise.reject(scopeRefusal(refused)) : run();
+      },
+      publish: refuse,
+      createAudio: refuse,
+    };
   }
 
   const apps = async () => (await readers.apps?.()) ?? [];
@@ -499,11 +526,15 @@ export function createCrewGuard(pool: Pool, ownerId: string, readers: CrewGuardR
         },
       }),
       replyFiles: async (turnId: string, client: Pick<PoolClient, 'query'>) => {
+        const noted = await noteGate(turnId, client);
+        if (noted) return noted;
         const agent = await acting(turnId, client);
         return agent && groupCheck('workspace', 'share_file')(agent);
       },
       ...(runTask && {
-        task: (turn, input, ...rest) => {
+        task: async (turn, input, ...rest) => {
+          const noted = await noteGate(turn.turnId);
+          if (noted) throw scopeRefusal(noted);
           const request = input as { wakeCheck?: { kind?: unknown } | null } | undefined;
           return request?.wakeCheck
             ? admitted(
@@ -622,6 +653,7 @@ export function createCrewGuard(pool: Pool, ownerId: string, readers: CrewGuardR
         'turnId' | 'connectedApps' | 'mcpServers' | 'learnedSkills' | 'publish' | 'createAudio'
       >,
     ): Partial<RuntimeContext> {
+      if (agent?.place === 'note') return noteContext(agent);
       if (!agent || agent.primary) return {};
       const { scope } = agent;
       const turnId = context.turnId;

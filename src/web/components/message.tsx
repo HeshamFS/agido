@@ -63,6 +63,7 @@ import {
   ProjectedApprovalCard,
 } from './action-card';
 import { AgentChatLink, CrewAvatar } from './crew/crew-card';
+import { noteOf } from '../../shared/crew/notes';
 import { MessageLinkTooltip } from './message-link-tooltip';
 import { Tooltip } from './tooltip';
 import type { ImagePreview } from './attachment-images';
@@ -463,6 +464,7 @@ export function MessageBubble({
     visibleText.trim() || presentationSchema.safeParse(message.presentation).success,
   );
   const speaker = message.role === 'assistant' && message.projected ? message.agent : undefined;
+  const note = message.role === 'assistant' ? noteOf(message.presentation) : undefined;
   const projectedApproval = speaker && message.approval?.state === 'pending' ? speaker : undefined;
   const visibleReply =
     message.replyTo && !(message.role === 'assistant' && message.replyTo.role === 'assistant')
@@ -484,7 +486,7 @@ export function MessageBubble({
     (message.role === 'assistant' &&
       message.attachments.some(
         (attachment) =>
-          !message.presentation ||
+          !message.presentation?.type ||
           !presentationImages(message.presentation).some(
             (image) => image.artifactId === attachment.id,
           ),
@@ -505,7 +507,7 @@ export function MessageBubble({
     onChoose &&
     message.role === 'assistant' &&
     !streaming &&
-    message.presentation &&
+    message.presentation?.type &&
     !presentationPick(message.presentation)
       ? presentationChoices(message.presentation).map((choice, index) => ({
           ...choice,
@@ -942,9 +944,15 @@ export function MessageBubble({
   return (
     <article
       ref={articleElement}
-      className={`message message-${message.role}${grouped ? ' message-grouped' : ''}${arriving ? ' message-arriving' : ''}${panel ? ' message-panel-open' : ''}`}
+      className={`message message-${message.role}${grouped ? ' message-grouped' : ''}${arriving ? ' message-arriving' : ''}${panel ? ' message-panel-open' : ''}${note ? ' message-note' : ''}`}
       aria-label={
-        streaming ? 'Nod is responding' : message.role === 'user' ? 'You' : (speaker?.name ?? 'Nod')
+        streaming
+          ? 'Nod is responding'
+          : message.role === 'user'
+            ? 'You'
+            : note
+              ? `From ${note.from}`
+              : (speaker?.name ?? 'Nod')
       }
       data-message-id={streaming ? undefined : message.id}
       onMouseUp={selectQuote}
@@ -1017,6 +1025,7 @@ export function MessageBubble({
               }}
             >
               {visibleReply && <MessageQuote message={visibleReply} />}
+              {note && <div className="message-note-from">From {note.from}</div>}
               {cardText?.lead && (
                 <MessageText text={cardText.lead} connectedAppIds={connectedAppIds} />
               )}
@@ -1070,7 +1079,7 @@ export function MessageBubble({
               )}
               {message.role === 'assistant' &&
                 !streaming &&
-                message.presentation &&
+                message.presentation?.type &&
                 (!outsideCard || cardInRow) &&
                 message.presentation.type !== 'apps' &&
                 message.presentation.type !== 'schedule-run' &&
@@ -1090,7 +1099,7 @@ export function MessageBubble({
                 <MessageAttachments
                   attachments={message.attachments.filter(
                     (attachment) =>
-                      !message.presentation ||
+                      !message.presentation?.type ||
                       !presentationImages(message.presentation).some(
                         (image) => image.artifactId === attachment.id,
                       ),

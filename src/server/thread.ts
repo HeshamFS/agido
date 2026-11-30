@@ -229,7 +229,7 @@ export interface TurnRef {
   taskMessageId?: string;
 }
 interface EnqueueTurnOptions {
-  source: Exclude<TurnSource, 'user'>;
+  source: Exclude<TurnSource, 'user'> | 'note';
   sourceId?: string;
   channel?: string;
   channelSourceId?: string | null;

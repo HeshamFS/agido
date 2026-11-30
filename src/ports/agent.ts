@@ -272,6 +272,7 @@ export interface RuntimeContext {
     ids: string[],
   ): Promise<Map<string, { payload: unknown; expired: boolean }>>;
   task?(input: unknown): Promise<unknown>;
+  crew?(input: { action: 'message'; to: string; text: string }): Promise<unknown>;
   takeMessages?(): Promise<
     Array<{
       id: string;

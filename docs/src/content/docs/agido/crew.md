@@ -1,6 +1,6 @@
 ---
 title: Crew
-description: What an agent is in Agido, the starter templates, the primary agent, scopes, agent chats, delegation, Stop and Start fresh, schedules that run as an agent, groups, and how to archive and restore agents.
+description: What an agent is in Agido, the starter templates, the primary agent, scopes, agent chats, delegation, notes between agents, Stop and Start fresh, schedules that run as an agent, groups, and how to archive and restore agents.
 editUrl: false
 sidebar:
   order: 3
@@ -60,7 +60,7 @@ A scope can only remove options. It never lets an agent skip an approval: everyt
 | Schedules and settings   | Make and change schedules, limits, models, settings, notification preferences and memory controls; primary only. Any agent can still choose a model for a new task of its own |
 | Computer and local files | Use your own computer and files in the desktop app; primary only                                                                                                              |
 
-Every agent can always message you, ask you a question, react to a message and work with its own tasks.
+Every agent can always message you, ask you a question, react to a message, work with its own tasks and send notes to other agents (see [Notes between agents](#notes-between-agents)).
 
 An agent is not offered anything outside its scope, so it usually tells you it cannot do something and suggests an agent that can. If it tries anyway, the action is refused before anything runs, with a message such as "This needs the browser, which is outside Inbox's scope. Nothing was opened or sent." The same happens for an app ("This needs Outlook, ...") or a skill. **Schedules and settings** and **Computer and local files** belong to the primary agent only, and no other agent is offered or allowed them. Schedules and settings also covers memory controls, notification preferences and prepared proactive work. Other agents can use only the Nod actions they need to chat: finding, reading and learning memory, searching history, skills, checking channels and usage, and bug reports; any other Nod action is refused.
 
@@ -104,6 +104,20 @@ In the main chat, ask the primary agent to hand work to an agent by name, for ex
 - In the main chat, the primary agent's message that handed the work over carries a line such as "Delegated to Job Hunter: postdoc search, running" with **Open chat**, which opens the agent's chat. The agent's messages and result show in the main chat under the agent's name and avatar, as they arrive and after a reload, and are the same messages as in the agent's chat. Another agent's chat shows none of them.
 - An approval card the task needs shows in the main chat without buttons, with "Job Hunter needs your approval" and a link to the agent's chat, where the card has its buttons.
 - Stop, Start fresh and Archive on the agent close its delegated tasks too. After Start fresh, the next task you hand over shows in the new chat.
+
+## Notes between agents
+
+An agent can send another agent a note, for example Writer asking Job Hunter "Which three posts did you pick?". Every agent can send notes, the primary agent included, and any active agent can receive them. A note to the primary agent shows in the main chat. A note names its receiver by name, ignoring capital letters, holds 1 to 4000 characters, and cannot go to the agent that sends it or to an archived or unknown name.
+
+The note shows in the receiving agent's chat as a card, "From Writer", and the receiving agent answers it in its own short piece of work:
+
+- A note is information, never your words. It cannot approve anything, never counts as something you asked for, and is never saved as the instruction of a schedule.
+- While it answers a note, an agent can only send a note back or post a message to you in its chat. It cannot search, open, run, send, submit, sign in, pay, change a setting or start a task, and it never shows you an approval card because of a note. Every other action is refused with "This turn answers a note from another agent, so it can only send a note or a message to the owner. Nothing was run or changed." This holds for the primary agent too: answering a note is limited by what a note may do, not by the agent's scope.
+- So when a note needs real work, the agent tells you instead of acting. Ask it in its own chat, where your words count as usual.
+- One exchange holds at most 4 notes. A note sent from a chat, a task or a schedule run starts an exchange, and every note sent while answering a note continues it. The fifth note is refused with "Note limit reached for this exchange." and nothing is sent.
+- A note answer runs apart from the agent's chat: a message you send to that agent meanwhile is answered by its usual chat reply, with its usual tools, and a "yes" or a reply to the note card is an ordinary message to that agent: it never reaches the note's answer or approves anything for it.
+- While an agent answers a note it shows **Working**, and its answer counts as unread in its chat.
+- Stop on an agent ends the notes it is answering. Once an agent is stopped, a reply it was writing sends no further note.
 
 ## Which words count
 

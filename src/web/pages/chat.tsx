@@ -1008,7 +1008,7 @@ export function Chat({
     if (question.role !== 'assistant' || !options) return;
     for (const card of visibleMessages.slice(Math.max(0, index - 3), index).reverse()) {
       if (card.role !== 'assistant') return;
-      const pick = card.presentation && presentationPick(card.presentation);
+      const pick = card.presentation?.type && presentationPick(card.presentation);
       if (!pick) continue;
       if (
         card.turnId === question.turnId &&
@@ -1025,7 +1025,7 @@ export function Chat({
   for (const message of visibleMessages) {
     if (
       message.role !== 'assistant' ||
-      !message.presentation ||
+      !message.presentation?.type ||
       presentationPick(message.presentation)
     )
       continue;
@@ -2645,7 +2645,7 @@ export function Chat({
                                 message.audioCaption ??
                                 message.text;
                               const text =
-                                preview.trim() || !message.presentation
+                                preview.trim() || !message.presentation?.type
                                   ? preview
                                   : presentationText(message.presentation);
                               setReplyTo({
