@@ -1,9 +1,8 @@
 import type { PoolClient } from 'pg';
-import { isAllScope, type CrewScope } from '../../shared/crew/scope.ts';
+import type { CrewScope } from '../../shared/crew/scope.ts';
 
 type Query = Pick<PoolClient, 'query'>;
 
-export const restrictedChatError = "This agent's limits take effect in the next update.";
 export const missingAgentError = 'This agent does not exist.';
 export const staleChatError = 'This chat was started fresh. Reload it before sending.';
 
@@ -37,7 +36,6 @@ export async function admitAgent(
   if (!agent) throw crewFailure(404, missingAgentError);
   if (agent.archived_at) throw crewFailure(409, archivedError(agent.name));
   if (!explicit) return agent;
-  if (!agent.is_primary && !isAllScope(agent.scope)) throw crewFailure(409, restrictedChatError);
   if (binding.place === 'chat' && binding.conversationId !== agent.session_id)
     throw crewFailure(409, staleChatError);
   return agent;

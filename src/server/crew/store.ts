@@ -19,6 +19,7 @@ import {
   type CrewScope,
 } from '../../shared/crew/scope.ts';
 import { templates, type CrewTemplate } from '../../shared/crew/templates.ts';
+import { busyScopeError, exclusiveScope } from './scope-gate.ts';
 import type { ModelSelection } from '../../shared/models.ts';
 
 export interface CrewReaders {
@@ -93,6 +94,7 @@ function createScope(sent: Partial<CrewScope> | undefined, base: CrewScope | und
 
 function translate(error: unknown, name: string): never {
   const database = error as { code?: string; constraint?: string };
+  if (database.code === '55P03') throw failure(409, busyScopeError);
   if (database.code === '23505') {
     if (database.constraint === 'crew_agents_active_primary')
       throw failure(409, 'An active primary agent already exists.');
@@ -213,8 +215,10 @@ export function createCrewStore(pool: Pool, ownerId: string, readers: CrewReader
     if (input.model !== undefined)
       changes.push(['model', input.model ? JSON.stringify(input.model) : null]);
     if (input.scope !== undefined) changes.push(['scope', JSON.stringify(input.scope)]);
-    try {
-      return await transaction(async (client: PoolClient) => {
+    const save = (remainingMs?: number) =>
+      transaction(async (client: PoolClient) => {
+        if (remainingMs !== undefined)
+          await client.query(`SET LOCAL lock_timeout = '${Math.ceil(remainingMs)}ms'`);
         const current = await client.query<AgentRow>(
           `SELECT ${columns} FROM crew_agents WHERE owner_id=$1 AND id=$2 FOR UPDATE`,
           [ownerId, id],
@@ -229,6 +233,8 @@ export function createCrewStore(pool: Pool, ownerId: string, readers: CrewReader
         );
         return view(result.rows[0]);
       }, pool);
+    try {
+      return await (input.scope === undefined ? save() : exclusiveScope(id, (left) => save(left)));
     } catch (error) {
       translate(error, input.name ?? '');
     }

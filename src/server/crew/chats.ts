@@ -1,16 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import { conversationsOf } from '../../shared/crew/visibility.ts';
-import { isAllScope, type CrewScope } from '../../shared/crew/scope.ts';
+import type { CrewScope } from '../../shared/crew/scope.ts';
 import { logFailure } from '../failure-log.ts';
 import { transaction } from '../transaction.ts';
-import {
-  archivedError,
-  crewFailure,
-  missingAgentError,
-  restrictedChatError,
-  uuidPattern,
-} from './admission.ts';
+import { archivedError, crewFailure, missingAgentError, uuidPattern } from './admission.ts';
 import { admitAgent } from './admission.ts';
 import { visibleInSql, type TurnBinding } from './bindings.ts';
 
@@ -86,7 +80,6 @@ export async function resolveChat(
   if (!row) throw crewFailure(404, missingAgentError);
   if (row.is_primary) return { conversationId: threadId };
   if (write && row.archived_at) throw crewFailure(409, archivedError(row.name));
-  if (write && !isAllScope(row.scope)) throw crewFailure(409, restrictedChatError);
   if (!row.session_id)
     row = await transaction((client) => ensureChatSession(client, ownerId, agentId), pool);
   const session = row.session_id!;

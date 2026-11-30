@@ -1,3 +1,4 @@
+// Modified by Hesham Salama: see MODIFICATIONS.md
 import { randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import type { Pool, PoolClient } from 'pg';
@@ -120,6 +121,7 @@ export async function createPayments(
       },
       client?: PoolClient,
     ): Promise<void>;
+    admit?<T>(turnId: string, run: () => Promise<T>): Promise<T>;
   },
 ) {
   const { ownerId, uses } = options;
@@ -177,6 +179,20 @@ export async function createPayments(
   }
 
   async function enter(row: Row, card: VaultPaymentCard, securityCode: string) {
+    if (!options.admit) return enterCard(row, card, securityCode);
+    return options
+      .admit(row.turn_id, () => enterCard(row, card, securityCode))
+      .catch(async (error: unknown) => {
+        if (!(error as { scopeRefusal?: boolean } | null)?.scopeRefusal) throw error;
+        await pool.query(
+          "UPDATE vault_payments SET status='expired' WHERE id=$1 AND owner_id=$2 AND status='pending'",
+          [row.id, ownerId],
+        );
+        throw error;
+      });
+  }
+
+  async function enterCard(row: Row, card: VaultPaymentCard, securityCode: string) {
     let value: CardEntry['card'];
     const message = `Nod entered ${cardName(card)} for ${money(row)} at ${site(row.origin)}. Nod submitted the checkout. Check whether the shop accepted the payment. Do not submit it again.`;
     await uses.run(
@@ -257,6 +273,7 @@ export async function createPayments(
 
   async function fail(row: Row, error: unknown) {
     if (error instanceof VaultUseError && error.notEntered) return error.message;
+    if ((error as { scopeRefusal?: boolean } | null)?.scopeRefusal) return (error as Error).message;
     if (!(error instanceof VaultUseError) || error.statusCode !== 502)
       return 'This payment request is no longer open. Check the order or payment state before a new attempt.';
     await record(

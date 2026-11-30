@@ -7,6 +7,7 @@ export const changelog: ChangelogEntry[] = [
   {
     date: '2026-11-29',
     changes: [
+      'Scopes are enforced: an agent is offered only the apps, tool groups, skills and MCP servers in its scope, anything outside it is refused before it runs, and an approval or planned check that runs later is checked again against the agent’s current scope.',
       'Agents with full scope have their own chats: open one from the sidebar, talk to it in its persona and model, let it start its own tasks, and stop it or start it fresh without touching your other chats.',
       'Once you create an agent, every piece of work belongs to one agent and conversation: a yes or an approval in one chat approves only that chat’s cards, and words said in another chat can only limit an action.',
       'A new Crew page creates and manages agents from a blank form or a starter template, names your primary agent, and archives and restores agents.',

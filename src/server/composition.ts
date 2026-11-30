@@ -864,6 +864,15 @@ async function initializeApplication(
   options.starting?.('database');
   await initializeDatabase();
   await initializeCrew(pool, ownerId);
+  const crewGuard = createCrewGuard(pool, ownerId, {
+    apps: () => integrations.connectedApps(),
+    coreSkills: () => skillLibrary.core ?? [],
+    appOf: (action, connectionId) => integrations.actionApp(action, connectionId),
+    account: async (connectionId) =>
+      (await integrations.list(ownerId, { refresh: false })).find(
+        (item) => item.connectionId === connectionId && !item.savedLogin,
+      ),
+  });
   await adapters.initialize?.();
   options.starting?.('threads');
   await initializeThreads();
@@ -1218,7 +1227,7 @@ async function initializeApplication(
     analytics: captureAnalytics,
     refresh,
     clearBrowser: (id) => adapters.computer.clear(id),
-    evaluateWakeCheck: async (threadId, taskId, check) => {
+    evaluateWakeCheck: crewGuard.wakeCheck(async (threadId, taskId, check) => {
       if (check.kind === 'file_exists') {
         const taskRoot = resolve(dataRoot, 'workspaces', threadId, 'tasks', taskId);
         const full = resolve(taskRoot, check.target);
@@ -1284,7 +1293,7 @@ async function initializeApplication(
         baseline: fingerprint,
         summary: `Content at ${check.target} changed.`,
       };
-    },
+    }),
     onTaskDone: (taskId) => {
       if (options.workers !== false) void procedureCurator.enqueue(taskId);
     },
@@ -1616,7 +1625,7 @@ async function initializeApplication(
     return feedbackDrafts;
   };
   const approvals = await createApprovals(
-    async (action, args, provenance) => {
+    crewGuard.executor(async (action, args, provenance) => {
       if (
         action !== 'NOD_read_source' &&
         (
@@ -1992,7 +2001,7 @@ async function initializeApplication(
           actionTarget(action, args, provenance.details),
         );
       return result;
-    },
+    }),
     async (action, args, expectedRevision, client) => {
       if (
         ['NOD_browser', 'NOD_vault_allow', 'NOD_bug_report_send', 'NOD_workspace_command'].includes(
@@ -2014,7 +2023,7 @@ async function initializeApplication(
       } else await integrations.prepare(ownerId, action, args, undefined, undefined, false, client);
     },
     (reply) => ledger.forOwner(() => trust.answer(reply)),
-    communication.describe,
+    crewGuard.describe(communication.describe),
     captureAnalytics,
     createErrorRedactor(secrets),
     (input, signal) => ledger.forOwner(() => trust.classifyRepeatedAction(input, signal)),
@@ -2269,7 +2278,7 @@ async function initializeApplication(
         : adapters.classificationCurator
           ? ledger.curator(adapters.classificationCurator)
           : curator;
-  const trust = actingTrust(
+  const actingNodTrust = actingTrust(
     createTrust({
       pool,
       ownerId,
@@ -2290,6 +2299,7 @@ async function initializeApplication(
         : {}),
     }),
   );
+  const trust = crewGuard.trust(actingNodTrust);
   async function readCalendarTarget(
     turn: TurnRef,
     args: Record<string, unknown>,
@@ -2440,6 +2450,7 @@ async function initializeApplication(
     fill: (input, signal) => computer.fillCard(input, signal),
     resume: resumeAfterPayment,
     record: (turn, entry, client) => vaultAccess.record(turn, entry, client),
+    admit: (turnId, run) => crewGuard.hold(turnId, 'payments', 'a payment', run),
   });
   const ownerMessageAccepted = () => {
     const capture = snapshotAnalytics(captureAnalytics);
@@ -2454,7 +2465,6 @@ async function initializeApplication(
       });
     };
   };
-  const crewGuard = createCrewGuard(pool, ownerId);
   const crewRuntime = createCrewRuntime(pool, ownerId);
   const agentWorkOrigin = async (turnId: string) => {
     const origin = await workOrigin(turnId);
@@ -2494,7 +2504,7 @@ async function initializeApplication(
       run: () => analytics.withSystemWork(ownerId, 'memory_learning', learning.run),
     });
     await procedureCurator.start();
-    startThreadConsumers = startThreadWorkers.bind(undefined, {
+    startThreadConsumers = crewGuard.workers(startThreadWorkers).bind(undefined, {
       present: communication.present,
       taskChecks: tasks.resumeDue,
       analytics: captureAnalytics,
@@ -2604,6 +2614,7 @@ async function initializeApplication(
                 .runTurn({
                   ...context,
                   ...(agent ? { agent } : {}),
+                  ...crewGuard.context(agent, context),
                   ...(agentTasks ? { tasks: agentTasks } : {}),
                   ...(modelChosen ? { modelChosen } : {}),
                   ...(delegateModel ? { delegateModel } : {}),
@@ -2648,7 +2659,7 @@ async function initializeApplication(
         sourceId.startsWith('proactivity:') && !(await proactivity.canRun()),
       accountProfile,
       connectedApps: integrations.connectedApps,
-      mcpServers: discovered.servers,
+      mcpServers: crewGuard.mcpServers(discovered.servers),
       memoryContext: memory.context,
       recall: async (prompt, before, sourceMessageId) =>
         crewRuntime.relatedIn(
@@ -2834,7 +2845,6 @@ async function initializeApplication(
       speech,
       audioReplies: async () => (await speechPreferences.get()).speechReply,
       manage: async (turn, action, args, { admit, signal, ...provenance }) => {
-        await crewGuard.manage(turn, action);
         if (action === 'prepared_list')
           return untrustedBlock('prepared work', JSON.stringify(await proactivity.prepared(args)));
         if (action === 'prepared_update') {
@@ -2999,7 +3009,10 @@ async function initializeApplication(
           return result;
         }
         if (action === 'skill_overlays') {
-          const overlays = await learnedSkills.overlayFor(String(args.name));
+          const overlays = await crewGuard.overlays(
+            turn,
+            await learnedSkills.overlayFor(String(args.name)),
+          );
           if (overlays?.length) {
             let used = turnUsedSkills.get(turn.turnId);
             if (!used) {
@@ -3117,7 +3130,6 @@ async function initializeApplication(
       localFiles: localFiles.available,
       computerUse: computerUse.available,
       integration: async (turn, action, args, options) => {
-        await crewGuard.integration(turn, action);
         if (action === 'CONNECTED_HTTP') args = structuredClone(args);
         if (isComputerAction(action)) {
           if (action === 'COMPUTER_KEEP_OUT') {

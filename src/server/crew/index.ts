@@ -3,6 +3,7 @@ import type { Pool } from 'pg';
 import { createAgentSchema, updateAgentSchema } from '../../shared/crew/contract.ts';
 import { createAgentControls, type AgentControlDependencies } from './chats.ts';
 import { createCrewStore, type CrewReaders } from './store.ts';
+import { exclusiveScope } from './scope-gate.ts';
 
 export async function registerCrew(
   app: FastifyInstance,
@@ -32,8 +33,10 @@ export async function registerCrew(
     const id = identifier(request);
     return {
       agent: controls
-        ? await controls.archive(id, (client) => store.markArchived(client, id))
-        : await store.archive(id),
+        ? await exclusiveScope(id, () =>
+            controls.archive(id, (client) => store.markArchived(client, id)),
+          )
+        : await exclusiveScope(id, () => store.archive(id)),
     };
   });
   app.post('/api/crew/agents/:id/restore', async (request) => ({

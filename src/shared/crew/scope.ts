@@ -103,3 +103,51 @@ export function summarizeScope(scope: CrewScope, appNames = new Map<string, stri
   ].filter(Boolean);
   return parts.length ? parts.join('; ') : 'nothing';
 }
+
+export function groupNeed(group: ToolGroup) {
+  if (group === 'browser') return 'the browser';
+  return `the ${toolGroups.find((entry) => entry.id === group)!.label} group`;
+}
+
+export function listed(choice: unknown, id: string | undefined) {
+  return choice === 'all' || (Array.isArray(choice) && id !== undefined && choice.includes(id));
+}
+
+export function groupAllowed(scope: CrewScope, group: ToolGroup) {
+  return !primaryOnlyGroups.includes(group) && listed(scope.tools, group);
+}
+
+function dimension<T extends string>(value: unknown, valid: (item: string) => item is T) {
+  if (value === 'all') return 'all' as const;
+  return Array.isArray(value) && value.every((item) => typeof item === 'string' && valid(item))
+    ? [...value]
+    : [];
+}
+
+const anyText = (item: string): item is string => item.length > 0;
+const knownGroup = (item: string): item is ToolGroup => toolGroupIds.includes(item as ToolGroup);
+
+export function readScope(value: unknown): CrewScope {
+  const raw = value && typeof value === 'object' ? (value as Record<string, unknown>) : {};
+  return {
+    apps: dimension(raw.apps, anyText),
+    tools: dimension(raw.tools, knownGroup),
+    skills: dimension(raw.skills, anyText),
+    mcp: dimension(raw.mcp, anyText),
+  };
+}
+
+export const unmappedNeed = 'a tool or action that has no scope group yet';
+
+export function outOfScope(need: string, agent: string) {
+  return `This needs ${need}, which is outside ${agent}'s scope. Nothing was opened or sent.`;
+}
+
+export function noLongerInScope(need: string, agent: string) {
+  return `${need.charAt(0).toUpperCase()}${need.slice(1)} is no longer in ${agent}'s scope. Nothing was sent.`;
+}
+
+export function primaryOnly(group: ToolGroup, agent: string, action: string) {
+  const label = group === 'computer' ? 'The computer and local files' : 'Schedules and settings';
+  return `${label} are for the primary agent only in this version, so ${agent} cannot run ${action}. Nothing was run or changed.`;
+}

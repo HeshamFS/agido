@@ -1,7 +1,7 @@
 import type { Pool } from 'pg';
 import { visibleInSql } from './bindings.ts';
 import type { RuntimeAgent } from '../../shared/crew/runtime.ts';
-import type { CrewScope } from '../../shared/crew/scope.ts';
+import { readScope } from '../../shared/crew/scope.ts';
 import type { CrewPlace } from '../../shared/crew/visibility.ts';
 import type { ModelSelection } from '../../shared/models.ts';
 
@@ -11,7 +11,8 @@ interface AgentRow {
   role: string | null;
   persona: string | null;
   is_primary: boolean | null;
-  scope: CrewScope | null;
+  scope: unknown;
+  archived: boolean | null;
   model: ModelSelection | null;
   place: CrewPlace | null;
 }
@@ -27,7 +28,7 @@ export function createCrewRuntime(pool: Pool, ownerId: string) {
   async function profile(turnId: string) {
     const row = (
       await pool.query<AgentRow>(
-        `SELECT a.id,a.name,a.role,a.persona,a.is_primary,a.scope,a.model,ct.place
+        `SELECT a.id,a.name,a.role,a.persona,a.is_primary,a.scope,a.archived_at IS NOT NULL AS archived,a.model,ct.place
          FROM crew_turns ct
          JOIN crew_agents a ON a.owner_id=ct.owner_id
            AND ((ct.agent_id IS NOT NULL AND a.id=ct.agent_id)
@@ -56,7 +57,8 @@ export function createCrewRuntime(pool: Pool, ownerId: string) {
       persona: row.persona ?? '',
       primary: Boolean(row.is_primary),
       place: row.place ?? 'legacy',
-      scope: row.scope!,
+      scope: readScope(row.scope),
+      archived: Boolean(row.archived),
       roster,
     };
   }

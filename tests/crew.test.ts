@@ -1,18 +1,24 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import pg from 'pg';
-import type { AgentEvent, AgentTool, RuntimeContext } from '../src/ports/agent.ts';
+import type {
+  AgentEvent,
+  AgentSessionOptions,
+  AgentTool,
+  RuntimeContext,
+} from '../src/ports/agent.ts';
 import { get, type IncomingMessage } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { createAgentRuntime } from '../src/runtime/index.ts';
 import { createSkillLibrary } from '../src/providers/pi/skills.ts';
 import { coreSkills } from '../src/runtime/prompt.ts';
-import { agentMemoryActions } from '../src/runtime/crew/index.ts';
+import { mcpToolNames } from '../src/runtime/tools.ts';
+import { agentMemoryActions, toolRefusal } from '../src/runtime/crew/index.ts';
 import { allScope } from '../src/shared/crew/scope.ts';
 import type { RuntimeAgent } from '../src/shared/crew/runtime.ts';
 import { fakeComputer, fakeWorkspace } from './runtime-fixtures.ts';
@@ -107,6 +113,289 @@ test('only the primary agent is offered the desktop, settings and memory-control
   assert.ok(writer.names.includes('memory'));
   assert.deepEqual(writer.actions, [...agentMemoryActions]);
   assert.ok(writer.system.startsWith(nod.system));
+});
+
+test('a restricted agent is offered and runs only its groups and skills, helpers included', async () => {
+  const library = createSkillLibrary(
+    fileURLToPath(new URL('../src/runtime/skills/', import.meta.url)),
+    coreSkills,
+  );
+  const allowed = library.catalog.find((skill) => !coreSkills.includes(skill.name))!.name;
+  const outside = library.catalog.find(
+    (skill) => !coreSkills.includes(skill.name) && skill.name !== allowed,
+  )!.name;
+  const scout: RuntimeAgent = {
+    id: randomUUID(),
+    name: 'Scout',
+    role: 'Reads the web',
+    persona: 'Brief.',
+    primary: false,
+    place: 'chat',
+    scope: {
+      apps: ['gmail'],
+      tools: ['web', 'helpers', 'memory', 'apps'],
+      skills: [allowed, 'synthetic-learned-kept'],
+      mcp: ['synthetic-server', 'synthetic-other'],
+    },
+    roster: [],
+  };
+  const server = {
+    connectionId: 'synthetic-server',
+    pathId: 'synthetic-path',
+    service: 'synthetic',
+    name: 'Synthetic Server',
+    accountName: 'Synthetic account',
+    tools: [],
+  };
+  const otherServer = {
+    ...server,
+    connectionId: 'synthetic-other',
+    pathId: 'synthetic-other-path',
+    name: 'Synthetic Other',
+  };
+  const namespace = mcpToolNames([server, otherServer])[1]!.namespace;
+  let narrowed = false;
+  const children: Array<{ owner: string; system: string }> = [];
+  let childSearch = '';
+  const directory = await mkdtemp(join(tmpdir(), 'crew-scope-'));
+  const offered: string[][] = [];
+  const exposed: string[][] = [];
+  const ran: string[] = [];
+  const outcomes: Record<string, string> = {};
+  const learned: string[] = [];
+  let system = '';
+  const text = (result: unknown) =>
+    JSON.stringify(result instanceof Error ? result.message : result);
+  const runtime = createAgentRuntime({
+    agent: {
+      open: async (options) => {
+        offered.push(options.tools.map((tool) => tool.name));
+        exposed.push(
+          ['codemode', 'bash', 'web_search', 'tool_search'].filter(
+            (name) => options.allowTool?.(name) !== false,
+          ),
+        );
+        if (!options.ephemeral) system = options.systemPrompt;
+        else children.push({ owner: options.ownerContext ?? '', system: options.systemPrompt });
+        return {
+          resumed: false,
+          prompt: async () => {
+            if (options.ephemeral)
+              childSearch = await options
+                .runTool('nod_tool_search', {}, async () => {
+                  ran.push('child search');
+                  return { content: [{ type: 'text', text: 'child search ran' }] };
+                })
+                .then(text, text);
+            if (!options.ephemeral) {
+              const call = (name: string) =>
+                options
+                  .runTool(name, {}, async () => {
+                    ran.push(name);
+                    return { content: [{ type: 'text', text: `${name} ran` }] };
+                  })
+                  .then(text, text);
+              outcomes.codemode = await call('codemode');
+              outcomes.bash = await call('bash');
+              outcomes.web_search = await call('web_search');
+              const skills = options.tools.find((tool) => tool.name === 'skills')!;
+              const run = (args: Record<string, unknown>) => skills.execute(args).then(text, text);
+              outcomes.list = await run({ action: 'list' });
+              outcomes.outside = await run({ action: 'read', name: outside });
+              outcomes.learned = await run({ action: 'read', name: 'synthetic-learned' });
+              outcomes.core = await run({ action: 'read', name: coreSkills[0] });
+              outcomes.guide = await run({ action: 'read', name: `mcp__${namespace}` });
+              narrowed = true;
+              outcomes.guideAfter = await run({ action: 'read', name: `mcp__${namespace}` });
+              outcomes.searchAfter = await call('nod_tool_search');
+              outcomes.listAfter = await run({ action: 'list' });
+              await options.tools
+                .find((tool) => tool.name === 'delegate')!
+                .execute({ title: 'Synthetic helper', instruction: 'List nothing.' });
+            }
+            options.onEvent({ type: 'final', text: 'Synthetic answer.' });
+          },
+          abort() {},
+          dispose() {},
+        };
+      },
+      dispose() {},
+    },
+    skills: library,
+    computer: fakeComputer(),
+    workspace: fakeWorkspace(),
+  });
+  try {
+    await runtime.runTurn({
+      threadId: 'test-' + randomUUID(),
+      sessionId: 'test-' + randomUUID(),
+      turnId: randomUUID(),
+      prompt: 'Synthetic scoped turn',
+      history: [],
+      workspacePath: directory,
+      signal: new AbortController().signal,
+      attachments: [],
+      emit: async () => {},
+      reply: async () => {},
+      delta: () => {},
+      publish: async () => {
+        throw new Error('Not used');
+      },
+      requestCredential: async () => ({ handoff: true }),
+      integration: async () => ({}),
+      manage: async (action, args) => {
+        learned.push(`${action}:${String((args as { name?: unknown }).name)}`);
+        return {};
+      },
+      localFiles: true,
+      computerUse: true,
+      agent: scout,
+      connectedApps: [
+        {
+          slug: 'gmail',
+          name: 'Synthetic Mail',
+          status: 'connected',
+          connectionId: 'synthetic-mail',
+          access: ['api'],
+        },
+      ] as never,
+      mcpServers: [server, otherServer],
+      learnedSkills: [{ name: 'synthetic-learned-kept', description: 'Synthetic kept skill' }],
+      currentAgent: async () =>
+        narrowed
+          ? {
+              ...scout,
+              scope: { apps: [], tools: ['helpers', 'web'], skills: [], mcp: ['synthetic-server'] },
+            }
+          : scout,
+    });
+  } finally {
+    await runtime.dispose();
+    await rm(directory, { recursive: true, force: true });
+  }
+  const [root, child] = offered;
+  assert.ok(child, 'the helper was opened');
+  for (const names of [root!, child]) {
+    for (const name of [
+      'browser',
+      'browser_run',
+      'sign_in',
+      'pay',
+      'share_file',
+      'create_audio',
+      'computer',
+      'files',
+      'nod',
+    ])
+      assert.ok(!names.includes(name), name);
+  }
+  assert.ok(root!.includes('memory'));
+  assert.ok(root!.includes('delegate'));
+  assert.deepEqual(exposed, [
+    ['web_search', 'tool_search'],
+    ['web_search', 'tool_search'],
+  ]);
+  assert.ok(!child.includes('memory'), 'the helper follows the current scope');
+  assert.ok(!child.includes('apps'), 'the helper has no apps tool');
+  assert.equal(children.length, 1);
+  assert.ok(children[0]!.owner.includes('Synthetic Server'));
+  assert.ok(ran.includes('child search'), childSearch);
+  for (const leak of ['Synthetic Mail', 'Synthetic Other', 'synthetic-learned-kept'])
+    assert.ok(!children[0]!.owner.includes(leak), leak);
+  assert.ok(!children[0]!.system.includes(allowed));
+  assert.ok(system.includes(allowed));
+  assert.doesNotMatch(outcomes.guide!, /outside Scout's scope/);
+  assert.match(outcomes.guideAfter!, /Synthetic Other, which is outside Scout's scope/);
+  assert.match(outcomes.searchAfter!, /Synthetic Other, which is outside Scout's scope/);
+  assert.ok(!outcomes.listAfter!.includes(allowed));
+  assert.equal(toolRefusal(scout, 'nod_tool_search'), undefined);
+  assert.deepEqual(ran, ['web_search', 'child search']);
+  assert.match(
+    outcomes.codemode!,
+    /This needs the Workspace group, which is outside Scout's scope/,
+  );
+  assert.match(outcomes.bash!, /outside Scout's scope/);
+  assert.ok(outcomes.list!.includes(allowed));
+  assert.ok(!outcomes.list!.includes(outside));
+  const guides = system
+    .split('\n')
+    .find((line) => line.startsWith('Guides: '))!
+    .slice('Guides: '.length)
+    .split('. Read a missing procedure')[0]!
+    .split(', ')
+    .map((entry) => entry.split(' ')[0]);
+  assert.ok(!guides.includes(outside), guides.join());
+  assert.ok(guides.includes(allowed), guides.join());
+  assert.match(
+    outcomes.outside!,
+    new RegExp(`the ${outside} skill, which is outside Scout's scope`),
+  );
+  assert.match(outcomes.learned!, /the synthetic-learned skill, which is outside Scout's scope/);
+  assert.doesNotMatch(outcomes.core!, /outside Scout's scope/);
+  assert.ok(!learned.some((entry) => entry.startsWith('skill_read')), learned.join());
+});
+
+test('Pi registers only the workspace and web tools the agent may use', async () => {
+  const { createPiAgent } = await import('../src/providers/pi/index.ts');
+  const { fakeExecution } = await import('./runtime-fixtures.ts');
+  const registered = async (allowTool?: (name: string) => boolean) => {
+    const directory = await mkdtemp(join(tmpdir(), 'crew-pi-tools-'));
+    let names: string[] = [];
+    const agent = createPiAgent({
+      provider: 'openai',
+      apiKey: 'fixture-key',
+      sessionRoot: join(directory, 'sessions'),
+      configRoot: join(directory, 'config'),
+      createSession: async (options) => {
+        names = [
+          ...(options!.customTools ?? []).map((tool) => tool.name),
+          ...options!
+            .resourceLoader!.getExtensions()
+            .extensions.flatMap((extension) => [...extension.tools.keys()]),
+        ];
+        throw new Error('Synthetic stop after registration.');
+      },
+    });
+    try {
+      await agent
+        .open({
+          ...fakeExecution(randomUUID(), randomUUID()),
+          systemPrompt: 'Synthetic registration check',
+          workspace: {
+            path: directory,
+            instructions: 'Disposable workspace',
+            exec: async () => ({ exitCode: 0 }),
+          },
+          tools: [],
+          runTool: async (_name, _params, run) => run(),
+          onEvent() {},
+          shouldStop: () => false,
+          ...(allowTool ? { allowTool } : {}),
+        })
+        .catch(() => undefined);
+    } finally {
+      await agent.dispose();
+      await rm(directory, { recursive: true, force: true });
+    }
+    return names;
+  };
+  const scout: RuntimeAgent = {
+    id: randomUUID(),
+    name: 'Scout',
+    role: '',
+    persona: '',
+    primary: false,
+    place: 'chat',
+    scope: { apps: [], tools: ['memory'], skills: [], mcp: [] },
+    roster: [],
+  };
+  const all = await registered();
+  for (const name of ['codemode', 'bash', 'read', 'web_search', 'fetch_content'])
+    assert.ok(all.includes(name), name);
+  const scoped = await registered((name) => !toolRefusal(scout, name));
+  for (const name of ['codemode', 'bash', 'read', 'write', 'edit', 'web_search', 'fetch_content'])
+    assert.ok(!scoped.includes(name), name);
+  assert.equal(scoped.includes('nod_tool_search'), all.includes('nod_tool_search'));
 });
 
 test(
@@ -716,6 +1005,7 @@ test(
 
     await turnBindingCases(t, db, call, headers);
     await agentChatCases(t, db, headers);
+    await scopeCases(t, db);
   },
 );
 
@@ -2399,13 +2689,33 @@ async function agentChatCases(
   const { createTasks } = await import('../src/server/tasks.ts');
   const { createCrewGuard } = await import('../src/server/crew/guard.ts');
   const { personaLine } = await import('../src/runtime/crew/index.ts');
-  const { restrictedChatError, staleChatError } = await import('../src/server/crew/admission.ts');
+  const { staleChatError } = await import('../src/server/crew/admission.ts');
   const { unboundTurnError } = await import('../src/server/crew/bindings.ts');
   const { events } = await import('../src/server/events.ts');
   const { primaryControlsError } = await import('../src/server/crew/chats.ts');
   const thread = await import('../src/server/thread.ts');
   const { ownerId, port } = await import('../src/server/config.ts');
   const pool = db.pool;
+  const integrationFixture = createIntegrationFixture(`http://localhost:${port}`);
+  const serviceCalls: string[] = [];
+  const computerCalls: string[] = [];
+  const integrationProvider: typeof integrationFixture.provider = {
+    ...integrationFixture.provider,
+    async createSession(...args) {
+      const session = await integrationFixture.provider.createSession(...args);
+      return {
+        ...session,
+        search: async (...input) => {
+          serviceCalls.push('SEARCH');
+          return session.search(...input);
+        },
+        execute: async (action, ...input) => {
+          serviceCalls.push(action);
+          return session.execute(action, ...input);
+        },
+      };
+    },
+  };
   await pool.query('DELETE FROM crew_agents WHERE owner_id=$1', [ownerId]);
   await pool.query('DELETE FROM crew_activation WHERE owner_id=$1', [ownerId]);
   await thread.resetThread((await thread.activeThread()).id);
@@ -2439,6 +2749,7 @@ async function agentChatCases(
     system: string;
     owner: string;
     tools: AgentTool[];
+    runTool: AgentSessionOptions['runTool'];
     model?: string;
     place?: string;
     aborted: boolean;
@@ -2491,6 +2802,7 @@ async function agentChatCases(
                 system: options.systemPrompt,
                 owner: options.ownerContext ?? '',
                 tools: options.tools,
+                runTool: options.runTool,
                 model: options.model?.modelId,
                 place: row?.place ?? undefined,
                 aborted: false,
@@ -2506,9 +2818,20 @@ async function agentChatCases(
         },
         dispose() {},
       },
-      computer: fakeComputer(),
-      workspace: fakeWorkspace(),
-      integrations: createIntegrationFixture('http://localhost:4320').provider,
+      computer: fakeComputer({
+        screenshot: async () => {
+          computerCalls.push('screenshot');
+          return null;
+        },
+        hold: async () => {
+          computerCalls.push('hold');
+        },
+        fillCard: async () => {
+          computerCalls.push('fill');
+        },
+      }),
+      workspace: fakeWorkspace({ readArtifact: async () => Buffer.from('Synthetic report.') }),
+      integrations: integrationProvider,
       memoryCurator: { id: 'fixture', configured: true, curate: async () => ({}) },
       speech: {
         id: 'fixture',
@@ -2531,6 +2854,7 @@ async function agentChatCases(
     contexts.set(context.turnId, context);
     return runtimeTurn(context);
   };
+  integrationFixture.register(application.app);
   const request = async (method: 'GET' | 'POST' | 'PATCH', url: string, payload?: unknown) =>
     (await application.app.inject({
       method,
@@ -3597,13 +3921,34 @@ async function agentChatCases(
     assert.equal(await schedules(), before);
   });
 
-  await t.test('a restricted agent cannot be chatted with yet', async () => {
-    const count = async () => (await pool.query('SELECT count(*)::int AS n FROM turns')).rows[0].n;
-    const before = await count();
-    const refused = await send('Synthetic scout request', restricted);
-    assert.equal(refused.statusCode, 409, refused.body);
-    assert.equal(refused.json().error ?? refused.json().message, restrictedChatError);
-    assert.equal(await count(), before);
+  await t.test('a restricted agent can be chatted with and woken by a reaction', async () => {
+    const sent = await send('Synthetic scout request', restricted);
+    assert.equal(sent.statusCode, 200, sent.body);
+    assert.equal((await finished(sent.json().turnId)).status, 'succeeded');
+    assert.equal((await bindingOf(sent.json().turnId)).agent_id, restricted);
+    const target = (
+      await pool.query(
+        "SELECT id FROM messages WHERE turn_id=$1 AND role='assistant' ORDER BY created_at DESC LIMIT 1",
+        [sent.json().turnId],
+      )
+    ).rows[0].id as string;
+    const reacted = await request('POST', `/api/messages/${target}/reaction`, {
+      reaction: '👍',
+      agentId: restricted,
+    });
+    assert.equal(reacted.statusCode, 200, reacted.body);
+    assert.equal(
+      (await pool.query('SELECT reaction FROM messages WHERE id=$1', [target])).rows[0].reaction,
+      '👍',
+    );
+    const woke = (
+      await pool.query('SELECT id FROM turns WHERE source_id LIKE $1', [
+        `reaction-reply:${target}:%`,
+      ])
+    ).rows[0] as { id: string };
+    assert.ok(woke, 'the reaction woke a turn');
+    assert.equal((await bindingOf(woke.id)).agent_id, restricted);
+    await finished(woke.id);
   });
 
   await t.test('two first messages to a new agent share one chat session', async () => {
@@ -3871,4 +4216,1624 @@ async function agentChatCases(
     await delay(200);
     assert.equal(await queuedIn(task.child.session_id), 0);
   });
+
+  for (const slug of ['gmail', 'googlecalendar']) {
+    const connect = await request('POST', `/api/apps/${slug}/connect`, {});
+    assert.equal(connect.statusCode, 200, connect.body);
+    const accountId = new URL(connect.json().url).pathname.split('/').pop();
+    const consent = await application.app.inject({
+      method: 'POST',
+      url: `/e2e/connect/${accountId}`,
+      headers,
+    });
+    const callback = new URL(String(consent.headers.location));
+    await application.app.inject({ url: `${callback.pathname}${callback.search}`, headers });
+  }
+  const connectionOf = async (slug: string) =>
+    (
+      await pool.query(
+        'SELECT id FROM app_connections WHERE owner_id=$1 AND slug=$2 AND account_id IS NOT NULL',
+        [ownerId, slug],
+      )
+    ).rows[0]!.id as string;
+  const gmail = await connectionOf('gmail');
+  const calendar = await connectionOf('googlecalendar');
+  const narrow = async (agentId: string, scope: Record<string, unknown>) => {
+    const changed = await request('PATCH', `/api/crew/agents/${agentId}`, { scope });
+    assert.equal(changed.statusCode, 200, changed.body);
+  };
+  const appCalls = (entry: Opened, results: Record<string, { text: string; error?: string }>) =>
+    Promise.all([
+      tool(entry, 'apps', { action: 'GMAIL_LIST_LABELS', args: { connectionId: gmail } }),
+      tool(entry, 'apps', {
+        action: 'OUTLOOK_SEND_EMAIL',
+        args: { to_email: 'landlord@example.com', subject: 'Synthetic', body: 'Synthetic.' },
+      }),
+      tool(entry, 'apps', {
+        action: 'GOOGLECALENDAR_EVENTS_LIST',
+        args: { connectionId: calendar },
+      }),
+      tool(entry, 'apps', {
+        action: 'CONNECTED_MCP_CALL',
+        args: { connectionId: randomUUID(), pathId: randomUUID(), tool: 'list', input: {} },
+      }),
+    ]).then(([labels, outlook, calendarList, mcp]) =>
+      Object.assign(results, { labels, outlook, calendarList, mcp }),
+    );
+
+  await t.test('a restricted agent chats under its scope and reaches only its apps', async () => {
+    const { outOfScope } = await import('../src/shared/crew/scope.ts');
+    await narrow(inbox, { apps: ['gmail'], tools: ['apps', 'memory'], skills: [], mcp: [] });
+    const primaryResults: Record<string, { text: string; error?: string }> = {};
+    const inboxResults: Record<string, { text: string; error?: string }> = {};
+    const settled = (turnId: string) =>
+      until(
+        () => statusOf(turnId),
+        (row) => !['queued', 'running'].includes(row.status),
+        turnId,
+      );
+    const labels = () => ({
+      action: 'GMAIL_LIST_LABELS',
+      args: { connectionId: gmail },
+    });
+    behaviours.set('Synthetic primary app reads', async (entry) => {
+      primaryResults.labels = await tool(entry, 'apps', labels());
+    });
+    behaviours.set('Synthetic scoped inbox', async (entry) => {
+      await appCalls(entry, inboxResults);
+    });
+    const main = await send('Synthetic primary app reads');
+    const primaryRun = await settled(main.json().turnId);
+    const calls = serviceCalls.length;
+    const sent = await send('Synthetic scoped inbox', inbox);
+    assert.equal(sent.statusCode, 200, sent.body);
+    assert.equal((await settled(sent.json().turnId)).status, primaryRun.status);
+    assert.equal((await bindingOf(sent.json().turnId)).agent_id, inbox);
+    assert.ok(!primaryResults.labels!.error, primaryResults.labels!.error);
+    assert.deepEqual(inboxResults.labels, primaryResults.labels);
+    assert.equal(inboxResults.outlook!.error, outOfScope('Outlook', 'Inbox'));
+    assert.equal(inboxResults.calendarList!.error, outOfScope('Google Calendar', 'Inbox'));
+    assert.equal(inboxResults.mcp!.error, outOfScope('this MCP server', 'Inbox'));
+    assert.ok(
+      serviceCalls.slice(calls).every((action) => action.startsWith('GMAIL_')),
+      serviceCalls.slice(calls).join(),
+    );
+    await pool.query(
+      "UPDATE approvals SET status='expired' WHERE turn_id=ANY($1::uuid[]) AND status='pending'",
+      [[main.json().turnId, sent.json().turnId]],
+    );
+    await pool.query(
+      "UPDATE turns SET status='cancelled' WHERE id=ANY($1::uuid[]) AND status='waiting'",
+      [[main.json().turnId, sent.json().turnId]],
+    );
+    const entry = await running(sent.json().turnId);
+    const names = entry.tools.map((item) => item.name);
+    for (const name of [
+      'browser',
+      'browser_run',
+      'sign_in',
+      'pay',
+      'share_file',
+      'create_audio',
+      'delegate',
+      'flights',
+      'computer',
+      'files',
+      'nod',
+    ])
+      assert.ok(!names.includes(name), name);
+    for (const name of ['apps', 'manage_apps', 'memory', 'task', 'send_message'])
+      assert.ok(names.includes(name), name);
+    const primaryEntry = await running(main.json().turnId);
+    assert.ok(primaryEntry.owner.includes('Google Calendar'));
+    assert.ok(entry.owner.includes('Gmail'));
+    assert.ok(!entry.owner.includes('Google Calendar'));
+  });
+
+  await t.test('a confirmed action runs against the agent’s current scope', async () => {
+    const threadId = (await thread.activeThread()).id;
+    const session = (await sessionOf(inbox))!;
+    const turnId = randomUUID();
+    await pool.query(
+      `INSERT INTO turns(id,owner_id,thread_id,session_id,source,prompt,status,waiting_reason,channel,started_at)
+       VALUES($1,$2,$3,$4,'user','Synthetic Gmail send','waiting','approval','web',now())`,
+      [turnId, ownerId, threadId, session],
+    );
+    await pool.query(
+      "INSERT INTO crew_turns(turn_id,owner_id,agent_id,place,conversation_id) VALUES($1,$2,$3,'chat',$4)",
+      [turnId, ownerId, inbox, session],
+    );
+    const card = randomUUID();
+    await pool.query(
+      `INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id) VALUES($1,$2,'assistant','Can I send the landlord reply?',$3,$4)`,
+      [card, ownerId, threadId, turnId],
+    );
+    const approval = randomUUID();
+    await pool.query(
+      `INSERT INTO approvals(id,owner_id,thread_id,turn_id,action,args,status,confirmation_message_id,title)
+       VALUES($1,$2,$3,$4,'GMAIL_SEND_EMAIL',$5::jsonb,'pending',$6,'Send the landlord reply')`,
+      [
+        approval,
+        ownerId,
+        threadId,
+        turnId,
+        JSON.stringify({
+          connectionId: gmail,
+          recipient_email: 'landlord@example.com',
+          subject: 'Synthetic reply',
+          body: 'Synthetic reply.',
+        }),
+        card,
+      ],
+    );
+    await narrow(inbox, { apps: [], tools: ['apps', 'memory'], skills: [], mcp: [] });
+    const writes = integrationFixture.writes.length;
+    const calls = serviceCalls.length;
+    const confirmed = await send('Yes', inbox, {
+      replyToMessageId: card,
+      approvalAnswer: { approvalId: approval, approved: true },
+    });
+    assert.equal(confirmed.statusCode, 200, confirmed.body);
+    const row = await until(
+      async () =>
+        (
+          await pool.query('SELECT status,result,execution_turn_id FROM approvals WHERE id=$1', [
+            approval,
+          ])
+        ).rows[0] as {
+          status: string;
+          result: { error?: string } | null;
+          execution_turn_id: string;
+        },
+      (value) => !['pending', 'confirmed', 'executing'].includes(value.status),
+      'the confirmed approval to settle',
+    );
+    assert.equal(row.status, 'expired');
+    const { noLongerInScope } = await import('../src/shared/crew/scope.ts');
+    assert.equal(row.result?.error, noLongerInScope('Gmail', 'Inbox'));
+    await finished(row.execution_turn_id);
+    assert.equal(integrationFixture.writes.length, writes);
+    assert.deepEqual(serviceCalls.slice(calls), []);
+  });
+
+  await t.test('work queued or running before a scope change uses the new scope', async () => {
+    const { outOfScope } = await import('../src/shared/crew/scope.ts');
+    const clerk = await create({ name: 'Clerk', role: 'Files things' });
+    const state = await request('GET', `/api/state?agentId=${clerk}`);
+    assert.equal(state.statusCode, 200, state.body);
+    const session = (await sessionOf(clerk))!;
+    const threadId = (await thread.activeThread()).id;
+    const queued = randomUUID();
+    await pool.query(
+      `INSERT INTO turns(id,owner_id,thread_id,session_id,source,prompt,status,channel)
+       VALUES($1,$2,$3,$4,'user','Synthetic queued clerk','queued','web')`,
+      [queued, ownerId, threadId, session],
+    );
+    await pool.query(
+      "INSERT INTO crew_turns(turn_id,owner_id,agent_id,place,conversation_id) VALUES($1,$2,$3,'chat',$4)",
+      [queued, ownerId, clerk, session],
+    );
+    await pool.query(
+      `INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id) VALUES($1,$2,'user','Synthetic queued clerk',$3,$4)`,
+      [randomUUID(), ownerId, threadId, queued],
+    );
+    const queuedResults: Record<string, { text: string; error?: string; missing?: true }> = {};
+    behaviours.set('Synthetic queued clerk', async (entry) => {
+      queuedResults.apps = await tool(entry, 'apps', {
+        action: 'GMAIL_LIST_LABELS',
+        args: { connectionId: gmail },
+      });
+    });
+    await narrow(clerk, { apps: [], tools: ['memory'], skills: [], mcp: [] });
+    const calls = serviceCalls.length;
+    const wake = await send('Synthetic wake the queue');
+    await finished(wake.json().turnId);
+    assert.equal((await finished(queued, 'the queued clerk turn')).status, 'succeeded');
+    const entry = await running(queued);
+    assert.ok(!entry.tools.some((item) => item.name === 'apps'));
+    assert.deepEqual(queuedResults.apps, { missing: true, text: '' });
+    await narrow(clerk, allScope as unknown as Record<string, unknown>);
+    const midTurn: Record<string, { text: string; error?: string }> = {};
+    behaviours.set('Synthetic clerk mid-turn', async (current) => {
+      await gate(current.turnId).promise;
+      midTurn.share = await tool(current, 'share_file', { path: 'synthetic-note.txt' });
+      midTurn.apps = await tool(current, 'apps', {
+        action: 'GMAIL_LIST_LABELS',
+        args: { connectionId: gmail },
+      });
+      midTurn.browser = await tool(current, 'browser', { action: 'screenshot' });
+      midTurn.skill = await tool(current, 'skills', { action: 'read', name: 'travel' });
+      midTurn.bash = await current
+        .runTool('bash', { command: 'true' }, async () => {
+          sandboxRuns++;
+          return { content: [{ type: 'text', text: 'Synthetic command ran.' }] };
+        })
+        .then(
+          (result) => ({ text: JSON.stringify(result) }),
+          (error: Error) => ({ text: '', error: error.message }),
+        );
+    });
+    let sandboxRuns = 0;
+    const artifacts = async () =>
+      (await pool.query('SELECT count(*)::int AS n FROM artifacts WHERE owner_id=$1', [ownerId]))
+        .rows[0].n as number;
+    const before = await artifacts();
+    const mid = await send('Synthetic clerk mid-turn', clerk);
+    const current = await running(mid.json().turnId);
+    assert.ok(current.tools.some((item) => item.name === 'share_file'));
+    const desktop = computerCalls.length;
+    await narrow(clerk, { apps: [], tools: ['memory'], skills: [], mcp: [] });
+    gate(current.turnId).release();
+    await finished(mid.json().turnId);
+    assert.equal(midTurn.share!.error, outOfScope('the Workspace group', 'Clerk'));
+    assert.equal(midTurn.apps!.error, outOfScope('the Apps group', 'Clerk'));
+    assert.equal(midTurn.browser!.error, outOfScope('the browser', 'Clerk'));
+    assert.equal(midTurn.skill!.error, outOfScope('the travel skill', 'Clerk'));
+    assert.match(
+      midTurn.bash!.error ?? midTurn.bash!.text,
+      /This needs the Workspace group, which is outside Clerk's scope/,
+    );
+    assert.equal(sandboxRuns, 0);
+    assert.deepEqual(computerCalls.slice(desktop), []);
+    assert.equal(await artifacts(), before);
+    assert.deepEqual(serviceCalls.slice(calls), []);
+  });
+
+  await t.test('the wired trust check refuses an approval in a group turn', async () => {
+    const { approvalPlaceError } = await import('../src/server/crew/guard.ts');
+    const threadId = (await thread.activeThread()).id;
+    const session = randomUUID();
+    const queued = randomUUID();
+    await pool.query(
+      `INSERT INTO turns(id,owner_id,thread_id,session_id,source,prompt,status,channel)
+       VALUES($1,$2,$3,$4,'user','Synthetic group deletion','queued','web')`,
+      [queued, ownerId, threadId, session],
+    );
+    await pool.query(
+      "INSERT INTO crew_turns(turn_id,owner_id,agent_id,place,conversation_id) VALUES($1,$2,$3,'group',$4)",
+      [queued, ownerId, writer, session],
+    );
+    await pool.query(
+      `INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id) VALUES($1,$2,'user','Synthetic group deletion',$3,$4)`,
+      [randomUUID(), ownerId, threadId, queued],
+    );
+    let deletion: { text: string; error?: string } | undefined;
+    behaviours.set('Synthetic group deletion', async (entry) => {
+      deletion = await tool(entry, 'apps', {
+        action: 'GMAIL_DELETE_MESSAGE',
+        args: { connectionId: gmail, message_id: 'synthetic-message' },
+      });
+    });
+    const wake = await send('Synthetic wake the group turn');
+    await finished(wake.json().turnId);
+    await finished(queued, 'the group turn');
+    assert.equal(deletion?.error, approvalPlaceError('Writer'));
+    assert.equal(
+      (await pool.query('SELECT count(*)::int AS n FROM approvals WHERE turn_id=$1', [queued]))
+        .rows[0].n,
+      0,
+    );
+  });
+
+  await t.test('the wired wake-check evaluator reads nothing once the scope narrows', async () => {
+    const keeper = await create({ name: 'Keeper', role: 'Watches files' });
+    const watch = await startTask(keeper, 'Synthetic keeper watch');
+    const threadId = (await thread.activeThread()).id;
+    await pool.query(
+      `UPDATE tasks SET wake_check='{"kind":"file_exists","target":"done.txt"}'::jsonb WHERE id=$1`,
+      [watch.task.id],
+    );
+    await narrow(keeper, { apps: [], tools: ['memory'], skills: [], mcp: [] });
+    const folder = join(process.env.NOD_DATA_ROOT!, 'workspaces', threadId, 'tasks', watch.task.id);
+    await mkdir(folder, { recursive: true });
+    await writeFile(join(folder, 'done.txt'), 'Synthetic result');
+    await pool.query(
+      "UPDATE tasks SET next_check=date_trunc('second',now())-interval '1 minute' WHERE id=$1",
+      [watch.task.id],
+    );
+    const drain = await send('Synthetic wake the planned checks');
+    await finished(drain.json().turnId);
+    const after = await until(
+      async () =>
+        (await pool.query('SELECT wake_check FROM tasks WHERE id=$1', [watch.task.id])).rows[0]
+          .wake_check as { failures?: number } | null,
+      (value) => Boolean(value?.failures),
+      'the refused wake check',
+    );
+    assert.equal(after?.failures, 1);
+    assert.equal(await queuedIn(watch.child.session_id), 0);
+  });
+
+  await t.test('the payment form refuses a code once Payments leaves the scope', async () => {
+    const { outOfScope } = await import('../src/shared/crew/scope.ts');
+    const saved = await request('POST', '/api/vault', {
+      kind: 'card',
+      label: 'Synthetic card',
+      cardholder: 'Synthetic owner',
+      cardNumber: '4111111111111111',
+      expiryMonth: 12,
+      expiryYear: new Date().getUTCFullYear() + 3,
+    });
+    assert.equal(saved.statusCode, 200, saved.body);
+    const shopper = await create({
+      name: 'Shopper',
+      role: 'Buys supplies',
+      scope: { apps: [], tools: ['payments'], skills: [], mcp: [] },
+    });
+    const threadId = (await thread.activeThread()).id;
+    const session = randomUUID();
+    const turnId = randomUUID();
+    await pool.query(
+      `INSERT INTO turns(id,owner_id,thread_id,session_id,source,prompt,status,channel,started_at)
+       VALUES($1,$2,$3,$4,'user','Synthetic purchase','running','web',now())`,
+      [turnId, ownerId, threadId, session],
+    );
+    await pool.query(
+      "INSERT INTO crew_turns(turn_id,owner_id,agent_id,place,conversation_id) VALUES($1,$2,$3,'chat',$4)",
+      [turnId, ownerId, shopper, session],
+    );
+    const id = randomUUID();
+    await pool.query(
+      `INSERT INTO vault_payments(id,owner_id,thread_id,turn_id,origin,amount_minor,currency,card_id,fields,document,destinations,card_version)
+       VALUES($1,$2,$3,$4,'https://shop.example',1000,'EUR',$5,'{}','fixture','{}','1')`,
+      [id, ownerId, threadId, turnId, saved.json().id],
+    );
+    await narrow(shopper, { apps: [], tools: [], skills: [], mcp: [] });
+    const fills = computerCalls.length;
+    const refused = await request('POST', `/api/payment-requests/${id}`, { code: '123' });
+    assert.equal(refused.statusCode, 409, refused.body);
+    assert.equal(refused.json().error, outOfScope('the Payments group', 'Shopper'));
+    assert.equal(
+      (await pool.query('SELECT status FROM vault_payments WHERE id=$1', [id])).rows[0].status,
+      'expired',
+    );
+    assert.deepEqual(computerCalls.slice(fills), []);
+    await pool.query("UPDATE turns SET status='cancelled' WHERE id=$1", [turnId]);
+  });
+
+  await t.test(
+    'a scope edit gives up with a clear error while a reply holds the agent',
+    async () => {
+      const { busyScopeError } = await import('../src/server/crew/scope-gate.ts');
+      const holder = await create({ name: 'Holder', role: 'Replies with files' });
+      const threadId = (await thread.activeThread()).id;
+      const session = randomUUID();
+      const turnId = randomUUID();
+      await pool.query(
+        `INSERT INTO turns(id,owner_id,thread_id,session_id,source,prompt,status,channel,started_at)
+       VALUES($1,$2,$3,$4,'user','Synthetic reply with files','running','web',now())`,
+        [turnId, ownerId, threadId, session],
+      );
+      await pool.query(
+        "INSERT INTO crew_turns(turn_id,owner_id,agent_id,place,conversation_id) VALUES($1,$2,$3,'chat',$4)",
+        [turnId, ownerId, holder, session],
+      );
+      const holding = createCrewGuard(pool, ownerId);
+      const replyFiles = holding.dispatchers(
+        {} as Parameters<typeof holding.dispatchers>[0],
+      ).replyFiles!;
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        assert.equal(await replyFiles(turnId, client), undefined);
+        const started = Date.now();
+        const patched = await request('PATCH', `/api/crew/agents/${holder}`, {
+          scope: { apps: [], tools: [], skills: [], mcp: [] },
+        });
+        assert.equal(patched.statusCode, 409, patched.body);
+        assert.equal(patched.json().error ?? patched.json().message, busyScopeError);
+        assert.ok(Date.now() - started < 20_000);
+        await client.query('COMMIT');
+      } finally {
+        client.release();
+      }
+      assert.equal(
+        (await pool.query('SELECT scope FROM crew_agents WHERE id=$1', [holder])).rows[0].scope
+          .tools,
+        'all',
+      );
+      await pool.query("UPDATE turns SET status='cancelled' WHERE id=$1", [turnId]);
+    },
+  );
+
+  await t.test('a reply shares workspace files only with the Workspace group', async () => {
+    const { outOfScope } = await import('../src/shared/crew/scope.ts');
+    const threadId = (await thread.activeThread()).id;
+    const reply = `Here is [the synthetic report](/workspace/${threadId}/synthetic-report.txt).`;
+    behaviours.set('Synthetic shared report', async () => reply);
+    const count = async () =>
+      (await pool.query('SELECT count(*)::int AS n FROM artifacts WHERE owner_id=$1', [ownerId]))
+        .rows[0].n as number;
+    const answer = async (turnId: string) =>
+      (
+        await pool.query(
+          "SELECT text FROM messages WHERE turn_id=$1 AND role='assistant' ORDER BY created_at DESC LIMIT 1",
+          [turnId],
+        )
+      ).rows[0]?.text as string;
+    const before = await count();
+    const refused = await send('Synthetic shared report', inbox);
+    await finished(refused.json().turnId);
+    const text = await answer(refused.json().turnId);
+    assert.ok(text.endsWith(outOfScope('the Workspace group', 'Inbox')), text);
+    assert.equal(await count(), before);
+    const allowed = await send('Synthetic shared report', writer);
+    await finished(allowed.json().turnId);
+    assert.equal(await count(), before + 1, await answer(allowed.json().turnId));
+  });
+}
+
+async function scopeCases(t: TestContext, db: typeof import('../src/server/db.ts')) {
+  const thread = await import('../src/server/thread.ts');
+  const { createApprovals } = await import('../src/server/approvals.ts');
+  const { createTasks } = await import('../src/server/tasks.ts');
+  const { createCrewGuard, approvalPlaceError } = await import('../src/server/crew/guard.ts');
+  const { outOfScope, noLongerInScope } = await import('../src/shared/crew/scope.ts');
+  const { ownerId } = await import('../src/server/config.ts');
+  const pool = db.pool;
+  const threadId = (await thread.activeThread()).id;
+  const gmail = randomUUID();
+  const calendar = randomUUID();
+  const guard = createCrewGuard(pool, ownerId, {
+    apps: async () => [
+      { slug: 'gmail', name: 'Gmail', connectionId: gmail },
+      { slug: 'googlecalendar', name: 'Google Calendar', connectionId: calendar },
+    ],
+    coreSkills: () => ['connected-apps'],
+  });
+  const agent = async (name: string, scope: unknown, archived = false) =>
+    (
+      await pool.query(
+        `INSERT INTO crew_agents(owner_id,name,accent,scope,archived_at)
+         VALUES($1,$2,'teal',$3::jsonb,CASE WHEN $4::boolean THEN now() END) RETURNING id`,
+        [ownerId, name, JSON.stringify(scope), archived],
+      )
+    ).rows[0].id as string;
+  const turn = async (
+    agentId: string,
+    place = 'chat',
+    input: { source?: string; status?: string; background?: boolean } = {},
+  ) => {
+    const id = randomUUID();
+    const session = randomUUID();
+    await pool.query(
+      `INSERT INTO turns(id,owner_id,thread_id,session_id,source,prompt,status,background,channel,started_at)
+       VALUES($1,$2,$3,$4,$5,'Synthetic scoped turn',$6,$7,'web',now())`,
+      [
+        id,
+        ownerId,
+        threadId,
+        session,
+        input.source ?? 'user',
+        input.status ?? 'running',
+        input.background ?? false,
+      ],
+    );
+    await pool.query(
+      'INSERT INTO crew_turns(turn_id,owner_id,agent_id,place,conversation_id) VALUES($1,$2,$3,$4,$5)',
+      [id, ownerId, agentId, place, session],
+    );
+    return { turnId: id, threadId, session };
+  };
+  const courier = await agent('Courier', {
+    apps: ['gmail'],
+    tools: ['apps', 'memory'],
+    skills: [],
+    mcp: [],
+  });
+  const rover = await agent('Rover', {
+    apps: [],
+    tools: ['browser', 'sign_in', 'payments', 'web', 'workspace'],
+    skills: [],
+    mcp: [],
+  });
+  const generalist = await agent('Generalist', allScope);
+  const archivist = await agent('Archivist', allScope, true);
+  const courierTurn = await turn(courier);
+  const roverTurn = await turn(rover);
+  const generalistTurn = await turn(generalist);
+  const calls: string[] = [];
+  const inner = {
+    integration: async (_turn: unknown, action: string, args: Record<string, unknown>) => {
+      calls.push(`integration:${action}`);
+      return { ran: action, args };
+    },
+    manage: async (_turn: unknown, action: string) => {
+      calls.push(`manage:${action}`);
+      return { ran: action };
+    },
+    browserStep: async () => {
+      calls.push('browserStep');
+      return { ran: 'browser' };
+    },
+    requestCredential: async () => {
+      calls.push('requestCredential');
+      return { handoff: true };
+    },
+    requestPayment: async () => {
+      calls.push('requestPayment');
+      return { ran: 'payment' };
+    },
+    connections: async (action: string, service?: string, _turn?: unknown, proposal?: unknown) => {
+      calls.push(`connections:${action}`);
+      return { ran: action, service, ...(proposal === undefined ? {} : { proposal }) };
+    },
+    task: async (_turn: unknown, input: unknown) => {
+      calls.push('task');
+      return { ran: input };
+    },
+  } as unknown as Parameters<typeof guard.dispatchers>[0];
+  const guarded = guard.dispatchers(inner);
+  const signal = new AbortController().signal;
+  const provenance = { sourceMessageId: null, signal };
+  const watched = randomUUID();
+  const server = randomUUID();
+  type Call = (dispatchers: typeof inner, turn: { turnId: string; threadId: string }) => unknown;
+  const operations: Record<string, Call> = {
+    gmail: (d, turn) =>
+      d.integration(turn, 'GMAIL_SEND_EMAIL', { connectionId: gmail }, { signal }),
+    outlook: (d, turn) => d.integration(turn, 'OUTLOOK_SEND_EMAIL', {}, { signal }),
+    calendar: (d, turn) =>
+      d.integration(turn, 'GOOGLECALENDAR_EVENTS_LIST', { connectionId: calendar }, { signal }),
+    crossed: (d, turn) =>
+      d.integration(turn, 'GMAIL_SEND_EMAIL', { connectionId: calendar }, { signal }),
+    mcp: (d, turn) =>
+      d.integration(
+        turn,
+        'CONNECTED_MCP_CALL',
+        { connectionId: server, pathId: server, tool: 'list', input: {} },
+        { signal },
+      ),
+    http: (d, turn) =>
+      d.integration(turn, 'CONNECTED_HTTP', { connectionId: calendar }, { signal }),
+    unmapped: (d, turn) => d.integration(turn, 'frobnicate', {}, { signal }),
+    search: (d, turn) =>
+      d.integration(turn, 'SEARCH_TOOLS', { query: 'events', connectionId: calendar }, { signal }),
+    desktop: (d, turn) => d.integration(turn, 'COMPUTER_SCREENSHOT', {}, { signal }),
+    memory: (d, turn) => d.manage(turn, 'memory_find', { query: 'synthetic' }, provenance),
+    schedule: (d, turn) => d.manage(turn, 'schedule_create', {}, provenance),
+    list: (d, turn) => d.connections!('list', undefined, turn),
+    connect: (d, turn) => d.connections!('connect', 'gmail', turn),
+    connectOther: (d, turn) => d.connections!('connect', 'googlecalendar', turn),
+    browser: (d, turn) => d.browserStep(turn, {} as never, signal),
+    signIn: (d, turn) => d.requestCredential(turn, {} as never),
+    pay: (d, turn) => d.requestPayment!(turn, {}, async () => {}),
+    url: (d, turn) =>
+      d.task!(
+        turn,
+        {
+          action: 'update',
+          id: watched,
+          wakeCheck: { kind: 'url_change', target: 'https://example.com/jobs' },
+        },
+        null,
+      ),
+    file: (d, turn) =>
+      d.task!(
+        turn,
+        {
+          action: 'update',
+          id: watched,
+          wakeCheck: { kind: 'file_exists', target: 'done.txt' },
+        },
+        null,
+      ),
+  };
+  const outcome = async (call: () => unknown) => {
+    try {
+      return { result: await call() };
+    } catch (error) {
+      return { error: (error as Error).message, notRun: (error as { notRun?: boolean }).notRun };
+    }
+  };
+
+  await t.test('every dispatcher refuses out-of-scope work before any service call', async () => {
+    const refusals: Record<string, Record<string, RegExp | string>> = {
+      Courier: {
+        outlook: outOfScope('Outlook', 'Courier'),
+        calendar: outOfScope('Google Calendar', 'Courier'),
+        crossed: outOfScope('Google Calendar', 'Courier'),
+        mcp: outOfScope('this MCP server', 'Courier'),
+        http: outOfScope('Google Calendar', 'Courier'),
+        search: outOfScope('Google Calendar', 'Courier'),
+        unmapped: /a tool or action that has no scope group yet, which is outside Courier's scope/,
+        desktop: /primary agent only/,
+        schedule: /primary agent only/,
+        connectOther: outOfScope('Google Calendar', 'Courier'),
+        browser: outOfScope('the browser', 'Courier'),
+        signIn: outOfScope('the Sign-in group', 'Courier'),
+        pay: outOfScope('the Payments group', 'Courier'),
+        url: outOfScope('the Web group', 'Courier'),
+        file: outOfScope('the Workspace group', 'Courier'),
+      },
+      Rover: {
+        gmail: outOfScope('the Apps group', 'Rover'),
+        memory: outOfScope('the Memory group', 'Rover'),
+        list: outOfScope('the Apps group', 'Rover'),
+        connect: outOfScope('the Apps group', 'Rover'),
+      },
+    };
+    const turns = { Courier: courierTurn, Rover: roverTurn };
+    for (const [name, expected] of Object.entries(refusals))
+      for (const [operation, message] of Object.entries(expected)) {
+        const seen = await outcome(() =>
+          operations[operation]!(guarded, turns[name as keyof typeof turns]),
+        );
+        assert.ok('error' in seen, `${name} ${operation} was not refused`);
+        if (typeof message === 'string') assert.equal(seen.error, message, `${name} ${operation}`);
+        else assert.match(seen.error!, message, `${name} ${operation}`);
+        assert.equal(seen.notRun, true, `${name} ${operation}`);
+      }
+    assert.deepEqual(calls, []);
+  });
+
+  await t.test(
+    'in scope, every dispatcher gives the result it gives without the guard',
+    async () => {
+      const allowed: Record<string, string[]> = {
+        Courier: ['gmail', 'memory', 'connect'],
+        Rover: ['browser', 'signIn', 'pay', 'url', 'file'],
+        Generalist: Object.keys(operations).filter(
+          (operation) => !['desktop', 'schedule'].includes(operation),
+        ),
+      };
+      const turns = { Courier: courierTurn, Rover: roverTurn, Generalist: generalistTurn };
+      for (const [name, list] of Object.entries(allowed))
+        for (const operation of list) {
+          const turn = turns[name as keyof typeof turns];
+          const wrapped = await outcome(() => operations[operation]!(guarded, turn));
+          const plain = await outcome(() => operations[operation]!(inner, turn));
+          assert.ok('result' in wrapped, `${name} ${operation}`);
+          assert.deepEqual(wrapped, plain, `${name} ${operation}`);
+        }
+    },
+  );
+
+  await t.test('a turn’s lists and its file and audio callbacks follow its scope', async () => {
+    let made = 0;
+    const callbacks = (turnId: string) => ({
+      turnId,
+      connectedApps: [
+        { slug: 'gmail', name: 'Gmail' },
+        { slug: 'googlecalendar', name: 'Google Calendar' },
+      ] as never,
+      mcpServers: [{ connectionId: server }, { connectionId: randomUUID() }] as never,
+      learnedSkills: [
+        { name: 'synthetic-sorting', description: 'Synthetic' },
+        { name: 'synthetic-travel', description: 'Synthetic' },
+      ],
+      publish: async () => {
+        made++;
+        return {} as never;
+      },
+      createAudio: async () => {
+        made++;
+        return {} as never;
+      },
+    });
+    const profile = (id: string, name: string, scope: RuntimeAgent['scope']): RuntimeAgent => ({
+      id,
+      name,
+      role: '',
+      persona: '',
+      primary: false,
+      place: 'chat',
+      scope,
+      roster: [],
+    });
+    const scoped = guard.context(
+      profile(courier, 'Courier', {
+        apps: ['gmail'],
+        tools: ['apps', 'memory'],
+        skills: ['synthetic-sorting'],
+        mcp: [server],
+      }),
+      callbacks(courierTurn.turnId),
+    );
+    const refused = { message: outOfScope('the Workspace group', 'Courier') };
+    await assert.rejects(scoped.publish!('synthetic-note.txt'), refused);
+    await assert.rejects(scoped.createAudio!('Synthetic audio'), refused);
+    assert.equal(made, 0);
+    assert.deepEqual(
+      scoped.connectedApps!.map((app) => app.slug),
+      ['gmail'],
+    );
+    assert.deepEqual(
+      scoped.mcpServers!.map((entry) => entry.connectionId),
+      [server],
+    );
+    assert.deepEqual(
+      scoped.learnedSkills!.map((skill) => skill.name),
+      ['synthetic-sorting'],
+    );
+    const allowed = guard.context(
+      profile(rover, 'Rover', { apps: [], tools: ['workspace'], skills: [], mcp: [] }),
+      callbacks(roverTurn.turnId),
+    );
+    await allowed.publish!('synthetic-note.txt');
+    await allowed.createAudio!('Synthetic audio');
+    assert.equal(made, 2);
+    assert.deepEqual(guard.context(undefined, callbacks(generalistTurn.turnId)), {});
+    assert.deepEqual(
+      guard.context(
+        profile(rover, 'Rover', { apps: 'all', tools: ['workspace'], skills: [], mcp: [] }),
+        callbacks(roverTurn.turnId),
+      ).connectedApps,
+      [],
+    );
+  });
+
+  await t.test('the trust wrapper never answers run when the checker did not', async () => {
+    const checks: string[] = [];
+    const answers = {
+      run: { confirm: false as const, basis: { kind: 'owner' } },
+      ask: { confirm: true as const, reason: 'uncovered' },
+    };
+    const checker = (answer: keyof typeof answers | 'refuse') => ({
+      check: async (_turn: { turnId: string }, action: string, _args: Record<string, unknown>) => {
+        checks.push(action);
+        if (answer === 'refuse') throw new Error('Synthetic refusal.');
+        return answers[answer];
+      },
+    });
+    const refused = await outcome(() =>
+      guard.trust(checker('run')).check(courierTurn, 'OUTLOOK_SEND_EMAIL', {}),
+    );
+    assert.equal((refused as { error?: string }).error, outOfScope('Outlook', 'Courier'));
+    assert.deepEqual(checks, []);
+    for (const answer of ['run', 'ask'] as const)
+      assert.deepEqual(
+        await guard
+          .trust(checker(answer))
+          .check(courierTurn, 'GMAIL_SEND_EMAIL', { connectionId: gmail }),
+        answers[answer],
+      );
+    const group = await turn(courier, 'group');
+    const note = await turn(courier, 'note');
+    const archived = await turn(archivist, 'chat');
+    for (const acting of [courierTurn, roverTurn, generalistTurn, group, note, archived])
+      for (const answer of ['ask', 'refuse'] as const)
+        for (const action of ['GMAIL_SEND_EMAIL', 'OUTLOOK_SEND_EMAIL', 'NOD_browser']) {
+          const seen = await outcome(() =>
+            guard.trust(checker(answer)).check(acting, action, { connectionId: gmail }),
+          );
+          assert.ok(
+            !('result' in seen) || (seen.result as { confirm: boolean }).confirm,
+            `${action} ran`,
+          );
+        }
+    for (const acting of [group, note])
+      assert.equal(
+        (
+          await outcome(() =>
+            guard.trust(checker('ask')).check(acting, 'GMAIL_SEND_EMAIL', { connectionId: gmail }),
+          )
+        ).error,
+        approvalPlaceError('Courier'),
+      );
+  });
+
+  await t.test('no approval card is created for an archived agent or a group turn', async () => {
+    let described = 0;
+    let executed = 0;
+    const approvals = await createApprovals(
+      async () => {
+        executed++;
+        return {};
+      },
+      undefined,
+      async () => undefined,
+      guard.describe(async () => {
+        described++;
+        return 'Can I send the synthetic reply?';
+      }),
+    );
+    for (const [acting, name] of [
+      [await turn(archivist, 'event', { source: 'event', background: true }), 'Archivist'],
+      [await turn(courier, 'group', { source: 'event', background: true }), 'Courier'],
+    ] as const) {
+      await assert.rejects(
+        approvals.request(acting, 'GMAIL_SEND_EMAIL', {
+          recipient_email: 'landlord@example.com',
+          body: 'Synthetic reply',
+        }),
+        (error: Error & { notRun?: boolean }) =>
+          error.message === approvalPlaceError(name) && error.notRun === true,
+      );
+      for (const table of ['approvals', 'messages'])
+        assert.equal(
+          (
+            await pool.query(`SELECT count(*)::int AS n FROM ${table} WHERE turn_id=$1`, [
+              acting.turnId,
+            ])
+          ).rows[0].n,
+          0,
+          table,
+        );
+    }
+    assert.equal(described, 0);
+    assert.equal(executed, 0);
+  });
+
+  await t.test('a narrowed scope stops planned checks, schedule-run tasks included', async () => {
+    const ranger = await agent('Ranger', { apps: [], tools: ['web'], skills: [], mcp: [] });
+    const chatTask = await turn(ranger, 'task', { source: 'task', status: 'succeeded' });
+    const runTask = await turn(ranger, 'schedule', { source: 'schedule', status: 'succeeded' });
+    const task = async (bound: { turnId: string; session: string }) => {
+      const id = randomUUID();
+      await pool.query(
+        `INSERT INTO tasks(id,owner_id,turn_id,session_id,title,done_when,now_text,next_check,wake_check)
+         VALUES($1,$2,$3,$4,'Synthetic watch','A change is seen.','Watching',date_trunc('second',now())-interval '1 minute',$5::jsonb)`,
+        [
+          id,
+          ownerId,
+          bound.turnId,
+          bound.session,
+          JSON.stringify({ kind: 'url_change', target: 'https://example.com/jobs' }),
+        ],
+      );
+      return id;
+    };
+    const ids = [await task(chatTask), await task(runTask)];
+    const fetched: string[] = [];
+    const tasks = createTasks({
+      pool,
+      ownerId,
+      evaluateWakeCheck: guard.wakeCheck(async (_thread, taskId) => {
+        fetched.push(taskId);
+        return { changed: false, baseline: 'synthetic' };
+      }),
+    });
+    await tasks.resumeDue(threadId);
+    assert.deepEqual(fetched.sort(), [...ids].sort());
+    await pool.query(
+      `UPDATE crew_agents SET scope='{"apps":[],"tools":[],"skills":[],"mcp":[]}'::jsonb WHERE id=$1`,
+      [ranger],
+    );
+    await pool.query(
+      "UPDATE tasks SET next_check=date_trunc('second',now())-interval '1 minute' WHERE id=ANY($1::uuid[])",
+      [ids],
+    );
+    fetched.length = 0;
+    await tasks.resumeDue(threadId);
+    assert.deepEqual(fetched, []);
+    const after = (await pool.query('SELECT wake_check FROM tasks WHERE id=ANY($1::uuid[])', [ids]))
+      .rows as Array<{ wake_check: { failures?: number } }>;
+    for (const row of after) assert.equal(row.wake_check.failures, 1);
+    await assert.rejects(
+      guard.wakeCheck(async () => ({ changed: true }))(threadId, ids[1]!, {
+        kind: 'url_change',
+      }),
+      { message: noLongerInScope('the Web group', 'Ranger') },
+    );
+    await pool.query("UPDATE tasks SET state='cancelled' WHERE id=ANY($1::uuid[])", [ids]);
+  });
+
+  await t.test(
+    'restricted agents see and reach only their apps, servers and proposals',
+    async () => {
+      calls.length = 0;
+      const listedApps = (await guarded.connections!('list', undefined, courierTurn)) as Array<{
+        slug: string;
+      }>;
+      assert.deepEqual(
+        listedApps.map((app) => app.slug),
+        ['gmail'],
+      );
+      const found = (await guarded.connections!(
+        'discover',
+        undefined,
+        courierTurn,
+        undefined,
+        undefined,
+        'mail',
+      )) as { services: Array<{ slug: string }> };
+      assert.deepEqual(
+        found.services.map((app) => app.slug),
+        ['gmail'],
+      );
+      const search = await outcome(() =>
+        guarded.integration(courierTurn, 'SEARCH_TOOLS', { query: 'send' }, { signal }),
+      );
+      assert.match(search.error!, /SEARCH_TOOLS needs the connectionId/);
+      const unknown = await outcome(() =>
+        guarded.integration(
+          courierTurn,
+          'GMAIL_SEND_EMAIL',
+          { connectionId: randomUUID() },
+          { signal },
+        ),
+      );
+      assert.equal(unknown.error, outOfScope('an account that is not one of its apps', 'Courier'));
+      assert.deepEqual(calls, []);
+      let reads = 0;
+      const shifting = {
+        get service() {
+          reads++;
+          return reads === 1 ? 'gmail' : 'googlecalendar';
+        },
+        name: 'Synthetic mail',
+        paths: [],
+      };
+      const proposed = (await guarded.connections!(
+        'propose',
+        undefined,
+        courierTurn,
+        shifting,
+      )) as {
+        proposal: { service: string };
+      };
+      assert.equal(proposed.proposal.service, 'gmail');
+      assert.notEqual(proposed.proposal, shifting);
+      for (const [service, proposal] of [
+        [undefined, { service: 'googlecalendar' }],
+        ['googlecalendar', { service: 'gmail' }],
+        [undefined, { service: 'gmail', connectionId: calendar }],
+      ] as const) {
+        const refused = await outcome(() =>
+          guarded.connections!('propose', service, courierTurn, proposal),
+        );
+        assert.ok('error' in refused, JSON.stringify(proposal));
+      }
+      assert.deepEqual(calls, ['connections:propose']);
+      const contacted: string[] = [];
+      const other = randomUUID();
+      const load = async (only?: (connectionId: string) => boolean) => {
+        for (const id of [server, other]) if (!only || only(id)) contacted.push(id);
+        return [];
+      };
+      await guard.mcpServers(load)(courierTurn.turnId);
+      assert.deepEqual(contacted, []);
+      const linker = await agent('Linker', { apps: [], tools: [], skills: [], mcp: [server] });
+      await guard.mcpServers(load)((await turn(linker)).turnId);
+      assert.deepEqual(contacted, [server]);
+    },
+  );
+
+  await t.test('skill and Nod actions follow the skill scope and archive', async () => {
+    const scribe = await agent('Scribe', {
+      apps: [],
+      tools: ['memory'],
+      skills: ['synthetic-sorting'],
+      mcp: [],
+    });
+    const scribeTurn = await turn(scribe);
+    const archivedTurn = await turn(archivist);
+    calls.length = 0;
+    const manageOutcome = (acting: typeof scribeTurn, action: string, args = {}) =>
+      outcome(() => guarded.manage(acting, action, args, provenance));
+    const allowed: Array<[string, Record<string, unknown>]> = [
+      ['skill_read', { name: 'synthetic-sorting' }],
+      ['skill_patch', { name: 'synthetic-sorting' }],
+      ['skill_save', { name: 'synthetic-sorting' }],
+      ['skill_overlays', { name: 'connected-apps' }],
+      ['skill_overlays', { name: 'synthetic-sorting' }],
+      ['channels_get', {}],
+    ];
+    for (const [action, args] of allowed)
+      assert.ok('result' in (await manageOutcome(scribeTurn, action, args)), action);
+    for (const [action, args] of [
+      ['skill_read', { name: 'synthetic-travel' }],
+      ['skill_patch', { name: 'synthetic-travel' }],
+      ['skill_save', { name: 'synthetic-travel' }],
+      ['skill_save', { name: 'synthetic-sorting', overlayFor: 'travel' }],
+      ['skill_save', { name: 'synthetic-sorting', overlayFor: 'connected-apps' }],
+      ['skill_overlays', { name: 'travel' }],
+    ] as const)
+      assert.ok('error' in (await manageOutcome(scribeTurn, action, args)), action);
+    for (const action of ['channels_get', 'usage_get', 'memory_find', 'bug_report_draft'])
+      assert.match((await manageOutcome(archivedTurn, action)).error ?? '', /is archived/, action);
+    assert.equal(calls.length, allowed.length);
+    assert.ok(
+      'result' in
+        (await manageOutcome(generalistTurn, 'skill_save', {
+          name: 'synthetic-overlay',
+          overlayFor: 'connected-apps',
+        })),
+    );
+    assert.deepEqual(
+      await guard.overlays(scribeTurn, [
+        { name: 'synthetic-sorting' },
+        { name: 'synthetic-travel' },
+      ]),
+      [{ name: 'synthetic-sorting' }],
+    );
+    assert.equal(await guard.overlays(courierTurn, [{ name: 'synthetic-travel' }]), undefined);
+    await assert.rejects(
+      guard.context(
+        {
+          id: archivist,
+          name: 'Archivist',
+          role: '',
+          persona: '',
+          primary: false,
+          place: 'chat',
+          scope: allScope,
+          roster: [],
+        },
+        { turnId: archivedTurn.turnId, publish: async () => ({}) as never },
+      ).withScope!('send_message', {}, async () => 'Synthetic run'),
+      /Archivist is archived/,
+    );
+  });
+
+  await t.test('a planned check of any task action follows the scope', async () => {
+    calls.length = 0;
+    const start = (kind: unknown) => ({
+      action: 'start',
+      title: 'Synthetic watch',
+      doneWhen: 'A change is seen.',
+      wakeCheck: { kind, target: 'https://example.com/jobs' },
+    });
+    for (const input of [start('url_change'), start('file_exists'), start('page_change')])
+      assert.ok(
+        'error' in (await outcome(() => guarded.task!(courierTurn, input, null))),
+        JSON.stringify(input.wakeCheck),
+      );
+    assert.deepEqual(calls, []);
+    await guarded.task!(courierTurn, { action: 'update', id: watched, wakeCheck: null }, null);
+    await guarded.task!(roverTurn, start('url_change'), null);
+    await guarded.task!(generalistTurn, start('page_change'), null);
+    assert.deepEqual(calls, ['task', 'task', 'task']);
+  });
+
+  await t.test('the guard asks the integration which app an action belongs to', async () => {
+    const zoe = await agent('Zoe', { apps: ['zoho'], tools: ['apps'], skills: [], mcp: [] });
+    const zoeTurn = await turn(zoe);
+    const resolved = createCrewGuard(pool, ownerId, {
+      apps: async () => [],
+      appOf: async (action) => {
+        const slug = ['zoho_mail', 'zoho'].find((candidate) =>
+          action.startsWith(`${candidate.toUpperCase()}_`),
+        );
+        if (!slug) throw new Error('This action is outside the connected apps.');
+        return slug;
+      },
+    });
+    await assert.rejects(
+      resolved.integration(zoeTurn, 'ZOHO_MAIL_SEND_EMAIL', {}),
+      /outside Zoe's scope/,
+    );
+    await assert.rejects(resolved.integration(zoeTurn, 'ACME_SEND', {}), /outside Zoe's scope/);
+    await resolved.integration(zoeTurn, 'ZOHO_CRM_LIST_RECORDS', {});
+  });
+
+  await t.test('a malformed stored scope fails closed', async () => {
+    const { readScope, listed } = await import('../src/shared/crew/scope.ts');
+    const stored = { apps: 'not-gmail', tools: 'not-workspace', skills: 'all', mcp: [1] };
+    assert.deepEqual(readScope(stored), { apps: [], tools: [], skills: 'all', mcp: [] });
+    assert.equal(listed('not-gmail', 'gmail'), false);
+    const broken = await agent('Broken', stored);
+    const brokenTurn = await turn(broken);
+    calls.length = 0;
+    for (const operation of ['gmail', 'browser', 'memory', 'url', 'list'])
+      assert.ok(
+        'error' in (await outcome(() => operations[operation]!(guarded, brokenTurn))),
+        operation,
+      );
+    assert.deepEqual(calls, []);
+    const scoped = guard.context(
+      {
+        id: broken,
+        name: 'Broken',
+        role: '',
+        persona: '',
+        primary: false,
+        place: 'chat',
+        scope: readScope(stored),
+        roster: [],
+      },
+      {
+        turnId: brokenTurn.turnId,
+        publish: async () => {
+          throw new Error('Synthetic publish ran.');
+        },
+      },
+    );
+    await assert.rejects(scoped.publish!('synthetic-note.txt'), {
+      message: outOfScope('the Workspace group', 'Broken'),
+    });
+    await assert.rejects(
+      scoped.withScope!('codemode', {}, async () => 'Synthetic run'),
+      /outside Broken's scope/,
+    );
+  });
+
+  await t.test(
+    'a model choice only for the agent’s own task passes the trust wrapper',
+    async () => {
+      let checked = 0;
+      const checker = {
+        check: async (
+          _turn: { turnId: string },
+          _action: string,
+          _args: Record<string, unknown>,
+        ) => {
+          checked++;
+          return { confirm: false as const };
+        },
+      };
+      await guard.trust(checker).check(courierTurn, 'NOD_model_select', { scope: 'task' });
+      for (const scope of ['chat', 'schedule', undefined])
+        await assert.rejects(
+          guard.trust(checker).check(courierTurn, 'NOD_model_select', { scope }),
+          /primary agent only/,
+        );
+      assert.equal(checked, 1);
+    },
+  );
+
+  await t.test('a failed scope check expires a confirmed action as not run', async () => {
+    const failing = createCrewGuard(pool, ownerId, {
+      apps: async () => {
+        throw new Error('Synthetic inventory failure.');
+      },
+    });
+    let ran = 0;
+    await assert.rejects(
+      failing.executor(async () => {
+        ran++;
+        return {};
+      })('GMAIL_SEND_EMAIL', { connectionId: gmail }, courierTurn),
+      (error: Error & { notRun?: boolean }) =>
+        error.notRun === true && /Synthetic inventory failure/.test(error.message),
+    );
+    assert.equal(ran, 0);
+    await assert.rejects(
+      guard.executor(async () => {
+        throw new Error('Synthetic send failure.');
+      })('GMAIL_SEND_EMAIL', { connectionId: gmail }, courierTurn),
+      (error: Error & { notRun?: boolean }) => error.notRun === undefined,
+    );
+  });
+
+  await t.test('a scope edit waits for an admitted action and later actions see it', async () => {
+    const { createCrewStore } = await import('../src/server/crew/store.ts');
+    const store = createCrewStore(pool, ownerId, {
+      connectedApps: async () => [],
+      mcpServers: async () => [],
+      skills: async () => [],
+    });
+    const relay = await agent('Relay', { apps: ['gmail'], tools: ['apps'], skills: [], mcp: [] });
+    const relayTurn = await turn(relay);
+    let release!: () => void;
+    const paused = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let started!: () => void;
+    const running = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const sent: string[] = [];
+    const executor = guard.executor(async (action) => {
+      started();
+      await paused;
+      sent.push(action);
+      return {};
+    });
+    const first = executor('GMAIL_SEND_EMAIL', { connectionId: gmail }, relayTurn);
+    await running;
+    let edited = false;
+    const edit = store
+      .update(relay, { scope: { apps: [], tools: ['apps'], skills: [], mcp: [] } })
+      .then(() => {
+        edited = true;
+      });
+    await delay(300);
+    assert.equal(edited, false);
+    assert.deepEqual(
+      (await pool.query('SELECT scope FROM crew_agents WHERE id=$1', [relay])).rows[0].scope.apps,
+      ['gmail'],
+    );
+    release();
+    await first;
+    await edit;
+    assert.deepEqual(sent, ['GMAIL_SEND_EMAIL']);
+    await assert.rejects(executor('GMAIL_SEND_EMAIL', { connectionId: gmail }, relayTurn), {
+      message: noLongerInScope('Gmail', 'Relay'),
+    });
+    assert.deepEqual(sent, ['GMAIL_SEND_EMAIL']);
+  });
+
+  await t.test('a payment code cannot be used after Payments leaves the scope', async () => {
+    const { createPayments } = await import('../src/server/payments.ts');
+    let used = 0;
+    let read = 0;
+    const payments = await createPayments(pool, {
+      ownerId,
+      uses: {
+        run: async () => {
+          used++;
+        },
+      } as never,
+      present: async () => ({ question: 'Synthetic payment?', action: 'Pay' }),
+      page: async () => ({ origin: 'https://shop.example', url: 'https://shop.example' }) as never,
+      destinations: async () => ({ document: 'fixture', destinations: {} }),
+      capture: async () => new Uint8Array(),
+      cards: async () =>
+        [{ id: 'synthetic-card', brand: 'Visa', last4: '4242', label: 'Synthetic' }] as never,
+      card: async () => {
+        read++;
+        return {} as never;
+      },
+      fill: async () => {},
+      resume: async () => {},
+      record: async () => {},
+      admit: (turnId, run) => guard.hold(turnId, 'payments', 'a payment', run),
+    });
+    const buyer = await agent('Buyer', { apps: [], tools: ['payments'], skills: [], mcp: [] });
+    const buyerTurn = await turn(buyer);
+    const request = async () => {
+      const id = randomUUID();
+      await pool.query(
+        `INSERT INTO vault_payments(id,owner_id,thread_id,turn_id,origin,amount_minor,currency,card_id,fields,document,destinations,card_version)
+         VALUES($1,$2,$3,$4,'https://shop.example',1000,'EUR','synthetic-card','{}','fixture','{}','1')`,
+        [id, ownerId, threadId, buyerTurn.turnId],
+      );
+      return id;
+    };
+    const allowed = await request();
+    assert.deepEqual(await payments.submitCode(buyerTurn.turnId, '123', allowed), {
+      status: 'submitted',
+    });
+    assert.equal(used, 1);
+    const revoked = await request();
+    await pool.query(
+      `UPDATE crew_agents SET scope='{"apps":[],"tools":[],"skills":[],"mcp":[]}'::jsonb WHERE id=$1`,
+      [buyer],
+    );
+    assert.deepEqual(await payments.submitCode(buyerTurn.turnId, '123', revoked), {
+      status: 'unavailable',
+    });
+    assert.equal(used, 1);
+    assert.equal(read, 0);
+    assert.equal(
+      (await pool.query('SELECT status FROM vault_payments WHERE id=$1', [revoked])).rows[0].status,
+      'expired',
+    );
+  });
+
+  await t.test(
+    'a waiting edit stops new actions, lets nested ones through and is not starved',
+    async () => {
+      const { createCrewStore } = await import('../src/server/crew/store.ts');
+      const { exclusiveScope, busyScopeError } = await import('../src/server/crew/scope-gate.ts');
+      const store = createCrewStore(pool, ownerId, {
+        connectedApps: async () => [],
+        mcpServers: async () => [],
+        skills: async () => [],
+      });
+      const pacer = await agent('Pacer', { apps: ['gmail'], tools: ['apps'], skills: [], mcp: [] });
+      const busy = await turn(pacer);
+      const other = await turn(pacer);
+      let release!: () => void;
+      const paused = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let started!: () => void;
+      const running = new Promise<void>((resolve) => {
+        started = resolve;
+      });
+      const order: string[] = [];
+      let nested: unknown;
+      const first = guard.hold(busy.turnId, 'apps', 'a synthetic action', async () => {
+        started();
+        await paused;
+        nested = await guard.hold(busy.turnId, 'apps', 'a nested action', async () => 'nested');
+        order.push('first');
+      });
+      await running;
+      const edit = store
+        .update(pacer, { scope: { apps: [], tools: [], skills: [], mcp: [] } })
+        .then(() => order.push('edit'));
+      await delay(100);
+      const blocked = outcome(() =>
+        guard.hold(other.turnId, 'apps', 'a new action', async () => order.push('new')),
+      );
+      await delay(200);
+      assert.deepEqual(order, []);
+      release();
+      await first;
+      await edit;
+      const late = await blocked;
+      assert.equal(nested, 'nested');
+      assert.deepEqual(order, ['first', 'edit']);
+      assert.equal(late.error, outOfScope('the Apps group', 'Pacer'));
+      await store.update(pacer, {
+        scope: { apps: ['gmail'], tools: ['apps'], skills: [], mcp: [] },
+      });
+      let calls = 0;
+      let stop = false;
+      const overlapping = (async () => {
+        const pending: Promise<unknown>[] = [];
+        while (!stop) {
+          pending.push(
+            guard
+              .hold(busy.turnId, 'apps', 'an overlapping action', async () => {
+                calls++;
+                await delay(60);
+              })
+              .catch(() => undefined),
+          );
+          await delay(30);
+        }
+        await Promise.all(pending);
+      })();
+      await delay(100);
+      const narrowed = await Promise.race([
+        store
+          .update(pacer, { scope: { apps: [], tools: [], skills: [], mcp: [] } })
+          .then(() => 'edited'),
+        delay(3000).then(() => 'starved'),
+      ]);
+      const counted = calls;
+      await delay(150);
+      stop = true;
+      await overlapping;
+      assert.equal(narrowed, 'edited');
+      assert.equal(calls, counted);
+      await store.update(pacer, {
+        scope: { apps: ['gmail'], tools: ['apps'], skills: [], mcp: [] },
+      });
+      let unblock!: () => void;
+      const stuck = guard
+        .hold(
+          other.turnId,
+          'apps',
+          'a stuck action',
+          () =>
+            new Promise<void>((resolve) => {
+              unblock = resolve;
+            }),
+        )
+        .catch(() => undefined);
+      await delay(50);
+      await assert.rejects(
+        exclusiveScope(pacer, async () => 'edited', 100),
+        {
+          message: busyScopeError,
+        },
+      );
+      unblock();
+      await stuck;
+    },
+  );
+
+  await t.test('a long command starts under the scope lease without holding it', async () => {
+    const { exclusiveScope, busyScopeError } = await import('../src/server/crew/scope-gate.ts');
+    const runner = await agent('Runner', {
+      apps: [],
+      tools: ['workspace', 'helpers'],
+      skills: [],
+      mcp: [],
+    });
+    const runnerTurn = await turn(runner);
+    const scoped = guard.context(
+      {
+        id: runner,
+        name: 'Runner',
+        role: '',
+        persona: '',
+        primary: false,
+        place: 'chat',
+        scope: { apps: [], tools: ['workspace', 'helpers'], skills: [], mcp: [] },
+        roster: [],
+      },
+      { turnId: runnerTurn.turnId, publish: async () => ({}) as never },
+    );
+    for (const name of ['bash', 'codemode', 'delegate']) {
+      let leased: string | undefined;
+      let finish!: () => void;
+      const done = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      const result = scoped.withScope!(name, {}, async () => {
+        leased = await exclusiveScope(runner, async () => 'free', 50).catch(
+          (error: Error) => error.message,
+        );
+        await done;
+        return name;
+      });
+      await delay(1300);
+      assert.equal(leased, busyScopeError, name);
+      assert.equal(await exclusiveScope(runner, async () => 'free', 200), 'free', name);
+      finish();
+      assert.equal(await result, name);
+    }
+  });
+
+  await t.test('a scope check paused before an action keeps an edit waiting', async () => {
+    const { createCrewStore } = await import('../src/server/crew/store.ts');
+    const store = createCrewStore(pool, ownerId, {
+      connectedApps: async () => [],
+      mcpServers: async () => [],
+      skills: async () => [],
+    });
+    const sender = await agent('Sender', { apps: ['gmail'], tools: ['apps'], skills: [], mcp: [] });
+    const sendTurn = await turn(sender);
+    let release!: () => void;
+    const paused = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let reached!: () => void;
+    const reading = new Promise<void>((resolve) => {
+      reached = resolve;
+    });
+    const slow = createCrewGuard(pool, ownerId, {
+      apps: async () => {
+        reached();
+        await paused;
+        return [{ slug: 'gmail', name: 'Gmail', connectionId: gmail }];
+      },
+    });
+    const sent: string[] = [];
+    const executor = slow.executor(async (action) => {
+      sent.push(action);
+      return {};
+    });
+    const confirmed = executor('GMAIL_SEND_EMAIL', { connectionId: gmail }, sendTurn);
+    await reading;
+    let edited = false;
+    const edit = store
+      .update(sender, { scope: { apps: [], tools: ['apps'], skills: [], mcp: [] } })
+      .then(() => {
+        edited = true;
+      });
+    await delay(200);
+    assert.equal(edited, false);
+    release();
+    await confirmed;
+    await edit;
+    assert.deepEqual(sent, ['GMAIL_SEND_EMAIL']);
+    await assert.rejects(executor('GMAIL_SEND_EMAIL', { connectionId: gmail }, sendTurn), {
+      message: noLongerInScope('Gmail', 'Sender'),
+    });
+    assert.deepEqual(sent, ['GMAIL_SEND_EMAIL']);
+  });
+
+  await t.test('a planned check and a reply file publication hold the scope', async () => {
+    const { createCrewStore } = await import('../src/server/crew/store.ts');
+    const store = createCrewStore(pool, ownerId, {
+      connectedApps: async () => [],
+      mcpServers: async () => [],
+      skills: async () => [],
+    });
+    const watcher = await agent('Watcher', {
+      apps: [],
+      tools: ['web', 'workspace'],
+      skills: [],
+      mcp: [],
+    });
+    const taskTurn = await turn(watcher, 'task', { source: 'task', status: 'succeeded' });
+    const taskId = randomUUID();
+    await pool.query(
+      `INSERT INTO tasks(id,owner_id,turn_id,session_id,title,done_when,now_text)
+       VALUES($1,$2,$3,$4,'Synthetic watch','A change is seen.','Watching')`,
+      [taskId, ownerId, taskTurn.turnId, taskTurn.session],
+    );
+    let release!: () => void;
+    const paused = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let started!: () => void;
+    const fetching = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const evaluate = guard.wakeCheck(async () => {
+      started();
+      await paused;
+      return { changed: false };
+    });
+    const evaluation = evaluate(threadId, taskId, { kind: 'url_change' });
+    await fetching;
+    let edited = false;
+    const edit = store
+      .update(watcher, { scope: { apps: [], tools: ['workspace'], skills: [], mcp: [] } })
+      .then(() => {
+        edited = true;
+      });
+    await delay(200);
+    assert.equal(edited, false);
+    release();
+    await evaluation;
+    await edit;
+    await assert.rejects(evaluate(threadId, taskId, { kind: 'url_change' }), {
+      message: noLongerInScope('the Web group', 'Watcher'),
+    });
+    const replyTurn = await turn(watcher);
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      assert.equal(await guarded.replyFiles!(replyTurn.turnId, client), undefined);
+      let narrowed = false;
+      const narrowing = store
+        .update(watcher, { scope: { apps: [], tools: [], skills: [], mcp: [] } })
+        .then(() => {
+          narrowed = true;
+        });
+      await delay(200);
+      assert.equal(narrowed, false);
+      await client.query('COMMIT');
+      await narrowing;
+    } finally {
+      client.release();
+    }
+    const after = await pool.connect();
+    try {
+      await after.query('BEGIN');
+      assert.equal(
+        await guarded.replyFiles!(replyTurn.turnId, after),
+        outOfScope('the Workspace group', 'Watcher'),
+      );
+      await after.query('COMMIT');
+    } finally {
+      after.release();
+    }
+  });
+
+  await t.test(
+    'app search sees only allowed MCP servers and saved accounts reconnect',
+    async () => {
+      const { mcpAllowance } = await import('../src/server/crew/scope-gate.ts');
+      const saved = randomUUID();
+      const seen: Array<boolean | undefined> = [];
+      const searching = createCrewGuard(pool, ownerId, {
+        apps: async () => [{ slug: 'gmail', name: 'Gmail', connectionId: gmail }],
+        account: async (connectionId) =>
+          connectionId === saved ? { slug: 'gmail', name: 'Gmail' } : undefined,
+      }).dispatchers({
+        ...inner,
+        integration: async () => {
+          seen.push(mcpAllowance.getStore()?.(server));
+          return {};
+        },
+      } as typeof inner);
+      const search = (acting: { turnId: string; threadId: string }) =>
+        searching.integration(
+          acting,
+          'SEARCH_TOOLS',
+          { query: 'send', connectionId: gmail },
+          { signal },
+        );
+      await search(courierTurn);
+      const linker = await agent('Searcher', {
+        apps: ['gmail'],
+        tools: ['apps'],
+        skills: [],
+        mcp: [server],
+      });
+      await search(await turn(linker));
+      await search(generalistTurn);
+      assert.deepEqual(seen, [false, true, undefined]);
+      calls.length = 0;
+      const reconnect = (await searching.connections!(
+        'connect',
+        'gmail',
+        courierTurn,
+        undefined,
+        undefined,
+        undefined,
+        saved,
+      )) as { ran: string };
+      assert.equal(reconnect.ran, 'connect');
+      const foreign = await outcome(() =>
+        searching.connections!(
+          'connect',
+          'gmail',
+          courierTurn,
+          undefined,
+          undefined,
+          undefined,
+          randomUUID(),
+        ),
+      );
+      assert.equal(foreign.error, outOfScope('an account that is not one of its apps', 'Courier'));
+      assert.deepEqual(calls, ['connections:connect']);
+    },
+  );
+
+  await pool.query(
+    "UPDATE turns SET status='cancelled' WHERE owner_id=$1 AND prompt='Synthetic scoped turn' AND status='running'",
+    [ownerId],
+  );
 }

@@ -1,6 +1,13 @@
 // Modified by Hesham Salama: see MODIFICATIONS.md
 import type { FlightSearch } from '../ports/flights.ts';
-import { crewTools } from './crew/index.ts';
+import {
+  crewTools,
+  revokedServer,
+  scopedLists,
+  scopedSkills,
+  toolName,
+  toolRefusal,
+} from './crew/index.ts';
 import { presentationInputSchema, type Presentation } from '../shared/presentation.ts';
 import { proactiveUpdateSchema, sourceReadSchema } from '../shared/proactivity.ts';
 import { appPages } from '../shared/app-links.ts';
@@ -918,15 +925,32 @@ export function createAgentRuntime(dependencies: {
         };
         return { gate, settle: () => decide(gate.asked) };
       };
+      const agentSkills = scopedSkills(skills, context.agent);
       const sandboxTool =
-        (source: ExecutionScope, cwd: string): AgentSessionOptions['runTool'] =>
+        (
+          source: ExecutionScope,
+          cwd: string,
+          acting = context.agent,
+          inventory: Pick<RuntimeContext, 'agent' | 'currentAgent' | 'mcpServers'> = context,
+        ): AgentSessionOptions['runTool'] =>
         (name, params, run, options) => {
           const admitted = name === 'bash' ? admission() : undefined;
           const pending = guard(
             name,
             params,
             async () => {
-              if (!admitted) return run();
+              const refusal = toolRefusal(acting, name);
+              if (refusal) throw new Error(refusal);
+              const scoped = <T>(work: () => Promise<T>) =>
+                context.withScope ? context.withScope(name, params, work) : work();
+              if (!admitted)
+                return scoped(async () => {
+                  if (toolName(name) === 'tool_search') {
+                    const revoked = await revokedServer(inventory);
+                    if (revoked) throw new Error(revoked);
+                  }
+                  return run();
+                });
               await admitted.gate.admit(false);
               assertActive();
               const input = params as { command?: unknown; timeout?: unknown };
@@ -936,15 +960,20 @@ export function createAgentRuntime(dependencies: {
                   (typeof input.timeout !== 'number' || !Number.isFinite(input.timeout)))
               )
                 throw new Error('The workspace command or timeout is invalid.');
-              return untilAborted(run(signal), signal);
+              return scoped(() => untilAborted(run(signal), signal));
             },
             { ...options, execution: source },
           );
           return admitted ? pending.finally(admitted.settle) : pending;
         };
-      const bind = (turn: Turn, take: () => Promise<unknown>): AgentTool[] =>
-        crewTools(context.agent, [
-          ...nodTools(turn, skills, dependencies.documentation, dependencies.flights),
+      const bind = (
+        turn: Turn,
+        take: () => Promise<unknown>,
+        acting = context.agent,
+        library = agentSkills,
+      ): AgentTool[] =>
+        crewTools(acting, [
+          ...nodTools(turn, library, dependencies.documentation, dependencies.flights),
           ...(context.proactivity ? [] : connectedTools(turn)),
         ])
           .filter(
@@ -989,7 +1018,10 @@ export function createAgentRuntime(dependencies: {
               ...(name === 'send_message' || name === 'react_to_message' ? { early: true } : {}),
               execute: async (params, options) => {
                 assertActive();
-                if (browserTools.has(name)) await take();
+                if (browserTools.has(name)) {
+                  await context.withScope?.(name, params, async () => undefined);
+                  await take();
+                }
                 assertActive();
                 const admitted = deferred || orderedTools.has(name) ? admission() : undefined;
                 const run = () =>
@@ -1022,7 +1054,9 @@ export function createAgentRuntime(dependencies: {
                           `Invalid ${name} arguments${error ? ` at ${error.path || '/'}: ${error.message}` : ''}.`,
                         );
                       }
-                      return execute(params);
+                      return context.withScope
+                        ? context.withScope(name, params, () => execute(params))
+                        : execute(params);
                     },
                     { execution: turn.execution, nested: Boolean(options?.nested) },
                   );
@@ -1036,7 +1070,7 @@ export function createAgentRuntime(dependencies: {
         context.proactivity?.instructions ??
         systemPrompt(
           workspace,
-          dependencies.skills,
+          agentSkills,
           context.taskContext,
           context.background,
           false,
@@ -1047,7 +1081,7 @@ export function createAgentRuntime(dependencies: {
           context.proactivity?.instructions ??
           systemPrompt(
             workspace,
-            dependencies.skills,
+            agentSkills,
             context.taskContext,
             context.background,
             true,
@@ -1194,7 +1228,24 @@ export function createAgentRuntime(dependencies: {
             : '') ||
           partialAnswer.trim() ||
           draftText.trim();
-        const childTool = sandboxTool(source, childPath);
+        const childAgent =
+          context.agent && context.currentAgent ? await context.currentAgent() : context.agent;
+        const childContext =
+          childAgent === context.agent
+            ? context
+            : { ...context, ...scopedLists(context, childAgent) };
+        const childTool = sandboxTool(source, childPath, childAgent, childContext);
+        const childSkills = scopedSkills(skills, childAgent);
+        const childSystem = (compact: boolean) =>
+          context.proactivity?.instructions ??
+          systemPrompt(
+            workspace,
+            childSkills,
+            context.taskContext,
+            context.background,
+            compact,
+            childAgent,
+          );
         const childTimeoutMs = 45_000;
         let childTimedOut = false;
         const childTimer = setTimeout(() => {
@@ -1215,12 +1266,25 @@ export function createAgentRuntime(dependencies: {
             ...(context.modelChosen ? {} : { lighterEffort: true }),
             automatic: Boolean(context.automatic),
             ephemeral: true,
-            systemPrompt: system,
-            ownerContext: ownerContext(context),
-            compactInstructions,
-            tools: bind({ ...shared, execution: source }, async () => {
-              browsed = true;
-            })
+            systemPrompt: childSystem(false),
+            ownerContext: ownerContext(childContext),
+            compactInstructions: {
+              systemPrompt: childSystem(true),
+              ownerContext: compactOwnerContext(childContext),
+            },
+            allowTool: (name) => !toolRefusal(childAgent, name),
+            tools: bind(
+              {
+                ...shared,
+                context: { ...shared.context, ...scopedLists(childContext, childAgent) },
+                execution: source,
+              },
+              async () => {
+                browsed = true;
+              },
+              childAgent,
+              childSkills,
+            )
               .filter((tool) => !parentTools.has(tool.name))
               .map((tool) => ({
                 ...tool,
@@ -1435,6 +1499,7 @@ export function createAgentRuntime(dependencies: {
         ...(context.readAudio ? { readAudio: context.readAudio } : {}),
         timeZone: context.timeZone,
         runTool: sandboxTool(execution, workspace.path),
+        allowTool: (name) => !toolRefusal(context.agent, name),
         shouldStop: (results) => {
           if (deferredPause && !results?.some((result) => result.error !== undefined)) {
             const pending = deferredPause;
