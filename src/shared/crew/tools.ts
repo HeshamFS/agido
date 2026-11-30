@@ -59,6 +59,7 @@ export function toolRefusal(agent: ScopedAgent | undefined, raw: string) {
   if (agent.archived) return archivedRefusal(agent.name, name);
   if (placeTools[agent.place]?.(name) === false)
     return `${name} is not available in this kind of turn, so ${agent.name} cannot use it. Nothing was opened or sent.`;
+  if (name === 'nod' && agent.place === 'schedule') return undefined;
   const group = toolGroupOf.get(name);
   if (group === null || name.startsWith('mcp__')) return undefined;
   if (group === undefined)

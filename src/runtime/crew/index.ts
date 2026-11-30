@@ -94,18 +94,30 @@ export function crewTools<T extends { name: string; description: string; paramet
   return tools
     .filter((tool) => !toolRefusal(agent, tool.name))
     .map((tool) =>
-      tool.name === 'memory'
+      tool.name === 'nod'
         ? {
             ...tool,
-            description: `${tool.description}\nOnly ${agentMemoryActions.join(', ')} are available to ${agent.name}; settings and memory controls belong to the primary agent.`,
+            description: `Record this scheduled run's observation. schedule_record_observation {status,sourceUrl,value,summary} records a scheduled check; value is null when unavailable. Other Nod actions belong to the primary agent.`,
             parameters: Type.Object(
               {
-                action: Type.Union(agentMemoryActions.map((action) => Type.Literal(action))),
+                action: Type.Literal('schedule_record_observation'),
                 args: Type.Record(Type.String(), Type.Unknown()),
               },
               { additionalProperties: false },
             ),
           }
-        : tool,
+        : tool.name === 'memory'
+          ? {
+              ...tool,
+              description: `${tool.description}\nOnly ${agentMemoryActions.join(', ')} are available to ${agent.name}; settings and memory controls belong to the primary agent.`,
+              parameters: Type.Object(
+                {
+                  action: Type.Union(agentMemoryActions.map((action) => Type.Literal(action))),
+                  args: Type.Record(Type.String(), Type.Unknown()),
+                },
+                { additionalProperties: false },
+              ),
+            }
+          : tool,
     );
 }
