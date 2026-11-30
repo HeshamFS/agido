@@ -9130,6 +9130,8 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
         verificationRequests: [], configuration: { llmReady: true }, messages,
       });
       const requests = [];
+      let releaseSeen;
+      const seenGate = new Promise((resolve) => { releaseSeen = resolve; });
       globalThis.fetch = async (path, options = {}) => {
         requests.push({ path, method: options.method ?? 'GET', body: options.body });
         if (path === '/api/session') return Response.json({
@@ -9143,8 +9145,12 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
           message('first', 'Synthetic Writer answer', writer, 1),
           message('second', 'Synthetic Job Hunter answer', hunter, 2)]));
         if (path === '/api/state?agentId=' + writer.id) return Response.json(state(writerChat, []));
-        if (path === '/api/crew/seen' || path === '/api/crew/groups/' + groupId + '/stop')
+        if (path === '/api/crew/seen') {
+          await seenGate;
+          crew.groupStatus[groupId].unread = 0;
           return Response.json({ ok: true });
+        }
+        if (path === '/api/crew/groups/' + groupId + '/stop') return Response.json({ ok: true });
         if (path === '/api/apps') return Response.json([]);
         if (path === '/api/trust') return Response.json({});
         if (path === '/api/speech') return Response.json({ transcription: true });
@@ -9157,6 +9163,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
       const { useAppState } = await import('./src/web/hooks/use-app-state.ts');
       const { Chat } = await import('./src/web/pages/chat.tsx');
       const { AgentChat } = await import('./src/web/pages/crew/agent-chat.tsx');
+      const { CrewRoster } = await import('./src/web/components/crew/crew-roster.tsx');
       await sessionStore.refresh();
       function WriterScreen() {
         const app = useAppState(ownerId, writer.id);
@@ -9176,6 +9183,8 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
       const flush = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
       try {
         await act(async () => root.render(createElement('div', null,
+          createElement('nav', { 'data-roster': '' },
+            createElement(CrewRoster, { path: '/crew/groups/' + groupId, onNavigate() {} })),
           createElement('section', { 'data-chat': 'group' },
             createElement(AgentChat, { id: 'groups/' + groupId, ownerId })),
           createElement(WriterScreen))));
@@ -9191,6 +9200,14 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
         const seen = requests.find((item) => item.path === '/api/crew/seen');
         assert.ok(seen, 'opening the group marks it seen');
         assert.equal(JSON.parse(seen.body).targetId, groupId);
+        const link = () => document.querySelector('[data-roster] [aria-label="Groups"] a');
+        assert.ok(link(), 'the sidebar lists the group');
+        assert.ok(link().textContent.includes('Applications'));
+        assert.equal(link().getAttribute('href'), '/crew/groups/' + groupId);
+        assert.equal(link().querySelector('.crew-status')?.textContent, '2', 'the badge shows the unread count');
+        await act(async () => releaseSeen());
+        await flush();
+        assert.equal(link().querySelector('.crew-status'), null, 'the badge clears once the group is seen');
         await broadcast({ type: 'delta', threadId, turnId: 'group-turn', streamId: 'stream-group',
           text: 'Synthetic group words', conversations: [groupChat] });
         assert.ok(page().textContent.includes('Synthetic group words'));
@@ -9213,6 +9230,111 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
           assert.equal(stopRequests(), count);
         }
         assert.equal(requests.some((item) => item.path === '/api/thread/stop'), false);
+      } finally {
+        await act(async () => root.unmount());
+        dom.window.close();
+      }
+    `,
+    });
+    assert.equal(result.exitCode, 0, result.stdout + result.stderr);
+  });
+
+  test('a group chat scopes search, sends and payment links to the group and ignores /clear', async () => {
+    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+      timeoutMs: 90_000,
+      input: String.raw`
+      import assert from 'node:assert/strict';
+      import { JSDOM } from 'jsdom';
+      const dom = new JSDOM('<!doctype html><div id="root"></div>', {
+        url: 'https://nod.fixture.invalid/crew/groups/00000000-0000-4000-8000-000000000b01', pretendToBeVisual: true,
+      });
+      Object.assign(globalThis, {
+        window: dom.window, document: dom.window.document,
+        IS_REACT_ACT_ENVIRONMENT: true, localStorage: dom.window.localStorage,
+        getComputedStyle: dom.window.getComputedStyle.bind(dom.window),
+        requestAnimationFrame: dom.window.requestAnimationFrame.bind(dom.window),
+        cancelAnimationFrame: dom.window.cancelAnimationFrame.bind(dom.window),
+      });
+      for (const name of ['Node', 'NodeFilter', 'Element', 'HTMLElement', 'HTMLInputElement',
+        'HTMLButtonElement', 'MutationObserver', 'Event', 'KeyboardEvent', 'CustomEvent', 'DOMParser'])
+        globalThis[name] = dom.window[name];
+      Object.defineProperty(globalThis, 'navigator', { configurable: true, value: dom.window.navigator });
+      window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+      globalThis.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} };
+      HTMLElement.prototype.scrollTo = () => {};
+      HTMLElement.prototype.scrollIntoView = () => {};
+      const groupId = '00000000-0000-4000-8000-000000000b01';
+      const group = { id: groupId, name: 'Applications', group: true };
+      const writer = { id: '00000000-0000-4000-8000-000000000b02', name: 'Writer', accent: 'teal' };
+      const message = (id, text, n) => ({ id, role: 'assistant', text, turnId: 'turn-' + id, agent: writer,
+        attachments: [], createdAt: new Date(Date.UTC(2026, 0, 1, 0, n)).toISOString() });
+      const payment = message('pay', 'Open [Pay now](/payments/abc123) to pay.', 1);
+      const found = message('found', 'Synthetic unique phrase', 2);
+      const requests = [];
+      globalThis.fetch = async (path, options = {}) => {
+        requests.push({ path, method: options.method ?? 'GET', body: options.body });
+        if (path === '/api/apps') return Response.json([]);
+        if (path === '/api/trust') return Response.json({});
+        if (path === '/api/speech') return Response.json({ transcription: true });
+        if (path === '/api/onboarding/introduction') return Response.json({ messageId: null });
+        if (path.startsWith('/api/messages/search')) return Response.json([found]);
+        if (path.startsWith('/api/messages/around/')) return Response.json([payment, found]);
+        if (path === '/api/messages') return Response.json({
+          messageId: JSON.parse(options.body).clientMessageId, turnId: 'turn-sent' });
+        if (path.includes('payment')) return Response.json({ status: 'pending' });
+        throw new Error('Unexpected request: ' + path);
+      };
+      const { createElement, act } = await import('react');
+      const { createRoot } = await import('react-dom/client');
+      const { Chat } = await import('./src/web/pages/chat.tsx');
+      const { ChatAgentContext } = await import('./src/web/lib/crew-chat.ts');
+      const root = createRoot(document.getElementById('root'));
+      const state = { threadId: 'synthetic-thread', conversationId: 'synthetic-group-chat', turns: [], activity: [],
+        tasks: [], verificationRequests: [], configuration: { llmReady: true }, messages: [payment, found] };
+      const render = (props = {}) => act(async () => root.render(createElement(ChatAgentContext.Provider, { value: group },
+        createElement(Chat, { ownerId: 'synthetic-owner', agent: group, conversationId: 'synthetic-group-chat',
+          state, streams: {}, refresh: async () => {}, ...props }))));
+      const wait = (ms) => act(async () => { await new Promise((resolve) => setTimeout(resolve, ms)); });
+      const focusEvents = [];
+      window.addEventListener('nod:focus-message', (event) => focusEvents.push(event.detail));
+      try {
+        await render();
+        await wait(100);
+        assert.ok(document.body.textContent.includes('Pay now'), 'the payment words stay');
+        assert.equal(document.querySelectorAll('a[href^="/payments/"], [data-setup]').length, 0, 'no payment link or action');
+        assert.equal(requests.some((item) => item.path.includes('payment')), false, 'no payment request from a group');
+        const search = document.querySelector('[aria-label="Search chat"]');
+        assert.ok(search, 'the group offers Search chat');
+        await act(async () => { search.click(); });
+        const field = document.querySelector('[aria-label="Search messages"]');
+        assert.ok(field, 'the search dialog opens');
+        await act(async () => {
+          Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value').set.call(field, 'unique');
+          field.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+        });
+        await wait(400);
+        assert.ok(requests.some((item) => item.path === '/api/messages/search?q=unique&groupId=' + groupId),
+          'the search request carries the group');
+        const option = document.querySelector('[role="option"]');
+        assert.ok(option, 'the result is listed');
+        await act(async () => { option.click(); });
+        await wait(300);
+        assert.ok(requests.some((item) => item.path === '/api/messages/around/found?groupId=' + groupId),
+          'the picked result is read inside the group');
+        assert.equal(focusEvents.length, 0, 'the result is not sent to the main chat');
+        assert.equal(window.location.pathname, '/crew/groups/' + groupId);
+        const sent = () => requests.filter((item) => item.method === 'POST' && item.path === '/api/messages');
+        await render({ requestedMessage: { id: 'send-1', text: '@Writer tighten the second paragraph' } });
+        await wait(200);
+        assert.equal(sent().length, 1);
+        const body = JSON.parse(sent()[0].body);
+        assert.equal(body.groupId, groupId);
+        assert.equal('agentId' in body, false);
+        await render({ requestedMessage: { id: 'send-2', text: '/clear' } });
+        await wait(200);
+        assert.equal(sent().length, 1, '/clear is never sent from a group');
+        assert.ok(document.querySelector('[data-message-id="found"]'), 'the messages stay');
+        assert.ok(document.body.textContent.includes('Use /clear in the main chat'));
       } finally {
         await act(async () => root.unmount());
         dom.window.close();

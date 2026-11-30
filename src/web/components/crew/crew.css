@@ -351,11 +351,11 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.sidebar-collapsed .crew-roster-heading,
-.sidebar-collapsed .crew-roster-name {
+.sidebar-collapsed .main-nav .crew-roster-heading,
+.sidebar-collapsed .main-nav .crew-roster-name {
   display: none;
 }
-.sidebar-collapsed .crew-roster-link {
+.sidebar-collapsed .main-nav .crew-roster-link {
   justify-content: center;
   padding-inline: 0;
 }
@@ -464,10 +464,10 @@
   height: 10px;
   padding: 0;
 }
-.sidebar-collapsed .crew-roster-link {
+.sidebar-collapsed .main-nav .crew-roster-link {
   position: relative;
 }
-.sidebar-collapsed .crew-roster .crew-status {
+.sidebar-collapsed .main-nav .crew-roster .crew-status {
   position: absolute;
   top: 0;
   right: 2px;

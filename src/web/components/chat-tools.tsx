@@ -1,3 +1,4 @@
+// Modified by Hesham Salama: see MODIFICATIONS.md
 import { useEffect, useId, useRef, useState } from 'react';
 import { unified } from 'unified';
 import remarkParse from 'remark-parse';
@@ -19,6 +20,7 @@ import { ownedArtifactUrl, type ImagePreview } from './attachment-images';
 import { reuseFile } from './file-actions';
 import { Button, Dialog, DialogContent, DialogTitle, SearchField, Skeleton } from './ui';
 import { ArrowUpRight, Search } from './icons';
+import { chatPath, type ChatAgent } from '../lib/crew-chat';
 
 const markdown = unified().use(remarkParse);
 
@@ -42,7 +44,21 @@ function highlighted(text: string, query: string) {
     .map((part, index) => (index % 2 ? <mark key={index}>{part}</mark> : part));
 }
 
-export function ChatTools({ files, tasks = [] }: { files: ImagePreview[]; tasks?: Task[] }) {
+export function ChatTools({
+  files,
+  tasks = [],
+  chat,
+}: {
+  files: ImagePreview[];
+  tasks?: Task[];
+  chat?: ChatAgent;
+}) {
+  const focus = (messageId: string) =>
+    window.dispatchEvent(
+      chat
+        ? new CustomEvent('nod:focus-in-chat', { detail: { messageId, chatId: chat.id } })
+        : new CustomEvent('nod:focus-message', { detail: { messageId } }),
+    );
   const drawer = useArtifactDrawer();
   const desktop = desktopSettingsAvailable();
   const mac = /Mac|iPhone|iPad/.test(navigator.platform);
@@ -93,6 +109,7 @@ export function ChatTools({ files, tasks = [] }: { files: ImagePreview[]; tasks?
       )
         return;
       if (document.querySelector('[role="dialog"],dialog[open]')) return;
+      if (!chat && document.querySelector('.agent-chat')) return;
       if (
         event.key.toLowerCase() === 'k' ||
         (desktopSettingsAvailable() && event.key.toLowerCase() === 'f')
@@ -115,7 +132,7 @@ export function ChatTools({ files, tasks = [] }: { files: ImagePreview[]; tasks?
     setSearch({ query: trimmedQuery, items: [], error: '', loading: true });
     const timer = setTimeout(() => {
       void api<Array<Message & { snippet?: string }>>(
-        `/api/messages/search?q=${encodeURIComponent(trimmedQuery)}`,
+        chatPath(`/api/messages/search?q=${encodeURIComponent(trimmedQuery)}`, chat),
         { signal: controller.signal },
       )
         .then((items) => {
@@ -136,7 +153,7 @@ export function ChatTools({ files, tasks = [] }: { files: ImagePreview[]; tasks?
       clearTimeout(timer);
       controller.abort();
     };
-  }, [opened, mode, trimmedQuery, attempt]);
+  }, [opened, mode, trimmedQuery, attempt, chat?.id, chat?.group]);
   const selectedFile = files.find(
     (file) => file.id === drawer.selectedId && !file.presentation && ownedArtifactUrl(file.url),
   );
@@ -166,10 +183,7 @@ export function ChatTools({ files, tasks = [] }: { files: ImagePreview[]; tasks?
       .map((task) => ({
         id: task.id,
         label: `Go to ${task.title}`,
-        action: () =>
-          window.dispatchEvent(
-            new CustomEvent('nod:focus-message', { detail: { messageId: task.messageId } }),
-          ),
+        action: () => focus(task.messageId!),
       })),
   ]
     .filter((item) => item.label.toLocaleLowerCase().includes(query.toLocaleLowerCase()))
@@ -179,12 +193,7 @@ export function ChatTools({ files, tasks = [] }: { files: ImagePreview[]; tasks?
       ? results.map((message) => ({
           id: message.id,
           message,
-          action: () =>
-            window.dispatchEvent(
-              new CustomEvent('nod:focus-message', {
-                detail: { messageId: message.id },
-              }),
-            ),
+          action: () => focus(message.id),
         }))
       : commands;
   const selected = selectedIndex >= 0 && selectedIndex < entries.length ? selectedIndex : -1;

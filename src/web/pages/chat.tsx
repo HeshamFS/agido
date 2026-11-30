@@ -1306,8 +1306,16 @@ export function Chat({
           });
       }
     };
+    const focusInChat = (event: Event) => {
+      if ((event as CustomEvent<{ chatId?: unknown }>).detail?.chatId === agent?.id)
+        focusMessage(event);
+    };
     window.addEventListener('nod:focus-message', focusMessage);
-    return () => window.removeEventListener('nod:focus-message', focusMessage);
+    window.addEventListener('nod:focus-in-chat', focusInChat);
+    return () => {
+      window.removeEventListener('nod:focus-message', focusMessage);
+      window.removeEventListener('nod:focus-in-chat', focusInChat);
+    };
   }, []);
   useEffect(() => {
     if (!visible || !focusTarget || loadingHistory) return;
@@ -1389,6 +1397,10 @@ export function Chat({
     approvalAnswer?: { approvalId: string; approved: boolean },
   ): Promise<ComposerSendResult & { error?: string; questionUnavailable?: true }> {
     if (welcoming) return { sent: false, restoreText: true };
+    if (agent?.group && value.trim().toLowerCase() === '/clear') {
+      setError('Use /clear in the main chat. It clears every chat.');
+      return { sent: false, restoreText: true, restoreRecording: true };
+    }
     if (value.trim().toLowerCase() === '/clear' && (attachments.length || recording)) {
       setError('Send /clear as a text message without attachments or a recording.');
       return { sent: false, restoreText: true, restoreRecording: true };
@@ -2292,7 +2304,7 @@ export function Chat({
   }
   const chatActions = (
     <>
-      {!agent && <ChatTools files={files} tasks={state.tasks} />}
+      <ChatTools files={files} tasks={state.tasks} chat={agent} />
       {turnTraces && (
         <Tooltip content={tracing ? 'Hide trace' : 'Show trace'}>
           <Button
@@ -2318,8 +2330,8 @@ export function Chat({
   return (
     <PrivateEntryWorkspace
       key={`${ownerId}.${threadId}`}
-      active={visible}
-      agentId={agent?.group ? undefined : agent?.id}
+      active={visible && !agent?.group}
+      agentId={agent?.id}
     >
       <ArtifactWorkspace
         className="chat-page"

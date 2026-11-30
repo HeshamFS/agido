@@ -114,6 +114,7 @@ function CopyBlock({ children, table = false }: { children: React.ReactNode; tab
 }
 
 const ReactionPicker = lazy(() => import('./emoji-picker'));
+const paymentPath = /^\/payments\//;
 const analyticsReactions: Record<string, ReactionAnalytics['reaction']> = {
   '👍': 'thumbs_up',
   '❤️': 'heart',
@@ -232,7 +233,10 @@ export const MessageText = memo(function MessageText({
   const [kept, setKept] = useState(false);
   const telegramUrl = useTelegramChatUrl(text);
   const origin = typeof window === 'undefined' ? 'http://localhost:4310' : window.location.origin;
-  const actions = messageSetupLinks(text, origin);
+  const inGroup = useInGroup();
+  const actions = messageSetupLinks(text, origin).filter(
+    (action) => !(inGroup && paymentPath.test(action.href)),
+  );
   const connected = (href: string) =>
     href.startsWith('/apps?connect=') &&
     Boolean(connectedAppIds?.has(href.slice('/apps?connect='.length)));
@@ -264,6 +268,7 @@ export const MessageText = memo(function MessageText({
               if (!link) return <span>{children}</span>;
               if (href === telegramUrl) return <TelegramChatLink href={telegramUrl} />;
               const linkText = messageLinkText(node?.children ?? []);
+              if (inGroup && paymentPath.test(link.href)) return <span>{children}</span>;
               const setup = setupLink(link, linkText);
               if (setup && actions.some((action) => action.href === setup.href)) {
                 const phrase = linkText.trim().replace(/\s+/g, ' ');

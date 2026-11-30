@@ -181,7 +181,7 @@ A group is a chat with you and 2 to 6 of your agents, such as "Applications" wit
 
 ## Group chat
 
-Open a group from **Groups** in the sidebar, which shows its unread count. The group's header lists its members as chips, and each answer shows under its agent's name and avatar. Type `@` and a name by hand; there is no name picker. The chat has no voice notes, no Start fresh and no `/clear`.
+Open a group from **Groups** in the sidebar, which shows its unread count. The group's header lists its members as chips, and each answer shows under its agent's name and avatar. Type `@` and a name by hand; there is no name picker. **Search chat** searches only this group, and a result opens inside it. The chat has no voice notes, no Start fresh and no `/clear`, and a payment link in a group shows as plain text.
 
 In a group chat you address a member with `@` and its name, such as "@Writer tighten the second paragraph" or "@Job Hunter is the Leiden post still open?". Capital letters do not matter, and a name with a space is written as it is.
 
