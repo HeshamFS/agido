@@ -9,16 +9,16 @@ import { createIntegrationFixture } from '../scripts/e2e-fixtures.ts';
 import { accessCookie, accessKey } from '../src/server/access.ts';
 import { fakeComputer, fakeWorkspace } from './runtime-fixtures.ts';
 
-const other = 'c1-m1b-other-owner';
+const other = 'synthetic-other-owner';
 const secret = 'bravosecret';
 
 test(
-  'C1 M1b: every crew route added in M1b refuses a second owner and leaves its rows unchanged',
+  'every crew route added in M1b refuses a second owner and leaves its rows unchanged',
   { skip: !process.env.TEST_DATABASE_URL, timeout: 300_000 },
   async (t) => {
     const suffix = randomUUID().replaceAll('-', '').slice(0, 16);
-    const schema = `test_c1m1b_${suffix}`;
-    const bossSchema = `test_c1m1b_boss_${suffix}`;
+    const schema = `test_isolation_${suffix}`;
+    const bossSchema = `test_isolation_boss_${suffix}`;
     const admin = new pg.Pool({ connectionString: process.env.TEST_DATABASE_URL });
     await admin.query(`CREATE SCHEMA ${schema}`);
     t.after(async () => {
@@ -31,7 +31,7 @@ test(
     url.searchParams.set('options', `-c search_path=${schema}`);
     process.env.DATABASE_URL = url.href;
     process.env.PGBOSS_SCHEMA = bossSchema;
-    const dataDirectory = await mkdtemp(join(tmpdir(), 'nod-c1-m1b-'));
+    const dataDirectory = await mkdtemp(join(tmpdir(), 'nod-isolation-'));
     process.env.NOD_DATA_ROOT = dataDirectory;
     t.after(() => rm(dataDirectory, { recursive: true, force: true }));
     const { createApplication } = await import('../src/server/composition.ts');
@@ -527,11 +527,11 @@ test(
 );
 
 test(
-  'C1 M1b: a task started from inside a delegated task is still delegated work and cannot request a payment',
+  'a task started from inside a delegated task is still delegated work and cannot request a payment',
   { skip: !process.env.TEST_DATABASE_URL, timeout: 120_000 },
   async (t) => {
     const suffix = randomUUID().replaceAll('-', '').slice(0, 16);
-    const schema = `test_c1m1bpay_${suffix}`;
+    const schema = `test_isolation_pay_${suffix}`;
     const admin = new pg.Pool({ connectionString: process.env.TEST_DATABASE_URL });
     await admin.query(`CREATE SCHEMA ${schema}`);
     const url = new URL(process.env.TEST_DATABASE_URL!);
@@ -551,7 +551,7 @@ test(
         session_id uuid NOT NULL, proactive boolean NOT NULL DEFAULT false);
       CREATE TABLE tasks (id uuid PRIMARY KEY, owner_id text NOT NULL, turn_id uuid, activity_key text);`);
     await ensureCrewSchema(pool);
-    const owner = 'c1-m1b-payment-owner';
+    const owner = 'synthetic-payment-owner';
     const thread = randomUUID();
     const writer = randomUUID();
     const writerChat = randomUUID();
