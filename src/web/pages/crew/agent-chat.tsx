@@ -136,6 +136,16 @@ export function AgentChat({ id, ownerId }: { id: string; ownerId: string }) {
         <CrewEditor
           target={{ kind: 'edit', agent }}
           options={options.data}
+          schedules={data?.schedules[agent.id]}
+          names={
+            new Map(
+              [...(data?.agents ?? []), ...(data?.archived ?? [])].map((item) => [
+                item.id,
+                item.name,
+              ]),
+            )
+          }
+          onSchedulesChanged={() => crew.refresh()}
           onClose={() => setEditing(false)}
           onSaved={() => {
             setEditing(false);

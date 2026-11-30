@@ -1,11 +1,14 @@
 // Modified by Hesham Salama: see MODIFICATIONS.md
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import test from 'node:test';
+import { readFile } from 'node:fs/promises';
+import test, { type TestContext } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import Fastify from 'fastify';
 import pg from 'pg';
 import type { Job } from 'pg-boss';
 import { z } from 'zod';
+import type { AgentTool } from '../src/ports/agent.ts';
 import type { InboundMessage, MessagingTransport } from '../src/ports/messaging.ts';
 import type {
   Schedule,
@@ -2504,6 +2507,7 @@ test(
           clock = before;
         }
       });
+      await crewScheduleCases(t, db, thread);
     } finally {
       await channels?.close();
       await app.close();
@@ -3378,3 +3382,1001 @@ test(
     assert.deepEqual(await shown(), expected.slice(1));
   },
 );
+
+async function crewScheduleCases(
+  t: TestContext,
+  db: typeof import('../src/server/db.ts'),
+  thread: typeof import('../src/server/thread.ts'),
+) {
+  const { createApplication } = await import('../src/server/composition.ts');
+  const { fakeComputer, fakeWorkspace } = await import('./runtime-fixtures.ts');
+  const { createIntegrationFixture } = await import('../scripts/e2e-fixtures.ts');
+  const { createModelService } = await import('../src/server/models.ts');
+  const { createPiModelBackend } = await import('../src/providers/pi/models.ts');
+  const { createTasks } = await import('../src/server/tasks.ts');
+  const { approvalTitle } = await import('../src/server/action-presentation.ts');
+  const { ownerId, port, dataRoot } = await import('../src/server/config.ts');
+  const { accessCookie, accessKey } = await import('../src/server/access.ts');
+  const { outOfScope } = await import('../src/shared/crew/scope.ts');
+  const pool = db.pool;
+  type Data = { scheduleId: string; revision: number; scheduledFor: string };
+  (thread.boss.work as unknown as { mock?: { restore(): void } }).mock?.restore();
+  let fireJobs: ((jobs: Job<Data>[]) => Promise<unknown>) | undefined;
+  const work = thread.boss.work.bind(thread.boss) as (...args: unknown[]) => Promise<string>;
+  t.mock.method(thread.boss, 'work', async (name: string, ...rest: unknown[]) => {
+    if (name !== 'scheduled-task') return work(name, ...rest);
+    fireJobs = rest.at(-1) as typeof fireJobs;
+    return randomUUID();
+  });
+  await pool.query(
+    "UPDATE turns SET status='cancelled',finished_at=now() WHERE status IN ('queued','running','waiting')",
+  );
+  await pool.query("UPDATE approvals SET status='expired' WHERE status='pending'");
+  await pool.query("UPDATE tasks SET state='cancelled',next_check=NULL WHERE state='open'");
+  await pool.query('UPDATE schedules SET enabled=false');
+  await thread.resetThread((await thread.activeThread()).id);
+
+  const integrationFixture = createIntegrationFixture(`http://localhost:${port}`);
+  const serviceCalls: string[] = [];
+  const models = createModelService({
+    database: pool,
+    ownerId,
+    origin: `http://localhost:${port}`,
+    keyStore: { id: 'fixture', configured: true, getKey: async () => Buffer.alloc(32, 7) },
+    backend: createPiModelBackend({
+      fetch: async () => Response.json({ data: [{ id: 'gpt-6.1-sol' }, { id: 'gpt-6-luna' }] }),
+    }),
+  });
+  await models.initialize();
+  await models.addKey('openai', 'synthetic-model-key');
+  t.after(() => models.close());
+  const connection = models.view().connections[0]!;
+  const choice = (modelId: string) => {
+    const model = connection.models.find((item) => item.id === modelId)!;
+    return { connectionId: connection.id, modelId, effort: model.efforts[0]! };
+  };
+  if (!models.view().selection) await models.select(choice('gpt-6.1-sol'));
+  const mainModel = models.view().selection!.modelId;
+  const agentModel = connection.models.find((item) => item.id !== mainModel)!.id;
+
+  let review: (input: Record<string, any>) => unknown = () => undefined;
+  const reviews: Array<Record<string, any>> = [];
+  const curator = {
+    id: 'fixture',
+    configured: true,
+    curate: async ({ task, input }: { task: string; input: Record<string, any> }) => {
+      if (input.purpose === 'confirmation') {
+        const { action, args } = input.data as { action: string; args: Record<string, unknown> };
+        return {
+          text: `Can I send a Gmail email to ${String(args.recipient_email)} with subject “${String(args.subject)}”?`,
+          action: approvalTitle(action).title,
+        };
+      }
+      if (input.purpose === 'confirmation_review') return { valid: true };
+      if (task === 'review' && Object.keys(input).join() === 'reply')
+        return { answer: /^yes$/i.test(String(input.reply).trim()) ? 'yes' : 'other' };
+      if ('purpose' in input || task !== 'review' || !input.action) return undefined;
+      reviews.push(structuredClone(input));
+      return review(input);
+    },
+  };
+
+  type Opened = {
+    turnId: string;
+    sessionId: string;
+    prompt: string;
+    system: string;
+    tools: AgentTool[];
+    model?: string;
+  };
+  type Behaviour = (entry: Opened) => Promise<string | void>;
+  const opened: Opened[] = [];
+  const behaviours = new Map<string, Behaviour>();
+  const gates = new Map<string, { release(): void; promise: Promise<void> }>();
+  const gate = (key: string) => {
+    let entry = gates.get(key);
+    if (!entry) {
+      let release!: () => void;
+      const promise = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      entry = { release, promise };
+      gates.set(key, entry);
+    }
+    return entry;
+  };
+  const application = await createApplication(
+    {
+      models,
+      agent: {
+        async open(options) {
+          return {
+            resumed: false,
+            abort() {
+              gate(options.turnId).release();
+            },
+            dispose() {},
+            async prompt() {
+              const row = (
+                await pool.query('SELECT prompt,source FROM turns WHERE id=$1 AND owner_id=$2', [
+                  options.turnId,
+                  ownerId,
+                ])
+              ).rows[0];
+              const entry: Opened = {
+                turnId: options.turnId,
+                sessionId: options.sessionId,
+                prompt: String(row?.prompt ?? ''),
+                system: options.systemPrompt,
+                tools: options.tools,
+                model: options.model?.modelId,
+              };
+              opened.push(entry);
+              const marker = [...behaviours.keys()].find((key) => entry.prompt.includes(key));
+              const answer = marker ? await behaviours.get(marker)!(entry) : undefined;
+              if (answer && row?.source === 'schedule')
+                await entry.tools
+                  .find((item) => item.name === 'send_message')
+                  ?.execute({ text: answer });
+              options.onEvent({ type: 'final', text: answer || 'Synthetic run report.' });
+            },
+          };
+        },
+        dispose() {},
+      },
+      computer: fakeComputer(),
+      workspace: fakeWorkspace({ readArtifact: async () => Buffer.from('Synthetic report.') }),
+      integrations: {
+        ...integrationFixture.provider,
+        async createSession(...args) {
+          const session = await integrationFixture.provider.createSession(...args);
+          return {
+            ...session,
+            execute: async (action, ...input) => {
+              serviceCalls.push(action);
+              return session.execute(action, ...input);
+            },
+          };
+        },
+      },
+      memoryCurator: { id: 'fixture', configured: true, curate: async () => ({}) },
+      onboardingCurator: curator,
+      trustCurator: curator,
+      trustModel: 'llm',
+      speech: {
+        id: 'fixture',
+        configured: false,
+        synthesize: async () => ({
+          bytes: Buffer.alloc(0),
+          mimeType: 'audio/mpeg',
+          fileName: 'unused.mp3',
+        }),
+      },
+      keyStore: { id: 'fixture', configured: true, getKey: async () => Buffer.alloc(32, 7) },
+      model: { provider: 'fixture', name: 'fixture', configured: true },
+    },
+    { channels: false, rateLimit: false },
+  );
+  t.after(() => application.app.close());
+  integrationFixture.register(application.app);
+  const headers = {
+    host: `localhost:${port}`,
+    origin: `http://localhost:${port}`,
+    cookie: `${accessCookie(port)}=${await accessKey(dataRoot)}`,
+  };
+  type Reply = { statusCode: number; json(): any; body: string };
+  const request = async (
+    method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE',
+    url: string,
+    payload?: unknown,
+    requestHeaders: Record<string, string> = headers,
+  ) =>
+    (await application.app.inject({
+      method,
+      url,
+      headers: requestHeaders,
+      payload: payload as never,
+    })) as unknown as Reply;
+  const send = (text: string, agentId?: string, extra: Record<string, unknown> = {}) =>
+    request('POST', '/api/messages', {
+      clientMessageId: randomUUID(),
+      text,
+      ...(agentId ? { agentId } : {}),
+      ...extra,
+    });
+  const until = async <T>(read: () => Promise<T>, done: (value: T) => boolean, label: string) => {
+    for (let attempt = 0; attempt < 1200; attempt++) {
+      const value = await read();
+      if (done(value)) return value;
+      await delay(25);
+    }
+    throw new Error(`Timed out waiting for ${label}.`);
+  };
+  const statusOf = async (turnId: string) =>
+    (await pool.query('SELECT status,error,waiting_reason FROM turns WHERE id=$1', [turnId]))
+      .rows[0] as { status: string; error: string | null; waiting_reason: string | null };
+  const settled = (turnId: string, label = turnId) =>
+    until(
+      () => statusOf(turnId),
+      (row) => !['queued', 'running'].includes(row.status),
+      label,
+    );
+  const started = (turnId: string, label = turnId) =>
+    until(
+      async () => opened.find((entry) => entry.turnId === turnId),
+      Boolean,
+      label,
+    ) as Promise<Opened>;
+  const bindingOf = async (turnId: string) =>
+    (
+      await pool.query(
+        'SELECT agent_id,place,conversation_id FROM crew_turns WHERE owner_id=$1 AND turn_id=$2',
+        [ownerId, turnId],
+      )
+    ).rows[0] as { agent_id: string | null; place: string; conversation_id: string } | undefined;
+  const sessionOf = async (agentId: string) =>
+    (await pool.query('SELECT session_id FROM crew_agents WHERE id=$1', [agentId])).rows[0]
+      .session_id as string | null;
+  const tool = async (entry: Opened, name: string, args: Record<string, unknown>) => {
+    const found = entry.tools.find((item) => item.name === name);
+    if (!found) return { missing: true as const, text: '' };
+    try {
+      const result = await found.execute(args);
+      return {
+        text: result.content.map((part) => ('text' in part ? part.text : '')).join('\n'),
+      };
+    } catch (error) {
+      return { error: error instanceof Error ? error.message : String(error), text: '' };
+    }
+  };
+  const create = async (payload: Record<string, unknown>) => {
+    const created = await request('POST', '/api/crew/agents', payload);
+    assert.equal(created.statusCode, 201, created.body);
+    return created.json().agent.id as string;
+  };
+  const schedule = async (title: string, input: Record<string, unknown> = {}) => {
+    const created = await request('POST', '/api/schedules', {
+      title,
+      prompt: `${title}: search the synthetic job boards and send the synthetic outreach email.`,
+      kind: 'recurring',
+      cron: '0 9 * * 1',
+      timeZone: 'UTC',
+      ...input,
+    });
+    assert.equal(created.statusCode, 200, created.body);
+    return created.json() as Schedule;
+  };
+  const assign = (
+    scheduleId: string,
+    agentId: string | null,
+    requestHeaders: Record<string, string> = headers,
+  ) => request('PUT', `/api/crew/schedules/${scheduleId}/agent`, { agentId }, requestHeaders);
+  const assigned = async (scheduleId: string, agentId: string | null) => {
+    const response = await assign(scheduleId, agentId);
+    assert.equal(response.statusCode, 200, response.body);
+  };
+  const jobOf = async (scheduleId: string) =>
+    (await pool.query('SELECT job_id,next_run_at FROM schedules WHERE id=$1', [scheduleId]))
+      .rows[0] as { job_id: string | null; next_run_at: Date | null };
+  const runRows = async (scheduleId: string) =>
+    (
+      await pool.query(
+        'SELECT turn_id FROM schedule_runs WHERE schedule_id=$1 ORDER BY created_at,id',
+        [scheduleId],
+      )
+    ).rows.map((row) => row.turn_id as string);
+  const fire = async (scheduleId: string) => {
+    const { job_id } = await jobOf(scheduleId);
+    assert.ok(job_id, 'the schedule has a queued occurrence');
+    const job = await thread.boss.getJobById<Data>('scheduled-task', job_id);
+    assert.ok(job && fireJobs, 'the production schedule worker is registered');
+    const before = await runRows(scheduleId);
+    await fireJobs([{ ...job, signal: new AbortController().signal } as Job<Data>]);
+    return (await runRows(scheduleId)).find((id) => !before.includes(id));
+  };
+  const view = async () => (await request('GET', '/api/crew')).json();
+  const approvalsOf = async (turnId: string) =>
+    (
+      await pool.query(
+        'SELECT id,status,confirmation_message_id,execution_turn_id FROM approvals WHERE turn_id=$1 ORDER BY created_at',
+        [turnId],
+      )
+    ).rows as Array<{
+      id: string;
+      status: string;
+      confirmation_message_id: string;
+      execution_turn_id: string | null;
+    }>;
+  const chatTexts = async (agentId?: string) =>
+    (
+      (await request('GET', agentId ? `/api/messages?agentId=${agentId}` : '/api/messages')).json()
+        .messages as Array<{ id: string; text: string }>
+    ).map((message) => message);
+  const retire = async (turnId: string) => {
+    await pool.query(
+      "UPDATE approvals SET status='expired' WHERE turn_id IN (SELECT id FROM turns WHERE session_id=(SELECT session_id FROM turns WHERE id=$1)) AND status='pending'",
+      [turnId],
+    );
+    await pool.query(
+      "UPDATE turns SET status='cancelled',finished_at=now() WHERE session_id=(SELECT session_id FROM turns WHERE id=$1) AND status IN ('queued','running','waiting')",
+      [turnId],
+    );
+  };
+
+  for (const slug of ['gmail']) {
+    const connect = await request('POST', `/api/apps/${slug}/connect`, {});
+    assert.equal(connect.statusCode, 200, connect.body);
+    const accountId = new URL(connect.json().url).pathname.split('/').pop();
+    const consent = await application.app.inject({
+      method: 'POST',
+      url: `/e2e/connect/${accountId}`,
+      headers,
+    });
+    const callback = new URL(String(consent.headers.location));
+    await application.app.inject({ url: `${callback.pathname}${callback.search}`, headers });
+  }
+  const gmail = (
+    await pool.query(
+      "SELECT id FROM app_connections WHERE owner_id=$1 AND slug='gmail' AND account_id IS NOT NULL",
+      [ownerId],
+    )
+  ).rows[0]!.id as string;
+  const scope = { apps: ['gmail'], tools: ['apps', 'web', 'memory'], skills: [], mcp: [] };
+  const primary = await create({ template: 'orchestrator', primary: true, name: 'Orchestrator' });
+  const jobHunter = await create({
+    name: 'Job Hunter',
+    role: 'Finds job posts',
+    persona: 'Thorough; lists sources and deadlines. Synthetic hunter persona.',
+    model: choice(agentModel),
+    scope,
+  });
+  const fundingScout = await create({ name: 'Funding Scout', role: 'Finds grants', scope });
+  const writer = await create({ name: 'Writer', role: 'Drafts letters' });
+  const outreach = {
+    connectionId: gmail,
+    recipient_email: 'hiring@example.com',
+    subject: 'Synthetic application',
+    body: 'Synthetic application body.',
+  };
+  const sendsOutreach =
+    (subject: string): Behaviour =>
+    async (entry) => {
+      results.set(
+        entry.turnId,
+        await tool(entry, 'apps', { action: 'GMAIL_SEND_EMAIL', args: { ...outreach, subject } }),
+      );
+    };
+  const results = new Map<string, { text: string; error?: string }>();
+  const monday = await schedule('Synthetic Monday job search');
+
+  await t.test('a schedule is put on an agent and moved through its route', async () => {
+    const unauthenticated = { host: headers.host, origin: headers.origin };
+    assert.equal((await assign(monday.id, jobHunter, unauthenticated)).statusCode, 401);
+    await assigned(monday.id, jobHunter);
+    const rows = async () =>
+      (
+        await pool.query('SELECT agent_id FROM crew_schedules WHERE schedule_id=$1', [monday.id])
+      ).rows.map((row) => row.agent_id);
+    assert.deepEqual(await rows(), [jobHunter]);
+    let crew = await view();
+    assert.deepEqual(
+      crew.schedules[jobHunter].assigned.map((item: { id: string }) => item.id),
+      [monday.id],
+    );
+    assert.ok(
+      crew.schedules[fundingScout].available.some(
+        (item: { id: string; agentId: string }) =>
+          item.id === monday.id && item.agentId === jobHunter,
+      ),
+    );
+    assert.ok(
+      !crew.schedules[jobHunter].available.some((item: { id: string }) => item.id === monday.id),
+    );
+    await assigned(monday.id, fundingScout);
+    assert.deepEqual(await rows(), [fundingScout]);
+    crew = await view();
+    assert.deepEqual(crew.schedules[jobHunter].assigned, []);
+    await assigned(monday.id, null);
+    assert.deepEqual(await rows(), []);
+    await assigned(monday.id, jobHunter);
+    await assigned(monday.id, primary);
+    assert.deepEqual(await rows(), []);
+    assert.equal((await assign(randomUUID(), jobHunter)).statusCode, 404);
+    const foreignSchedule = randomUUID();
+    await pool.query(
+      `INSERT INTO schedules(id,owner_id,title,prompt,cron,time_zone,enabled)
+       VALUES($1,'crew-other-owner','Other owner schedule','Synthetic.','0 9 * * 1','UTC',true)`,
+      [foreignSchedule],
+    );
+    assert.equal((await assign(foreignSchedule, jobHunter)).statusCode, 404);
+    const foreignAgent = (
+      await pool.query(
+        "INSERT INTO crew_agents(owner_id,name,accent) VALUES('crew-other-owner','Other agent','teal') RETURNING id",
+      )
+    ).rows[0].id as string;
+    assert.equal((await assign(monday.id, foreignAgent)).statusCode, 404);
+    const retired = await create({ name: 'Retired Scout', role: 'Synthetic' });
+    assert.equal((await request('POST', `/api/crew/agents/${retired}/archive`)).statusCode, 200);
+    const refused = await assign(monday.id, retired);
+    assert.equal(refused.statusCode, 409, refused.body);
+    assert.deepEqual(await rows(), []);
+    assert.equal((await assign(monday.id, 'not-a-uuid' as string)).statusCode, 400);
+    await pool.query("DELETE FROM schedules WHERE owner_id='crew-other-owner'");
+    await pool.query("DELETE FROM crew_agents WHERE owner_id='crew-other-owner'");
+    await assigned(monday.id, jobHunter);
+  });
+
+  let firstRun!: string;
+
+  await t.test(
+    'a run binds to its agent at fire time with its persona, scope and model',
+    async () => {
+      behaviours.set('Synthetic Monday job search', async () => 'Synthetic Monday report.');
+      firstRun = (await fire(monday.id))!;
+      assert.ok(firstRun);
+      assert.equal((await settled(firstRun)).status, 'succeeded');
+      const chat = (await sessionOf(jobHunter))!;
+      assert.ok(chat);
+      assert.deepEqual(await bindingOf(firstRun), {
+        agent_id: jobHunter,
+        place: 'schedule',
+        conversation_id: chat,
+      });
+      const entry = await started(firstRun);
+      assert.ok(entry.system.includes('Synthetic hunter persona'));
+      const names = entry.tools.map((item) => item.name);
+      assert.ok(names.includes('apps'));
+      for (const name of ['browser', 'sign_in', 'pay', 'nod', 'computer'])
+        assert.ok(!names.includes(name), name);
+      assert.equal(entry.model, agentModel);
+      assert.ok(
+        (await chatTexts(jobHunter)).some((message) => message.text === 'Synthetic Monday report.'),
+      );
+      assert.ok(
+        !(await chatTexts()).some((message) => message.text === 'Synthetic Monday report.'),
+      );
+      const own = await request('PUT', `/api/schedules/${monday.id}/model`, {
+        model: choice(mainModel),
+      });
+      assert.equal(own.statusCode, 200, own.body);
+      const ownRun = (await fire(monday.id))!;
+      await settled(ownRun);
+      assert.equal((await started(ownRun)).model, mainModel);
+      assert.equal(
+        (await request('PUT', `/api/schedules/${monday.id}/model`, { model: null })).statusCode,
+        200,
+      );
+      const plain = await schedule('Synthetic default model search');
+      await assigned(plain.id, fundingScout);
+      behaviours.set('Synthetic default model search', async () => 'Synthetic default report.');
+      const plainRun = (await fire(plain.id))!;
+      await settled(plainRun);
+      assert.equal((await bindingOf(plainRun))?.agent_id, fundingScout);
+      assert.equal((await started(plainRun)).model, mainModel);
+      await request('DELETE', `/api/schedules/${plain.id}`);
+    },
+  );
+
+  await t.test('a run’s actions follow the trust check for scheduled work', async () => {
+    const outcomes = await schedule('Synthetic outreach run');
+    await assigned(outcomes.id, jobHunter);
+    behaviours.set('Synthetic outreach run', sendsOutreach('Synthetic outcome application'));
+    const sends = () => serviceCalls.filter((call) => call === 'GMAIL_SEND_EMAIL').length;
+    const checks = (action: string) =>
+      reviews.filter((input) => input.action?.name === action).length;
+
+    review = () => ({ run: true, source: 'schedule:0', terms: [] });
+    let before = sends();
+    const covered = (await fire(outcomes.id))!;
+    await settled(covered);
+    assert.ok(!results.get(covered)?.error, results.get(covered)?.error);
+    assert.equal(sends() - before, 1);
+    assert.deepEqual(await approvalsOf(covered), []);
+
+    review = () => ({ run: false, terms: [] });
+    before = sends();
+    const asked = (await fire(outcomes.id))!;
+    const waiting = await settled(asked);
+    assert.equal(waiting.status, 'waiting');
+    const [card] = await approvalsOf(asked);
+    assert.equal(card?.status, 'pending');
+    assert.ok(
+      (await chatTexts(jobHunter)).some((message) => message.id === card!.confirmation_message_id),
+    );
+    assert.ok(!(await chatTexts()).some((message) => message.id === card!.confirmation_message_id));
+    assert.equal((await view()).status[jobHunter].attention, 'needs_you');
+    assert.equal(sends(), before);
+    await retire(asked);
+
+    review = () => undefined;
+    const undecided = (await fire(outcomes.id))!;
+    await settled(undecided);
+    assert.ok(results.get(undecided)?.error);
+    assert.deepEqual(await approvalsOf(undecided), []);
+    assert.equal(sends(), before);
+
+    review = () => ({ run: true, source: 'schedule:0', terms: [] });
+    behaviours.set('Synthetic outreach run', async (entry) => {
+      results.set(
+        entry.turnId,
+        await tool(entry, 'apps', {
+          action: 'OUTLOOK_SEND_EMAIL',
+          args: { to_email: 'hiring@example.com', subject: 'Synthetic', body: 'Synthetic.' },
+        }),
+      );
+    });
+    const outlookChecks = checks('OUTLOOK_SEND_EMAIL');
+    const calls = serviceCalls.length;
+    const outside = (await fire(outcomes.id))!;
+    await settled(outside);
+    assert.equal(results.get(outside)?.error, outOfScope('Outlook', 'Job Hunter'));
+    assert.equal(checks('OUTLOOK_SEND_EMAIL'), outlookChecks);
+    assert.deepEqual(serviceCalls.slice(calls), []);
+    assert.deepEqual(await approvalsOf(outside), []);
+    await request('DELETE', `/api/schedules/${outcomes.id}`);
+  });
+
+  await t.test('two agents’ runs asking for the same action get one card each', async () => {
+    const hunting = await schedule('Synthetic paired hunt');
+    const scouting = await schedule('Synthetic paired scout');
+    await assigned(hunting.id, jobHunter);
+    await assigned(scouting.id, fundingScout);
+    behaviours.set('Synthetic paired', sendsOutreach('Synthetic paired application'));
+    review = () => ({ run: false, terms: [] });
+    const [hunt, scout] = await Promise.all([fire(hunting.id), fire(scouting.id)]);
+    assert.ok(hunt && scout);
+    await Promise.all([settled(hunt), settled(scout)]);
+    const [hunterCard] = await approvalsOf(hunt);
+    const [scoutCard] = await approvalsOf(scout);
+    assert.ok(hunterCard && scoutCard);
+    assert.notEqual(hunterCard.id, scoutCard.id);
+    const hunterChat = (await chatTexts(jobHunter)).map((message) => message.id);
+    const scoutChat = (await chatTexts(fundingScout)).map((message) => message.id);
+    assert.ok(hunterChat.includes(hunterCard.confirmation_message_id));
+    assert.ok(!hunterChat.includes(scoutCard.confirmation_message_id));
+    assert.ok(scoutChat.includes(scoutCard.confirmation_message_id));
+    assert.ok(!scoutChat.includes(hunterCard.confirmation_message_id));
+    const sends = serviceCalls.filter((call) => call === 'GMAIL_SEND_EMAIL').length;
+    const confirmed = await send('Yes', fundingScout, {
+      replyToMessageId: scoutCard.confirmation_message_id,
+      approvalAnswer: { approvalId: scoutCard.id, approved: true },
+    });
+    assert.equal(confirmed.statusCode, 200, confirmed.body);
+    const scoutAfter = await until(
+      async () => (await approvalsOf(scout))[0]!,
+      (row) => !['pending', 'confirmed', 'executing'].includes(row.status),
+      'the confirmed scout approval',
+    );
+    assert.equal(scoutAfter.status, 'completed');
+    assert.equal(serviceCalls.filter((call) => call === 'GMAIL_SEND_EMAIL').length, sends + 1);
+    const [hunterAfter] = await approvalsOf(hunt);
+    assert.equal(hunterAfter!.status, 'pending');
+    assert.equal(hunterAfter!.execution_turn_id, null);
+    assert.equal((await statusOf(hunt)).status, 'waiting');
+    await retire(hunt);
+    await retire(scout);
+    await request('DELETE', `/api/schedules/${hunting.id}`);
+    await request('DELETE', `/api/schedules/${scouting.id}`);
+  });
+
+  await t.test('answers count only in the run’s own chat', async () => {
+    const asking = await schedule('Synthetic asking run');
+    await assigned(asking.id, jobHunter);
+    behaviours.set('Synthetic asking run', sendsOutreach('Synthetic asked application'));
+    review = () => ({ run: false, terms: [] });
+    const run = (await fire(asking.id))!;
+    await settled(run);
+    const [card] = await approvalsOf(run);
+    assert.equal(card?.status, 'pending');
+    const children = async () =>
+      (await pool.query('SELECT count(*)::int AS n FROM turns WHERE parent_turn_id=$1', [run]))
+        .rows[0].n as number;
+    for (const [agentId, extra] of [
+      [undefined, {}],
+      [writer, {}],
+      [undefined, { replyToMessageId: card!.confirmation_message_id }],
+    ] as const) {
+      const sent = await send('yes', agentId, extra);
+      assert.equal(sent.statusCode, 200, sent.body);
+      await settled(sent.json().turnId);
+      assert.equal((await approvalsOf(run))[0]!.status, 'pending');
+      assert.equal(await children(), 0);
+    }
+    const clicked = await send('Yes', undefined, {
+      replyToMessageId: card!.confirmation_message_id,
+      approvalAnswer: { approvalId: card!.id, approved: true },
+    });
+    assert.equal(clicked.statusCode, 404, clicked.body);
+    assert.equal((await approvalsOf(run))[0]!.status, 'pending');
+    behaviours.set('Synthetic newer hunter note', async () => 'Synthetic newer note.');
+    const note = await send('Synthetic newer hunter note', jobHunter);
+    await settled(note.json().turnId);
+    const buried = await send('yes', jobHunter);
+    assert.equal(buried.statusCode, 200, buried.body);
+    await settled(buried.json().turnId);
+    assert.equal((await approvalsOf(run))[0]!.status, 'pending');
+    assert.equal(await children(), 0);
+    await retire(run);
+    behaviours.set('Synthetic asking run', sendsOutreach('Synthetic latest asked application'));
+    const latest = (await fire(asking.id))!;
+    await settled(latest);
+    assert.equal((await approvalsOf(latest))[0]?.status, 'pending');
+    const implicit = await send('yes', jobHunter);
+    assert.equal(implicit.statusCode, 200, implicit.body);
+    const confirmedRow = await until(
+      async () => (await approvalsOf(latest))[0]!,
+      (row) => !['pending', 'confirmed', 'executing'].includes(row.status),
+      'the implicit yes in the run’s chat',
+    );
+    assert.equal(confirmedRow.status, 'completed');
+    await retire(latest);
+
+    behaviours.set('Synthetic asking run', async (entry) => {
+      await tool(entry, 'ask_user', { question: 'Synthetic: which city should I search?' });
+    });
+    const question = (await fire(asking.id))!;
+    const asked = await settled(question);
+    assert.equal(asked.status, 'waiting');
+    assert.equal(asked.waiting_reason, 'question');
+    const questionMessage = (
+      await pool.query(
+        "SELECT id FROM messages WHERE turn_id=$1 AND role='assistant' ORDER BY created_at DESC LIMIT 1",
+        [question],
+      )
+    ).rows[0].id as string;
+    const main = await send('Synthetic Leiden answer from the main chat', undefined, {
+      replyToMessageId: questionMessage,
+    });
+    assert.equal(main.statusCode, 200, main.body);
+    await settled(main.json().turnId);
+    assert.deepEqual(
+      (await pool.query('SELECT parent_turn_id FROM turns WHERE id=$1', [main.json().turnId]))
+        .rows[0],
+      { parent_turn_id: null },
+    );
+    assert.equal((await bindingOf(main.json().turnId))?.agent_id, null);
+    assert.equal((await statusOf(question)).status, 'waiting');
+    const hunterTurns = async () =>
+      (await pool.query('SELECT count(*)::int AS n FROM crew_turns WHERE agent_id=$1', [jobHunter]))
+        .rows[0].n as number;
+    const boundBefore = await hunterTurns();
+    await request('POST', `/api/messages/${questionMessage}/reaction`, { reaction: '👍' });
+    await delay(300);
+    assert.equal(await hunterTurns(), boundBefore);
+    behaviours.set('Synthetic Leiden answer from the run', async () => 'Synthetic noted.');
+    const answered = await send('Synthetic Leiden answer from the run', jobHunter, {
+      replyToMessageId: questionMessage,
+    });
+    assert.equal(answered.statusCode, 200, answered.body);
+    const resumed = answered.json().turnId as string;
+    await settled(resumed);
+    assert.equal(
+      (await pool.query('SELECT parent_turn_id FROM turns WHERE id=$1', [resumed])).rows[0]
+        .parent_turn_id,
+      question,
+    );
+    assert.deepEqual(await bindingOf(resumed), await bindingOf(question));
+    await retire(question);
+    await request('DELETE', `/api/schedules/${asking.id}`);
+  });
+
+  await t.test('moving a schedule leaves past and in-flight runs with their agent', async () => {
+    behaviours.set('Synthetic Monday job search', async (entry) => {
+      await gate(entry.turnId).promise;
+      return 'Synthetic in-flight report.';
+    });
+    const inFlight = (await fire(monday.id))!;
+    await started(inFlight);
+    assert.equal((await view()).status[jobHunter].attention, 'working');
+    await pool.query(
+      'INSERT INTO model_usage(id,owner_id,turn_id,cost_usd) VALUES($1,$2,$3,0.5),($4,$2,$5,0.25)',
+      [randomUUID(), ownerId, firstRun, randomUUID(), inFlight],
+    );
+    const spentBefore = (await view()).status[jobHunter].spentUsd as number;
+    await assigned(monday.id, fundingScout);
+    gate(inFlight).release();
+    assert.equal((await settled(inFlight)).status, 'succeeded');
+    for (const turnId of [firstRun, inFlight])
+      assert.equal((await bindingOf(turnId))?.agent_id, jobHunter);
+    const hunterMessages = (await chatTexts(jobHunter)).map((message) => message.text);
+    assert.ok(hunterMessages.includes('Synthetic in-flight report.'));
+    assert.ok(hunterMessages.includes('Synthetic Monday report.'));
+    const crew = await view();
+    assert.equal(crew.status[jobHunter].spentUsd, spentBefore);
+    assert.ok(spentBefore >= 0.75);
+    const month = (await request('GET', '/api/trust')).json().month;
+    const entries = [...Object.values(crew.status), crew.primaryStatus] as Array<{
+      spentUsd: number;
+      planUsd: number;
+    }>;
+    const spent = entries.reduce((sum, entry) => sum + entry.spentUsd, 0) + crew.untied.spentUsd;
+    const plan = entries.reduce((sum, entry) => sum + entry.planUsd, 0) + crew.untied.planUsd;
+    assert.ok(Math.abs(spent - month.spentUsd) < 1e-9);
+    assert.ok(Math.abs(plan - month.planUsd) < 1e-9);
+    behaviours.set('Synthetic Monday job search', async () => 'Synthetic scout report.');
+    const next = (await fire(monday.id))!;
+    await settled(next);
+    assert.equal((await bindingOf(next))?.agent_id, fundingScout);
+    assert.equal((await bindingOf(next))?.conversation_id, await sessionOf(fundingScout));
+    await assigned(monday.id, jobHunter);
+  });
+
+  await t.test('start fresh and stop keep the schedule and its next run', async () => {
+    const oldChat = (await sessionOf(jobHunter))!;
+    const reset = await request('POST', `/api/crew/agents/${jobHunter}/reset`);
+    assert.equal(reset.statusCode, 200, reset.body);
+    const newChat = (await sessionOf(jobHunter))!;
+    assert.notEqual(newChat, oldChat);
+    assert.deepEqual(
+      (await pool.query('SELECT agent_id FROM crew_schedules WHERE schedule_id=$1', [monday.id]))
+        .rows,
+      [{ agent_id: jobHunter }],
+    );
+    assert.deepEqual(await bindingOf(firstRun), {
+      agent_id: jobHunter,
+      place: 'schedule',
+      conversation_id: oldChat,
+    });
+    behaviours.set('Synthetic Monday job search', async (entry) => {
+      const begun = await tool(entry, 'task', {
+        action: 'start',
+        title: 'Synthetic follow-up check',
+        doneWhen: 'A synthetic follow-up exists.',
+        message: 'Checking the synthetic post again tomorrow.',
+      });
+      assert.ok(!('error' in begun) || !begun.error, JSON.stringify(begun));
+      const task = (
+        await pool.query("SELECT id FROM tasks WHERE session_id=$1 AND state='open'", [
+          entry.sessionId,
+        ])
+      ).rows[0];
+      if (task)
+        await tool(entry, 'task', {
+          action: 'update',
+          id: task.id,
+          nextCheck: new Date(Date.now() + 24 * 60 * 60_000).toISOString(),
+        });
+      await gate(entry.turnId).promise;
+    });
+    const run = (await fire(monday.id))!;
+    const entry = await started(run);
+    assert.equal((await bindingOf(run))?.conversation_id, newChat);
+    const task = await until(
+      async () =>
+        (
+          await pool.query('SELECT id,state,next_check FROM tasks WHERE session_id=$1', [
+            entry.sessionId,
+          ])
+        ).rows[0] as { id: string; state: string; next_check: Date | null } | undefined,
+      (row) => Boolean(row?.next_check),
+      'the dormant task of the run',
+    );
+    const stopped = await request('POST', `/api/crew/agents/${jobHunter}/stop`);
+    assert.equal(stopped.statusCode, 200, stopped.body);
+    assert.equal((await settled(run)).status, 'cancelled');
+    assert.equal(
+      (await pool.query('SELECT state FROM tasks WHERE id=$1', [task!.id])).rows[0].state,
+      'cancelled',
+    );
+    await pool.query("UPDATE tasks SET next_check=now()-interval '1 minute' WHERE id=$1", [
+      task!.id,
+    ]);
+    await createTasks({ pool, ownerId }).wakeDue();
+    await delay(200);
+    assert.equal(
+      (
+        await pool.query(
+          "SELECT count(*)::int AS n FROM turns WHERE session_id=$1 AND status IN ('queued','running','waiting')",
+          [entry.sessionId],
+        )
+      ).rows[0].n,
+      0,
+    );
+    assert.equal(
+      (await pool.query('SELECT enabled FROM schedules WHERE id=$1', [monday.id])).rows[0].enabled,
+      true,
+    );
+    behaviours.set('Synthetic Monday job search', async () => 'Synthetic after stop.');
+    const after = (await fire(monday.id))!;
+    assert.equal((await settled(after)).status, 'succeeded');
+    assert.equal((await bindingOf(after))?.conversation_id, newChat);
+  });
+
+  let paused!: Schedule;
+  let once!: Schedule;
+  await t.test('an agent with schedules cannot be archived until they are moved', async () => {
+    paused = await schedule('Synthetic paused search');
+    await assigned(paused.id, jobHunter);
+    assert.equal(
+      (await request('PATCH', `/api/schedules/${paused.id}`, { enabled: false })).statusCode,
+      200,
+    );
+    once = await schedule('Synthetic one-time search', {
+      kind: 'once',
+      cron: undefined,
+      runAt: new Date(Date.now() + 3_600_000).toISOString(),
+    });
+    await assigned(once.id, jobHunter);
+    behaviours.set('Synthetic one-time search', async () => 'Synthetic one-time report.');
+    const onceRun = (await fire(once.id))!;
+    await settled(onceRun);
+    assert.equal(
+      (await pool.query('SELECT enabled FROM schedules WHERE id=$1', [once.id])).rows[0].enabled,
+      false,
+    );
+    behaviours.set('Synthetic held hunter chat', async (entry) => {
+      await gate(entry.turnId).promise;
+    });
+    const chatting = await send('Synthetic held hunter chat', jobHunter);
+    const chatTurn = chatting.json().turnId as string;
+    await started(chatTurn);
+    const refused = await request('POST', `/api/crew/agents/${jobHunter}/archive`);
+    assert.equal(refused.statusCode, 409, refused.body);
+    const body = refused.json() as {
+      error: string;
+      blockers: Array<{ kind: string; id: string; title: string; fix: string; href: string }>;
+    };
+    assert.deepEqual(
+      body.blockers.map((blocker) => blocker.id).sort(),
+      [monday.id, paused.id, once.id].sort(),
+    );
+    for (const blocker of body.blockers) {
+      assert.equal(blocker.kind, 'schedule');
+      assert.equal(blocker.fix, `Move '${blocker.title}' to another agent first.`);
+      assert.equal(blocker.href, `/crew#schedules-${jobHunter}`);
+    }
+    assert.match(body.error, /to another agent first\.$/);
+    assert.equal((await statusOf(chatTurn)).status, 'running');
+    assert.equal(
+      (await pool.query('SELECT archived_at FROM crew_agents WHERE id=$1', [jobHunter])).rows[0]
+        .archived_at,
+      null,
+    );
+    gate(chatTurn).release();
+    await settled(chatTurn);
+    for (const id of [monday.id, paused.id, once.id]) await assigned(id, fundingScout);
+    const archived = await request('POST', `/api/crew/agents/${jobHunter}/archive`);
+    assert.equal(archived.statusCode, 200, archived.body);
+    assert.equal((await assign(paused.id, jobHunter)).statusCode, 409);
+  });
+
+  await t.test(
+    'a run that cannot bind as its agent is skipped and keeps its schedule',
+    async () => {
+      await pool.query(
+        'UPDATE crew_agents SET archived_at=now() WHERE id=$1 AND archived_at IS NULL',
+        [jobHunter],
+      );
+      const errors: string[] = [];
+      const logged = t.mock.method(console, 'error', (...args: unknown[]) => {
+        errors.push(args.map(String).join(' '));
+      });
+      const blocked = await schedule('Synthetic blocked search');
+      const orphan = await schedule('Synthetic orphaned search');
+      const missingAgent = randomUUID();
+      await pool.query(
+        'INSERT INTO crew_schedules(schedule_id,owner_id,agent_id) VALUES($1,$2,$3),($4,$2,$5)',
+        [blocked.id, ownerId, jobHunter, orphan.id, missingAgent],
+      );
+      const expectSkipped = async (id: string, code: string) => {
+        const before = await jobOf(id);
+        const count = errors.filter((line) => line.includes('crew_schedule_run_blocked')).length;
+        const run = await fire(id);
+        assert.equal(run, undefined);
+        assert.equal(
+          (
+            await pool.query('SELECT count(*)::int AS n FROM turns WHERE source_id LIKE $1', [
+              `schedule:${id}:%`,
+            ])
+          ).rows[0].n,
+          0,
+        );
+        const after = await jobOf(id);
+        assert.ok(after.job_id && after.job_id !== before.job_id);
+        assert.ok(after.next_run_at!.getTime() > before.next_run_at!.getTime());
+        const lines = errors.filter((line) => line.includes('crew_schedule_run_blocked'));
+        assert.equal(lines.length, count + 1);
+        const line = lines.at(-1)!;
+        assert.equal(JSON.parse(line).code, code);
+        for (const secret of ['Job Hunter', jobHunter, missingAgent, id, 'Synthetic'])
+          assert.ok(!line.includes(secret), secret);
+      };
+      await expectSkipped(blocked.id, 'archived');
+      await expectSkipped(orphan.id, 'missing');
+      const plain = await schedule('Synthetic lookup failure');
+      await pool.query('ALTER TABLE crew_schedules RENAME TO crew_schedules_hidden');
+      try {
+        await expectSkipped(plain.id, '42P01');
+      } finally {
+        await pool.query('ALTER TABLE crew_schedules_hidden RENAME TO crew_schedules');
+      }
+      logged.mock.restore();
+      const crew = await view();
+      assert.deepEqual(crew.schedules[jobHunter].assigned, [
+        { id: blocked.id, title: blocked.title, enabled: true, blocked: 'archived' },
+      ]);
+      assert.ok(
+        crew.orphanedSchedules.some(
+          (item: { id: string; blocked: string }) =>
+            item.id === orphan.id && item.blocked === 'missing',
+        ),
+      );
+      const runNow = await request('POST', `/api/schedules/${blocked.id}/run`, {
+        requestId: randomUUID(),
+        expectedRevision: blocked.revision,
+      });
+      assert.equal(runNow.statusCode, 409, runNow.body);
+      assert.deepEqual(await runRows(blocked.id), []);
+      for (const id of [blocked.id, orphan.id, plain.id, paused.id, once.id])
+        await request('DELETE', `/api/schedules/${id}`);
+    },
+  );
+
+  await t.test('an agent archived while its run is admitted is skipped, not bound', async () => {
+    const racing = await schedule('Synthetic racing search');
+    await assigned(racing.id, fundingScout);
+    const racingBefore = await jobOf(racing.id);
+    const holder = await pool.connect();
+    let raced: Promise<string | undefined>;
+    try {
+      await holder.query('BEGIN');
+      await holder.query('UPDATE crew_agents SET archived_at=now() WHERE id=$1', [fundingScout]);
+      raced = fire(racing.id);
+      await delay(300);
+      await holder.query('COMMIT');
+    } finally {
+      holder.release();
+    }
+    assert.equal(await raced!, undefined);
+    assert.deepEqual(await runRows(racing.id), []);
+    const racingAfter = await jobOf(racing.id);
+    assert.ok(racingAfter.job_id && racingAfter.job_id !== racingBefore.job_id);
+    await pool.query('UPDATE crew_agents SET archived_at=NULL WHERE id=$1', [fundingScout]);
+    await request('DELETE', `/api/schedules/${racing.id}`);
+    assert.equal((await request('POST', `/api/crew/agents/${jobHunter}/restore`)).statusCode, 200);
+  });
+
+  await t.test('the quiesce script pauses agents’ schedules until they are handled', async () => {
+    const quiesce = await readFile('deployment/self-host/crew-quiesce.sql', 'utf8');
+    const moved = await schedule('Synthetic quiesced moved');
+    const enabledAgain = await schedule('Synthetic quiesced enabled');
+    const removed = await schedule('Synthetic quiesced removed');
+    const paused = await schedule('Synthetic quiesced paused');
+    const main = await schedule('Synthetic primary schedule');
+    for (const item of [moved, enabledAgain, removed, paused]) await assigned(item.id, jobHunter);
+    await request('PATCH', `/api/schedules/${paused.id}`, { enabled: false });
+    await pool.query('UPDATE schedules SET enabled=false WHERE id=$1', [monday.id]);
+    const client = await pool.connect();
+    try {
+      await client.query(quiesce);
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
+    const enabled = async (id: string) =>
+      (await pool.query('SELECT enabled FROM schedules WHERE id=$1', [id])).rows[0]
+        .enabled as boolean;
+    for (const item of [moved, enabledAgain, removed]) assert.equal(await enabled(item.id), false);
+    assert.equal(await enabled(main.id), true);
+    const recorded = (
+      await pool.query('SELECT schedule_id FROM crew_quiesced WHERE owner_id=$1', [ownerId])
+    ).rows.map((row) => row.schedule_id);
+    assert.deepEqual(recorded.sort(), [moved.id, enabledAgain.id, removed.id].sort());
+    const listed = async () =>
+      ((await view()).quiesced as Array<{ id: string }>).map((item) => item.id).sort();
+    assert.deepEqual(await listed(), [moved.id, enabledAgain.id, removed.id].sort());
+    await assigned(moved.id, fundingScout);
+    assert.ok(!(await listed()).includes(moved.id));
+    assert.equal(
+      (await request('PATCH', `/api/schedules/${enabledAgain.id}`, { enabled: true })).statusCode,
+      200,
+    );
+    assert.ok(!(await listed()).includes(enabledAgain.id));
+    assert.equal((await request('DELETE', `/api/schedules/${removed.id}`)).statusCode, 200);
+    assert.deepEqual(await listed(), []);
+    for (const item of [moved, enabledAgain, paused, main])
+      await request('DELETE', `/api/schedules/${item.id}`);
+  });
+}

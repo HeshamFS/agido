@@ -1,4 +1,6 @@
+// Modified by Hesham Salama: see MODIFICATIONS.md
 import { afterCommit, transaction as inTransaction } from './transaction.ts';
+import { scheduleRunBlocked } from './crew/schedules.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { cancellationTransaction } from './db.ts';
@@ -583,6 +585,7 @@ export function createSchedules(dependencies: ScheduleDependencies) {
         );
         return true;
       }
+      if (await scheduleRunBlocked(client, ownerId, row.id)) return true;
       const unchanged = marker ? `${row.revision}:${marker}` : null;
       if (unchanged) {
         if (

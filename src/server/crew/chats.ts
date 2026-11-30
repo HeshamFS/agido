@@ -282,9 +282,14 @@ export function createAgentControls(dependencies: AgentControlDependencies) {
     return { ok: true as const, stopped: stopped?.ids.length ?? 0, conversationId };
   }
 
-  async function archive<T>(id: string, mark: (client: PoolClient, agent: ChatRow) => Promise<T>) {
+  async function archive<T>(
+    id: string,
+    mark: (client: PoolClient, agent: ChatRow) => Promise<T>,
+    blocked?: (client: PoolClient, agent: ChatRow) => Promise<void>,
+  ) {
     const { value } = await controlled(id, async (client, agent, threadId) => {
       if (agent.archived_at) return { value: await mark(client, agent) };
+      if (!agent.is_primary) await blocked?.(client, agent);
       const stopped = agent.is_primary ? undefined : await stopWork(client, agent.id, threadId);
       return { value: await mark(client, agent), stopped };
     });
@@ -292,6 +297,25 @@ export function createAgentControls(dependencies: AgentControlDependencies) {
   }
 
   return { stop, reset, archive };
+}
+
+export async function agentNamedText(
+  client: Query,
+  ownerId: string,
+  messageId: string,
+  text: string,
+) {
+  if (!text.trim()) return text;
+  const agent = (
+    await client.query<{ name: string }>(
+      `SELECT a.name FROM messages m
+       JOIN crew_turns ct ON ct.owner_id=m.owner_id AND ct.turn_id=m.turn_id
+       JOIN crew_agents a ON a.owner_id=ct.owner_id AND a.id=ct.agent_id
+       WHERE m.owner_id=$1 AND m.id=$2 AND NOT a.is_primary`,
+      [ownerId, messageId],
+    )
+  ).rows[0];
+  return agent ? `${agent.name}: ${text}` : text;
 }
 
 export const chatReactionSql = (owner: string, conversation: string, agent: string) =>

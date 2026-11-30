@@ -1,4 +1,6 @@
+// Modified by Hesham Salama: see MODIFICATIONS.md
 import { laterSupersedingTurnSql } from './turn-chain.ts';
+import { agentNamedText } from './crew/chats.ts';
 import { presentationSchema, presentationText } from '../shared/presentation.ts';
 import {
   answerChoicesSchema,
@@ -1482,7 +1484,7 @@ export async function createChannels(pool: Pool, options: ChannelOptions) {
       const visual = presentationSchema.safeParse(row.message_presentation);
       const fallback = visual.success ? channelText(presentationText(visual.data)).text : '';
       const choices = answerChoicesSchema.safeParse(row.answer_choices);
-      const question = generated ?? row.text;
+      const question = await agentNamedText(pool, ownerId, row.message_id, generated ?? row.text);
       text = await channelReply(
         choices.success ? questionWithChoices(question, choices.data) : question,
         {

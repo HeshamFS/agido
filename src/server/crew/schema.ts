@@ -64,6 +64,18 @@ export async function ensureCrewSchema(pool: Pool) {
     CREATE TABLE IF NOT EXISTS crew_quiesce_runs (
       at timestamptz PRIMARY KEY DEFAULT now()
     );
+    CREATE TABLE IF NOT EXISTS crew_schedules (
+      schedule_id uuid PRIMARY KEY,
+      owner_id text NOT NULL,
+      agent_id uuid NOT NULL,
+      updated_at timestamptz NOT NULL DEFAULT now()
+    );
+    CREATE INDEX IF NOT EXISTS crew_schedules_agent ON crew_schedules(owner_id, agent_id);
+    CREATE TABLE IF NOT EXISTS crew_quiesced (
+      schedule_id uuid PRIMARY KEY,
+      owner_id text NOT NULL,
+      at timestamptz NOT NULL DEFAULT now()
+    );
   `);
 }
 

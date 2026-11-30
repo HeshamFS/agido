@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type {
   CrewOptionsResponse,
   CrewResponse,
@@ -37,6 +37,21 @@ export function Crew({ primaryUnread = 0 }: { primaryUnread?: number }) {
     [options.data],
   );
   const data = crew.data;
+  const names = useMemo(
+    () =>
+      new Map(
+        [...(data?.agents ?? []), ...(data?.archived ?? [])].map((agent) => [agent.id, agent.name]),
+      ),
+    [data],
+  );
+  useEffect(() => {
+    const wanted = /^#schedules-(.+)$/.exec(window.location.hash)?.[1];
+    if (!wanted || !data || editor) return;
+    const agent = [...data.agents, ...data.archived].find((item) => item.id === wanted);
+    if (!agent) return;
+    window.history.replaceState(null, '', window.location.pathname + window.location.search);
+    setEditor({ kind: 'edit', agent });
+  }, [data]);
   const orchestrator = templates.data?.templates.find((item) => item.id === 'orchestrator') ?? null;
   const starters = (templates.data?.templates ?? []).filter((item) => item.id !== 'orchestrator');
 
@@ -110,10 +125,39 @@ export function Crew({ primaryUnread = 0 }: { primaryUnread?: number }) {
                 status={data.status[agent.id]}
                 models={models.data}
                 appNames={appNames}
+                schedules={data.schedules[agent.id]?.assigned}
                 onEdit={() => setEditor({ kind: 'edit', agent })}
               />
             ))}
           </div>
+          {data.quiesced.length > 0 && (
+            <section className="crew-notes" aria-label="Paused by a rollback">
+              <h2 className="crew-section-title">Paused by a rollback</h2>
+              <p className="crew-fixed">
+                These schedules were turned off when Agido was rolled back. Turn each one on again
+                on the Schedule page, or move it to another agent.
+              </p>
+              <ul>
+                {data.quiesced.map((schedule) => (
+                  <li key={schedule.id}>{schedule.title}</li>
+                ))}
+              </ul>
+            </section>
+          )}
+          {data.orphanedSchedules.length > 0 && (
+            <section className="crew-notes" aria-label="Blocked runs">
+              <h2 className="crew-section-title">Blocked runs</h2>
+              <p className="crew-fixed">
+                These schedules belong to an agent that no longer exists, so they do not run. Add
+                each one to an agent in that agent's editor.
+              </p>
+              <ul>
+                {data.orphanedSchedules.map((schedule) => (
+                  <li key={schedule.id}>{schedule.title}</li>
+                ))}
+              </ul>
+            </section>
+          )}
           <p className="crew-untied">
             <CostLine prefix="Not tied to an agent this month" cost={data.untied} />
           </p>
@@ -129,6 +173,7 @@ export function Crew({ primaryUnread = 0 }: { primaryUnread?: number }) {
                     models={models.data}
                     appNames={appNames}
                     busy={busy}
+                    schedules={data.schedules[agent.id]?.assigned}
                     onEdit={() => setEditor({ kind: 'edit', agent })}
                     onRestore={() => void restore(agent.id)}
                   />
@@ -173,8 +218,11 @@ export function Crew({ primaryUnread = 0 }: { primaryUnread?: number }) {
           key={editor.kind === 'edit' ? editor.agent.id : (editor.template?.id ?? 'blank')}
           target={editor}
           options={options.data}
+          schedules={editor.kind === 'edit' ? data?.schedules[editor.agent.id] : undefined}
+          names={names}
           onClose={() => setEditor(null)}
           onSaved={saved}
+          onSchedulesChanged={() => crew.refresh()}
         />
       )}
     </div>

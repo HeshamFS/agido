@@ -5,6 +5,12 @@ export interface ChangelogEntry {
 
 export const changelog: ChangelogEntry[] = [
   {
+    date: '2026-11-30',
+    changes: [
+      'Schedules can run as an agent: add a schedule in the agent’s editor and each run uses that agent’s persona, scope and model, with its report and approval cards in the agent’s chat. An agent with a schedule cannot be archived until the schedule is moved.',
+    ],
+  },
+  {
     date: '2026-11-29',
     changes: [
       'Scopes are enforced: an agent is offered only the apps, tool groups, skills and MCP servers in its scope, anything outside it is refused before it runs, and an approval or planned check that runs later is checked again against the agent’s current scope.',

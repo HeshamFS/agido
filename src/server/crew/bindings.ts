@@ -1,6 +1,7 @@
 import type { Pool, PoolClient } from 'pg';
 import { conversationsOf, visibleIn, type CrewPlace } from '../../shared/crew/visibility.ts';
 import { admitAgent, archivedError } from './admission.ts';
+import { scheduleBinding } from './schedules.ts';
 
 export interface TurnBinding {
   agentId: string | null;
@@ -20,6 +21,7 @@ interface BindingFacts {
   thread_id: string;
   session_id: string;
   source: string;
+  source_id: string | null;
   parent_agent_id: string | null;
   parent_place: CrewPlace | null;
   parent_conversation_id: string | null;
@@ -31,7 +33,7 @@ interface BindingFacts {
   agent_chat_session_id: string | null;
 }
 
-function derivedBinding(facts: BindingFacts): TurnBinding {
+function parentBinding(facts: BindingFacts): TurnBinding | undefined {
   if (facts.parent_place && facts.parent_conversation_id)
     return {
       agentId: facts.parent_agent_id,
@@ -41,8 +43,9 @@ function derivedBinding(facts: BindingFacts): TurnBinding {
       chainId: facts.parent_chain_id,
       seq: facts.parent_seq,
     };
-  if (facts.source === 'schedule')
-    return { agentId: null, place: 'schedule', conversationId: facts.thread_id };
+}
+
+function derivedBinding(facts: BindingFacts): TurnBinding {
   if (facts.session_kind)
     return {
       agentId: facts.session_agent_id,
@@ -74,7 +77,7 @@ export async function bindTurn(
   if (!binding) {
     const facts = (
       await client.query<BindingFacts>(
-        `SELECT u.thread_id,u.session_id,u.source,
+        `SELECT u.thread_id,u.session_id,u.source,u.source_id,
            pb.agent_id AS parent_agent_id,pb.place AS parent_place,pb.conversation_id AS parent_conversation_id,
            pb.origin_conversation_id AS parent_origin_conversation_id,pb.chain_id AS parent_chain_id,pb.seq AS parent_seq,
            cs.agent_id AS session_agent_id,cs.kind AS session_kind,ca.session_id AS agent_chat_session_id
@@ -88,7 +91,11 @@ export async function bindTurn(
       )
     ).rows[0];
     if (!facts) throw new Error('The crew record could not be written: the turn does not exist.');
-    binding = derivedBinding(facts);
+    binding =
+      parentBinding(facts) ??
+      (facts.source === 'schedule'
+        ? await scheduleBinding(client, ownerId, facts.source_id, facts.thread_id)
+        : derivedBinding(facts));
   }
   await admitAgent(client, ownerId, binding, Boolean(explicit));
   await client.query(

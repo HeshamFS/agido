@@ -45,6 +45,10 @@ This repository is a modified version of [Nod](https://github.com/n8n-io/nod) by
 - `src/server/chat-verification.ts`: a security code and the pending payment list are limited to the conversation the code was typed in.
 - `src/web/components/sidebar.tsx`: lists the crew's agents under Chat and hands the main chat's unread count to that list.
 - `src/web/hooks/use-app-state.ts`: reads one agent's chat state and drops live text from other conversations.
+- `src/server/schedules.ts`: a run whose agent cannot take it (archived, missing, or its lookup failed) is skipped before it starts, with a bounded log line, and the next occurrence is still queued.
+- `src/server/channels.ts`: the WhatsApp or Telegram copy of a message from an agent other than the primary starts with the agent's name.
+- `tests/schedules.test.ts`: added the cases for schedules that run as a crew agent, through the production schedule worker.
+- `tests/channel-application.test.ts`: added a WhatsApp case for a crew agent's schedule run: its question names the agent, and WhatsApp answers stay in the main chat.
 
 ## Removed
 
