@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { CrewAgent, CrewOptionsResponse, CrewResponse } from '../../../shared/crew/contract';
 import { CrewAvatar } from '../../components/crew/crew-card';
 import { CrewEditor } from '../../components/crew/crew-editor';
+import { StatusBadge } from '../../components/crew/crew-status';
 import { ChatSkeleton } from '../../components/startup';
 import {
   Button,
@@ -73,6 +74,7 @@ export function AgentChat({ id, ownerId }: { id: string; ownerId: string }) {
           <h1>{agent.name}</h1>
           {agent.role && <p>{agent.role}</p>}
         </div>
+        {!archived && <StatusBadge status={data?.status[agent.id]} />}
         <div className="agent-chat-actions">
           {!archived && (
             <>
@@ -111,6 +113,7 @@ export function AgentChat({ id, ownerId }: { id: string; ownerId: string }) {
         agent={agent}
         readOnly={archived}
         onRefresh={(refresh) => setRefreshChat(() => refresh)}
+        onSeen={() => crew.refresh()}
       />
       <Dialog open={confirming} onOpenChange={setConfirming}>
         <DialogContent>
@@ -149,11 +152,13 @@ function AgentConversation({
   agent,
   readOnly,
   onRefresh,
+  onSeen,
 }: {
   ownerId: string;
   agent: CrewAgent;
   readOnly: boolean;
   onRefresh(refresh: () => Promise<void>): void;
+  onSeen(): void;
 }) {
   const { state, streams, error, connected, refresh, conversationId } = useAppState(
     ownerId,
@@ -162,6 +167,56 @@ function AgentConversation({
   const [actions, setActions] = useState<HTMLDivElement | null>(null);
   const chatAgent = useMemo(() => ({ id: agent.id, name: agent.name }), [agent.id, agent.name]);
   useEffect(() => onRefresh(refresh), [refresh]);
+  const latest = (state as { readAnchorId?: string } | null)?.readAnchorId;
+  const acknowledged = useRef(new Map<string, string>());
+  const flight = useRef({ sending: false, queued: false, failures: 0, mounted: true });
+  const current = useRef({ agentId: agent.id, conversationId, latest, readOnly, ready: false });
+  current.current = { agentId: agent.id, conversationId, latest, readOnly, ready: Boolean(state) };
+  const seen = useRef(onSeen);
+  seen.current = onSeen;
+  const acknowledge = useRef(() => {});
+  acknowledge.current = () => {
+    const f = flight.current;
+    const now = current.current;
+    if (now.readOnly || !now.ready || !now.conversationId || !now.latest) return;
+    if (document.visibilityState !== 'visible') return;
+    if (acknowledged.current.get(now.conversationId) === now.latest) return;
+    if (f.sending) {
+      f.queued = true;
+      return;
+    }
+    f.sending = true;
+    const { agentId, conversationId: chat, latest: messageId } = now;
+    post('/api/crew/seen', { targetId: agentId, conversationId: chat, messageId })
+      .then(() => {
+        acknowledged.current.set(chat, messageId);
+        f.failures = 0;
+        seen.current();
+        f.queued = true;
+      })
+      .catch(() => {
+        f.failures++;
+      })
+      .finally(() => {
+        f.sending = false;
+        const again = f.queued && f.failures < 3 && f.mounted;
+        f.queued = false;
+        if (again) acknowledge.current();
+      });
+  };
+  useEffect(() => {
+    flight.current.mounted = true;
+    return () => {
+      flight.current.mounted = false;
+    };
+  }, []);
+  useEffect(() => {
+    flight.current.failures = 0;
+    acknowledge.current();
+    const visible = () => acknowledge.current();
+    document.addEventListener('visibilitychange', visible);
+    return () => document.removeEventListener('visibilitychange', visible);
+  }, [agent.id, conversationId, latest, readOnly, state]);
   return (
     <div className="chat-route agent-chat-route">
       <div className="agent-chat-tools" ref={setActions} />

@@ -114,11 +114,32 @@ export interface CrewAgent {
   archivedAt: string | null;
 }
 
+export const attentionStates = ['needs_you', 'working', 'unread', 'idle'] as const;
+export type AttentionState = (typeof attentionStates)[number];
+
+export interface CrewStatus {
+  attention: AttentionState;
+  unread: number;
+  spentUsd: number;
+  planUsd: number;
+}
+
 export interface CrewResponse {
   primary: CrewAgent | null;
   agents: CrewAgent[];
   archived: CrewAgent[];
+  primaryStatus: CrewStatus;
+  status: Record<string, CrewStatus>;
+  untied: { spentUsd: number; planUsd: number };
 }
+
+export const seenSchema = z.strictObject({
+  targetId: z.string().min(1).max(80),
+  conversationId: z.string().min(1).max(80),
+  messageId: z.string().min(1).max(80),
+});
+export const primarySeenError =
+  "The primary agent's unread messages are the main chat's: open the main chat.";
 
 export interface CrewTemplatesResponse {
   templates: Array<{

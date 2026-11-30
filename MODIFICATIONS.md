@@ -23,12 +23,12 @@ This repository is a modified version of [Nod](https://github.com/n8n-io/nod) by
 - `src/server/owner-instructions.ts`: `recentOwnerWords` chooses the owner's words by conversation: words from other conversations can limit an action but never permit it, and get their own small window.
 - `src/server/answer-choices.ts`: in a group, another member's newer turn does not close a waiting answer choice.
 - `src/server/approvals.ts`: a chat answer or a card click approves only an approval of its own conversation; background approval cards are shared only within one agent and conversation; a new group message leaves other members' open questions open.
-- `src/web/app.tsx`: one route renders the Crew page and one the agent chat; the main chat's working dot counts only main-chat activity.
+- `src/web/app.tsx`: one route renders the Crew page and one the agent chat; the main chat's working dot counts only main-chat activity; the Crew page gets the main chat's unread count.
 - `src/web/lib/navigation.ts`: added the Crew entry to the sidebar.
 - `src/shared/app-links.ts`: accepted `/crew/<id>` as an app page path.
 - `tests/thread.test.ts`: added an owner-isolation case for the last-backup record.
 - `tests/schedules.test.ts`: the schedule dispatch suite may run for 180 seconds instead of 30, since its subtests together take about 30 seconds on an idle machine and more under parallel load.
-- `src/server/app.ts`: chat reads, the state read and card selections take an optional agent and read only that agent's conversation; the state names its conversation; live deltas and activity items name their conversations, and an event whose conversation cannot be read is shown in no chat; payment code requests, an agent chat's task list and card selections are limited to the chat's conversation; reply previews show only targets in the requested conversation; the reaction route takes the chat it was sent from; an agent chat refuses `/clear`.
+- `src/server/app.ts`: chat reads, the state read and card selections take an optional agent and read only that agent's conversation; the state names its conversation and, in an agent chat, its newest assistant reply; live deltas and activity items name their conversations, and an event whose conversation cannot be read is shown in no chat; payment code requests, an agent chat's task list and card selections are limited to the chat's conversation; reply previews show only targets in the requested conversation; the reaction route takes the chat it was sent from; an agent chat refuses `/clear`.
 - `src/server/tasks.ts`: an agent chat counts as a chat; task operations are checked by the acting agent and place; a task an agent starts or receives an update for is bound to that agent; `stop` is returned for the crew controls; the task list can be limited to one conversation.
 - `src/ports/agent.ts`: `RuntimeContext.agent` carries the acting agent's profile, with callbacks that re-read its current scope; a session can be told which provider tools it may register.
 - `src/providers/pi/index.ts`: registers only the sandbox, web and codemode tools the session allows.
@@ -42,7 +42,7 @@ This repository is a modified version of [Nod](https://github.com/n8n-io/nod) by
 - `src/web/components/composer.tsx`: voice notes can be switched off and the stop button renamed.
 - `src/server/agent-reactions.ts`: an agent reacts only to owner messages of its own conversation.
 - `src/server/chat-verification.ts`: a security code and the pending payment list are limited to the conversation the code was typed in.
-- `src/web/components/sidebar.tsx`: lists the crew's agents under Chat.
+- `src/web/components/sidebar.tsx`: lists the crew's agents under Chat and hands the main chat's unread count to that list.
 - `src/web/hooks/use-app-state.ts`: reads one agent's chat state and drops live text from other conversations.
 
 ## Removed

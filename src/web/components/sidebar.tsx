@@ -273,7 +273,9 @@ export function Sidebar({
                     <span className="nav-label">{item.label}</span>
                   </a>
                 </Tooltip>
-                {item.path === '/' && <CrewRoster path={path} onNavigate={onNavigate} />}
+                {item.path === '/' && (
+                  <CrewRoster path={path} onNavigate={onNavigate} primaryUnread={unreadCount} />
+                )}
               </li>
             );
           })}
@@ -361,6 +363,7 @@ export function Sidebar({
               })}
               <CrewRoster
                 path={path}
+                primaryUnread={unreadCount}
                 onNavigate={(next) => {
                   closeMobileMenu();
                   onNavigate(next);

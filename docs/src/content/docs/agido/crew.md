@@ -104,6 +104,19 @@ Each chat is its own conversation. What you write in one conversation lets only 
 
 For example, Inbox is preparing a reply in its own chat, and you write in the main chat "Inbox can send the landlord reply now." When Inbox sends, it asks you again in Inbox's chat, because that go-ahead was said elsewhere. To avoid the repeated ask, say it in that agent's own chat.
 
+## Attention and cost
+
+The sidebar, the Crew cards and an agent's chat header show one badge per agent, in this order of importance:
+
+- **Needs you**: the agent has an approval card waiting for your yes, or a question waiting for your answer.
+- **Working**: the agent has work running or queued.
+- **A number**: the count of the agent's replies you have not read yet. Opening the agent's chat clears the replies you have loaded, and it stays clear while the chat is open. A reply that arrives after you left, or in a chat you started fresh, stays unread. An archived agent's chat is read-only and never changes the count.
+- No badge: nothing is happening.
+
+A badge looks at the agent's current chat and at its own tasks, wherever they run. After **Start fresh**, the old chat no longer counts, so a question left there does not keep the agent on **Needs you**. The primary agent shows the same badges for the main chat and its own work, and its unread count is the main chat's, cleared by opening the main chat.
+
+Each card shows **This month** with what the agent's work cost since the start of the month in your time zone, and, when part of its work ran on your ChatGPT plan, "plus about" that amount covered by the plan. Cost stays with the agent that did the work, also after Start fresh. Under the grid, **Not tied to an agent this month** shows the cost of work that no agent owns, such as memory learning. The cards and this line add up to the month total on the Usage page.
+
 ## Archive and restore
 
 **Archive** in an agent's editor first stops all of its work, as Stop does, then removes it from the active list and shows it under **Archived**. An archived agent's chat stays readable but takes no new messages, and nothing can start work for it. An archived agent's name can be used again. **Restore** brings it back, unless another active agent now has its name.

@@ -1,6 +1,8 @@
 import type { Pool, PoolClient } from 'pg';
 import { transaction } from '../transaction.ts';
+import { primaryKey, readAttention } from './attention.ts';
 import { activateCrew } from './schema.ts';
+import { readCosts } from './usage.ts';
 import {
   primaryArchiveError,
   primaryScopeError,
@@ -8,6 +10,7 @@ import {
   type CrewAgent,
   type CrewOptionsResponse,
   type CrewResponse,
+  type CrewStatus,
   type CrewTemplatesResponse,
   type UpdateAgentInput,
 } from '../../shared/crew/contract.ts';
@@ -154,10 +157,27 @@ export function createCrewStore(pool: Pool, ownerId: string, readers: CrewReader
       [ownerId],
     );
     const agents = result.rows.map(view);
+    const [attention, costs] = await Promise.all([
+      readAttention(pool, ownerId),
+      readCosts(pool, ownerId),
+    ]);
+    const statusOf = (agent: CrewAgent): CrewStatus => {
+      const { state, unread } = attention(agent);
+      return {
+        attention: state,
+        unread,
+        ...costs.of(agent.isPrimary ? primaryKey : agent.id),
+      };
+    };
     return {
       primary: agents.find((agent) => agent.isPrimary && !agent.archivedAt) ?? null,
       agents: agents.filter((agent) => !agent.isPrimary && !agent.archivedAt),
       archived: agents.filter((agent) => agent.archivedAt),
+      primaryStatus: statusOf({ id: primaryKey, isPrimary: true } as CrewAgent),
+      status: Object.fromEntries(
+        agents.filter((agent) => !agent.isPrimary).map((agent) => [agent.id, statusOf(agent)]),
+      ),
+      untied: costs.untied,
     };
   }
 

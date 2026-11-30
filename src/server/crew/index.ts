@@ -1,6 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import type { Pool } from 'pg';
-import { createAgentSchema, updateAgentSchema } from '../../shared/crew/contract.ts';
+import { createAgentSchema, seenSchema, updateAgentSchema } from '../../shared/crew/contract.ts';
+import { markSeen } from './attention.ts';
 import { createAgentControls, type AgentControlDependencies } from './chats.ts';
 import { createCrewStore, type CrewReaders } from './store.ts';
 import { exclusiveScope } from './scope-gate.ts';
@@ -20,6 +21,9 @@ export async function registerCrew(
   const bodyLimit = 256 * 1024;
   const identifier = (request: { params: unknown }) => (request.params as { id: string }).id;
   app.get('/api/crew', async () => store.list());
+  app.post('/api/crew/seen', async (request) =>
+    markSeen(options.pool, options.ownerId, seenSchema.parse(request.body ?? {})),
+  );
   app.get('/api/crew/templates', async () => store.listTemplates());
   app.get('/api/crew/options', async () => store.options());
   app.post('/api/crew/agents', { bodyLimit }, async (request, reply) => {

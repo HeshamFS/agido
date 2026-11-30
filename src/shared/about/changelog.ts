@@ -15,6 +15,7 @@ export const changelog: ChangelogEntry[] = [
       'Settings shows the running version, the licence and these recent changes.',
       'The app, the agent and its built-in docs use the name Agido.',
       'The docs have an Agido section: what Agido adds, and what leaves your install.',
+      'The sidebar, the Crew cards and an agent’s chat show which agent needs you, which is working and how many messages you have not read, and each card shows what the agent cost this month.',
     ],
   },
   {

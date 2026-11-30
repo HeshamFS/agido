@@ -1,7 +1,8 @@
-import type { CrewAgent } from '../../../shared/crew/contract';
+import type { CrewAgent, CrewStatus } from '../../../shared/crew/contract';
 import { summarizeScope } from '../../../shared/crew/scope';
 import type { ModelsResponse } from '../../../shared/models';
 import { Button } from '../ui';
+import { CostLine, StatusBadge } from './crew-status';
 
 export function initials(name: string) {
   const words = name.trim().split(/\s+/).filter(Boolean);
@@ -38,8 +39,12 @@ export function CrewCard({
   onEdit,
   onRestore,
   busy,
+  status,
+  unread,
 }: {
   agent: CrewAgent;
+  status?: CrewStatus;
+  unread?: number;
   models: ModelsResponse | null | undefined;
   appNames: Map<string, string>;
   onEdit(): void;
@@ -61,6 +66,7 @@ export function CrewCard({
           {agent.isPrimary && <span className="crew-tag">Main chat</span>}
           {agent.archivedAt && <span className="crew-tag">Archived</span>}
         </div>
+        {!agent.archivedAt && <StatusBadge status={status} unread={unread} />}
       </div>
       <dl className="crew-facts">
         <dt>Model</dt>
@@ -71,6 +77,14 @@ export function CrewCard({
             ? 'All, fixed for the primary agent'
             : summarizeScope(agent.scope, appNames)}
         </dd>
+        {status && (
+          <>
+            <dt>Cost</dt>
+            <dd className="crew-cost">
+              <CostLine prefix="This month" cost={status} />
+            </dd>
+          </>
+        )}
       </dl>
       <div className="crew-card-actions">
         {agent.archivedAt ? (
@@ -86,7 +100,17 @@ export function CrewCard({
   );
 }
 
-export function PrimaryPlaceholder({ onName, disabled }: { onName(): void; disabled?: boolean }) {
+export function PrimaryPlaceholder({
+  onName,
+  disabled,
+  status,
+  unread,
+}: {
+  onName(): void;
+  disabled?: boolean;
+  status?: CrewStatus;
+  unread?: number;
+}) {
   return (
     <article className="crew-card" data-accent="slate" aria-label="Main chat">
       <div className="crew-card-head">
@@ -97,12 +121,21 @@ export function PrimaryPlaceholder({ onName, disabled }: { onName(): void; disab
           <h2>Main chat</h2>
           <p>Your primary agent</p>
         </div>
+        <StatusBadge status={status} unread={unread} />
       </div>
       <dl className="crew-facts">
         <dt>Model</dt>
         <dd>default</dd>
         <dt>Scope</dt>
         <dd>All, fixed for the primary agent</dd>
+        {status && (
+          <>
+            <dt>Cost</dt>
+            <dd className="crew-cost">
+              <CostLine prefix="This month" cost={status} />
+            </dd>
+          </>
+        )}
       </dl>
       <div className="crew-card-actions">
         <Button variant="outline" size="sm" disabled={disabled} onClick={onName}>
