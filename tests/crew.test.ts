@@ -4942,6 +4942,18 @@ async function agentChatCases(
           [400, { name: '' }, 'an empty name'],
           [400, {}, 'no change'],
           [404, { name: 'Taken' }, 'another owner’s group', foreign],
+          [
+            404,
+            { members: [hunter, retired], lead: hunter },
+            'another owner’s group with an archived member',
+            foreign,
+          ],
+          [
+            404,
+            { members: [hunter, primary], lead: hunter },
+            'another owner’s group and the primary',
+            foreign,
+          ],
           [404, { name: 'Taken' }, 'an unknown group', randomUUID()],
           [404, { name: 'Taken' }, 'a malformed id', 'not-a-group'],
         ];
@@ -5159,8 +5171,15 @@ async function agentChatCases(
           .archived_at,
         null,
       );
+      for (const body of [{ dryRun: true }, []])
+        assert.equal(
+          (await call('POST', `/api/crew/groups/${room.id}/archive`, body)).statusCode,
+          400,
+          JSON.stringify(body),
+        );
+      assert.equal((await stored(room.id)).archived_at, null);
       assert.equal((await statusOf(oneQueued.id)).status, 'queued');
-      const archived = await call('POST', `/api/crew/groups/${room.id}/archive`);
+      const archived = await call('POST', `/api/crew/groups/${room.id}/archive`, {});
       assert.equal(archived.statusCode, 200, archived.body);
       assert.equal((await statusOf(oneQueued.id)).status, 'cancelled');
       assert.equal((await statusOf(twoWaiting.id)).status, 'cancelled');
@@ -5172,9 +5191,39 @@ async function agentChatCases(
       assert.equal(again.statusCode, 409, again.body);
       const edited = await call('PATCH', `/api/crew/groups/${room.id}`, { name: 'Reopened' });
       assert.equal(edited.statusCode, 409, edited.body);
+      const withPrimary = await call('PATCH', `/api/crew/groups/${room.id}`, {
+        members: [one, primary],
+        lead: one,
+      });
+      assert.equal(withPrimary.statusCode, 409, withPrimary.body);
       assert.deepEqual(await stored(room.id), before);
       await releaseChat(oneChat);
       await pool.query('DELETE FROM crew_groups WHERE id=$1', [foreign]);
+    });
+
+    await g.test('the group form never chooses or resends a lead on its own', async () => {
+      const { draftLead, groupChanges } = await import('../src/web/lib/crew-groups.ts');
+      const [a, b, c, d] = [randomUUID(), randomUUID(), randomUUID(), randomUUID()];
+      const saved = {
+        id: randomUUID(),
+        name: 'Saved',
+        members: [a, b, c],
+        leadAgentId: a,
+        sessionId: randomUUID(),
+        createdAt: new Date().toISOString(),
+      };
+      assert.equal(draftLead([b, c], a, saved), '');
+      assert.equal(draftLead([b, c], '', undefined), b);
+      assert.deepEqual(groupChanges(saved, { name: 'Saved', members: [b, c], lead: '' }), {
+        members: [b, c],
+      });
+      assert.deepEqual(groupChanges(saved, { name: 'Saved', members: [a, b, c, d], lead: a }), {
+        members: [a, b, c, d],
+      });
+      assert.deepEqual(groupChanges(saved, { name: 'Saved', members: [b, c], lead: c }), {
+        members: [b, c],
+        lead: c,
+      });
     });
 
     await g.test('work queued into a group without its member never exists', async () => {

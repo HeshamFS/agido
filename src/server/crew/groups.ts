@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import type { Pool, PoolClient } from 'pg';
 import {
+  archiveGroupSchema,
   createGroupSchema,
   groupLeadError,
   updateGroupSchema,
@@ -71,10 +72,10 @@ async function admitMembers(client: Query, ownerId: string, members: string[]) {
   if (archived) throw crewFailure(409, archivedError(archived.name));
 }
 
-async function lockGroup(client: Query, ownerId: string, groupId: string) {
+async function activeGroup(client: Query, ownerId: string, groupId: string, lock: string) {
   const group = (
     await client.query<GroupRow>(
-      `SELECT ${groupColumns} FROM crew_groups WHERE owner_id=$1 AND id=$2 FOR UPDATE`,
+      `SELECT ${groupColumns} FROM crew_groups WHERE owner_id=$1 AND id=$2 ${lock}`,
       [ownerId, groupId],
     )
   ).rows[0];
@@ -82,6 +83,12 @@ async function lockGroup(client: Query, ownerId: string, groupId: string) {
   if (group.archived_at) throw crewFailure(409, archivedGroupError(group.name));
   return group;
 }
+
+const findGroup = (client: Query, ownerId: string, groupId: string) =>
+  activeGroup(client, ownerId, groupId, '');
+
+const lockGroup = (client: Query, ownerId: string, groupId: string) =>
+  activeGroup(client, ownerId, groupId, 'FOR UPDATE');
 
 async function cancelGroupTurns(
   client: Query,
@@ -210,6 +217,7 @@ export function registerGroupRoutes(
     try {
       return {
         group: await controls.cancelling(async (client, _threadId, cancel) => {
+          await findGroup(client, ownerId, id);
           const admitted = input.members ?? (input.lead ? [input.lead] : []);
           if (admitted.length) await admitMembers(client, ownerId, admitted);
           const current = await lockGroup(client, ownerId, id);
@@ -234,8 +242,9 @@ export function registerGroupRoutes(
     }
   });
 
-  app.post('/api/crew/groups/:id/archive', async (request) => {
+  app.post('/api/crew/groups/:id/archive', { bodyLimit }, async (request) => {
     const id = groupId(request);
+    archiveGroupSchema.parse(request.body === undefined ? {} : request.body);
     await controls.cancelling(async (client, _threadId, cancel) => {
       const group = await lockGroup(client, ownerId, id);
       await cancelGroupTurns(client, ownerId, group.session_id, null, cancel);

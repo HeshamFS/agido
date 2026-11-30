@@ -309,7 +309,7 @@ export function CrewEditor({
   onClose(): void;
   onSaved(): void;
   onSchedulesChanged(): Promise<unknown>;
-  onOpenGroup?(groupId: string): boolean;
+  onOpenGroup?(groupId: string): void;
 }) {
   const [refusal, setRefusal] = useState<CrewArchiveRefusal | null>(null);
   const editing = target.kind === 'edit' ? target.agent : null;
@@ -550,7 +550,9 @@ export function CrewEditor({
                       href={blocker.href}
                       onClick={(event) => {
                         if (blocker.kind === 'group') {
-                          if (onOpenGroup?.(blocker.id)) event.preventDefault();
+                          if (!onOpenGroup) return;
+                          event.preventDefault();
+                          onOpenGroup(blocker.id);
                           return;
                         }
                         const section = document.getElementById(blocker.href.split('#')[1] ?? '');

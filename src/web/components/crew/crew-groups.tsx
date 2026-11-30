@@ -7,6 +7,7 @@ import {
   type CrewGroup,
 } from '../../../shared/crew/contract';
 import { api, errorMessage } from '../../lib/api';
+import { draftLead, groupChanges } from '../../lib/crew-groups';
 import {
   Button,
   Checkbox,
@@ -81,7 +82,7 @@ export function GroupEditor({
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const known = new Map(agents.map((agent) => [agent.id, agent]));
-  const chosenLead = members.includes(lead) ? lead : (members[0] ?? '');
+  const chosenLead = draftLead(members, lead, editing ?? undefined);
   const sized = members.length >= groupMemberLimits.min && members.length <= groupMemberLimits.max;
 
   function toggle(id: string, checked: boolean) {
@@ -113,10 +114,7 @@ export function GroupEditor({
           body: JSON.stringify({ name, members, lead: chosenLead }),
         }),
       );
-    const changes: Record<string, unknown> = {};
-    if (name !== editing.name) changes.name = name;
-    if (JSON.stringify(members) !== JSON.stringify(editing.members)) changes.members = members;
-    if (changes.members || chosenLead !== editing.leadAgentId) changes.lead = chosenLead;
+    const changes = groupChanges(editing, { name, members, lead: chosenLead });
     if (!Object.keys(changes).length) return onClose();
     return run(() =>
       api(`/api/crew/groups/${editing.id}`, { method: 'PATCH', body: JSON.stringify(changes) }),
@@ -161,7 +159,14 @@ export function GroupEditor({
               </label>
             ))}
           </fieldset>
-          <Field label="Lead" hint="Answers when a message mentions no one.">
+          <Field
+            label="Lead"
+            hint={
+              members.length && !chosenLead
+                ? 'The lead left the group: choose a new lead.'
+                : 'Answers when a message mentions no one.'
+            }
+          >
             <select
               className="input"
               value={chosenLead}
@@ -169,6 +174,7 @@ export function GroupEditor({
               onChange={(event) => setLead(event.target.value)}
             >
               {!members.length && <option value="">Pick members first</option>}
+              {members.length > 0 && !chosenLead && <option value="">Choose a new lead</option>}
               {members.map((member) => (
                 <option key={member} value={member}>
                   {known.get(member)?.name ?? 'unknown agent'}
@@ -179,7 +185,9 @@ export function GroupEditor({
           <div className="crew-panel-actions">
             <Button
               type="submit"
-              disabled={busy || !sized || !name.trim() || characterCount(name) > nameLimit}
+              disabled={
+                busy || !sized || !chosenLead || !name.trim() || characterCount(name) > nameLimit
+              }
             >
               {editing ? 'Save' : 'Create group'}
             </Button>

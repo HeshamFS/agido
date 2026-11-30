@@ -51,19 +51,31 @@ export function Crew({ primaryUnread = 0 }: { primaryUnread?: number }) {
     const schedulesOf = /^#schedules-(.+)$/.exec(window.location.hash)?.[1];
     const groupId = /^#group-(.+)$/.exec(window.location.hash)?.[1];
     const agent = [...data.agents, ...data.archived].find((item) => item.id === schedulesOf);
-    const group = data.groups.find((item) => item.id === groupId);
-    if (!agent && !group) return;
+    if (!agent && !groupId) return;
     window.history.replaceState(null, '', window.location.pathname + window.location.search);
     if (agent) setEditor({ kind: 'edit', agent });
-    if (group) setGroupEditor({ kind: 'edit', group });
+    else if (groupId) void openGroup(groupId);
   }, [data]);
 
-  function openGroup(groupId: string) {
-    const group = data?.groups.find((item) => item.id === groupId);
-    if (!group) return false;
+  async function openGroup(groupId: string) {
+    setFailure('');
+    let group = data?.groups.find((item) => item.id === groupId);
+    if (!group) {
+      try {
+        const fresh = await api<CrewResponse>('/api/crew');
+        crew.update(() => fresh);
+        group = fresh.groups.find((item) => item.id === groupId);
+      } catch (cause) {
+        setFailure(`The group could not be loaded: ${errorMessage(cause)}`);
+        return;
+      }
+    }
     setEditor(null);
+    if (!group) {
+      setFailure('This group is no longer available: it was archived or removed.');
+      return;
+    }
     setGroupEditor({ kind: 'edit', group });
-    return true;
   }
   const orchestrator = templates.data?.templates.find((item) => item.id === 'orchestrator') ?? null;
   const starters = (templates.data?.templates ?? []).filter((item) => item.id !== 'orchestrator');
@@ -243,7 +255,7 @@ export function Crew({ primaryUnread = 0 }: { primaryUnread?: number }) {
           onClose={() => setEditor(null)}
           onSaved={saved}
           onSchedulesChanged={() => crew.refresh()}
-          onOpenGroup={openGroup}
+          onOpenGroup={(groupId) => void openGroup(groupId)}
         />
       )}
       {groupEditor && (

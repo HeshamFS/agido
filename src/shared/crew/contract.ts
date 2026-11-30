@@ -206,6 +206,8 @@ export const updateGroupSchema = z
     { message: groupLeadError, path: ['lead'] },
   );
 
+export const archiveGroupSchema = z.strictObject({});
+
 export interface CrewGroup {
   id: string;
   name: string;
