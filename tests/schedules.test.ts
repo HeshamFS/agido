@@ -8,7 +8,9 @@ import Fastify from 'fastify';
 import pg from 'pg';
 import type { Job } from 'pg-boss';
 import { z } from 'zod';
-import type { AgentTool } from '../src/ports/agent.ts';
+import { get, type IncomingMessage } from 'node:http';
+import type { AgentEvent, AgentTool } from '../src/ports/agent.ts';
+import { visibleIn } from '../src/shared/crew/visibility.ts';
 import type { InboundMessage, MessagingTransport } from '../src/ports/messaging.ts';
 import type {
   Schedule,
@@ -3469,7 +3471,7 @@ async function crewScheduleCases(
     tools: AgentTool[];
     model?: string;
   };
-  type Behaviour = (entry: Opened) => Promise<string | void>;
+  type Behaviour = (entry: Opened, emit: (event: AgentEvent) => void) => Promise<string | void>;
   const opened: Opened[] = [];
   const behaviours = new Map<string, Behaviour>();
   const gates = new Map<string, { release(): void; promise: Promise<void> }>();
@@ -3513,7 +3515,9 @@ async function crewScheduleCases(
               };
               opened.push(entry);
               const marker = [...behaviours.keys()].find((key) => entry.prompt.includes(key));
-              const answer = marker ? await behaviours.get(marker)!(entry) : undefined;
+              const answer = marker
+                ? await behaviours.get(marker)!(entry, (event) => options.onEvent(event))
+                : undefined;
               if (answer && row?.source === 'schedule')
                 await entry.tools
                   .find((item) => item.name === 'send_message')
@@ -4058,6 +4062,158 @@ async function crewScheduleCases(
     assert.deepEqual(await bindingOf(resumed), await bindingOf(question));
     await retire(question);
     await request('DELETE', `/api/schedules/${asking.id}`);
+  });
+
+  await t.test(
+    'a run card on the WhatsApp owner channel is answered only in the agent’s web chat',
+    async () => {
+      const carded = await schedule('Synthetic channel run');
+      await assigned(carded.id, jobHunter);
+      const ownerChannel = `whatsapp:${randomUUID().replaceAll('-', '')}`;
+      review = () => ({ run: false, terms: [] });
+      const runCard = async (subject: string) => {
+        behaviours.set('Synthetic channel run', async (entry, emit) => {
+          await gate(entry.turnId).promise;
+          await sendsOutreach(subject)(entry, emit);
+        });
+        const run = (await fire(carded.id))!;
+        await started(run);
+        await pool.query('UPDATE turns SET channel=$2 WHERE id=$1', [run, ownerChannel]);
+        gate(run).release();
+        assert.equal((await settled(run)).status, 'waiting');
+        const [card] = await approvalsOf(run);
+        assert.equal(card?.status, 'pending');
+        return { run, card: card! };
+      };
+      const children = async (turnId: string) =>
+        (await pool.query('SELECT count(*)::int AS n FROM turns WHERE parent_turn_id=$1', [turnId]))
+          .rows[0].n as number;
+      const answered = async (turnId: string) =>
+        until(
+          async () => (await approvalsOf(turnId))[0]!,
+          (row) => !['pending', 'confirmed', 'executing'].includes(row.status),
+          'the run card answer',
+        );
+      const first = await runCard('Synthetic channel first application');
+      for (const [agentId, extra] of [
+        [undefined, {}],
+        [undefined, { replyToMessageId: first.card.confirmation_message_id }],
+        [writer, { replyToMessageId: first.card.confirmation_message_id }],
+        [jobHunter, {}],
+      ] as const) {
+        const sent = await send('yes', agentId, extra);
+        assert.equal(sent.statusCode, 200, sent.body);
+        await settled(sent.json().turnId);
+        assert.equal((await approvalsOf(first.run))[0]!.status, 'pending');
+        assert.equal(await children(first.run), 0);
+      }
+      const replied = await send('yes', jobHunter, {
+        replyToMessageId: first.card.confirmation_message_id,
+      });
+      assert.equal(replied.statusCode, 200, replied.body);
+      assert.equal((await answered(first.run)).status, 'completed');
+      await retire(first.run);
+      const second = await runCard('Synthetic channel second application');
+      const mainClick = await send('Yes', undefined, {
+        replyToMessageId: second.card.confirmation_message_id,
+        approvalAnswer: { approvalId: second.card.id, approved: true },
+      });
+      assert.equal(mainClick.statusCode, 404, mainClick.body);
+      assert.equal((await approvalsOf(second.run))[0]!.status, 'pending');
+      const clicked = await send('Yes', jobHunter, {
+        replyToMessageId: second.card.confirmation_message_id,
+        approvalAnswer: { approvalId: second.card.id, approved: true },
+      });
+      assert.equal(clicked.statusCode, 200, clicked.body);
+      assert.equal((await answered(second.run)).status, 'completed');
+      await retire(second.run);
+      await request('DELETE', `/api/schedules/${carded.id}`);
+    },
+  );
+
+  await t.test('a run’s live events show only in its agent’s chat client', async () => {
+    const streamed = await schedule('Synthetic streamed run');
+    await assigned(streamed.id, jobHunter);
+    const hunterChat = (await sessionOf(jobHunter))!;
+    const mainChat = (await thread.activeThread()).id;
+    const origin = await application.app.listen({ host: '127.0.0.1', port: 0 });
+    const controller = new AbortController();
+    const clients = [[], []] as Array<Array<Record<string, any>>>;
+    const reads = clients.map(async (wire) => {
+      const response = await new Promise<IncomingMessage>((resolve, reject) => {
+        get(`${origin}/api/events`, { headers, signal: controller.signal }, resolve).on(
+          'error',
+          reject,
+        );
+      });
+      assert.equal(response.statusCode, 200);
+      const decoder = new TextDecoder();
+      let pending = '';
+      try {
+        for await (const chunk of response) {
+          pending += decoder.decode(chunk, { stream: true });
+          let boundary;
+          while ((boundary = pending.indexOf('\n\n')) >= 0) {
+            const frame = pending.slice(0, boundary);
+            pending = pending.slice(boundary + 2);
+            if (frame.startsWith('data: ')) wire.push(JSON.parse(frame.slice(6)));
+          }
+        }
+      } catch (error) {
+        if (!controller.signal.aborted) throw error;
+      }
+    });
+    try {
+      await until(
+        async () => clients.every((wire) => wire.some((event) => event.type === 'refresh')),
+        Boolean,
+        'both event subscribers',
+      );
+      behaviours.set('Synthetic streamed run', async (entry, emit) => {
+        await gate(entry.turnId).promise;
+        for (const part of ['Streaming ', 'synthetic ', 'run text.']) {
+          emit({ type: 'message_start' });
+          emit({ type: 'text_delta', text: part });
+          await delay(50);
+        }
+        emit({ type: 'message_end', status: 'succeeded' });
+        return 'Synthetic streamed report.';
+      });
+      const run = (await fire(streamed.id))!;
+      await started(run);
+      const ofRun = (wire: Array<Record<string, any>>) => [
+        ...wire.filter((event) => event.type === 'delta' && event.turnId === run),
+        ...wire
+          .filter((event) => event.type === 'activity')
+          .flatMap((event) => event.items as Array<Record<string, any>>)
+          .filter((item) => item.turnId === run),
+      ];
+      await until(
+        async () => clients.every((wire) => ofRun(wire).length > 0),
+        Boolean,
+        'the run’s live activity on both subscribers',
+      );
+      gate(run).release();
+      assert.equal((await settled(run)).status, 'succeeded');
+      await delay(200);
+      const [mainClient, hunterClient] = clients.map(ofRun);
+      for (const events of [mainClient!, hunterClient!]) {
+        assert.ok(events.length > 0);
+        for (const event of events) assert.deepEqual(event.conversations, [hunterChat]);
+      }
+      assert.deepEqual(
+        mainClient!.filter((event) => visibleIn(event.conversations, mainChat)),
+        [],
+      );
+      assert.equal(
+        hunterClient!.filter((event) => visibleIn(event.conversations, hunterChat)).length,
+        hunterClient!.length,
+      );
+    } finally {
+      controller.abort();
+      await Promise.allSettled(reads);
+    }
+    await request('DELETE', `/api/schedules/${streamed.id}`);
   });
 
   await t.test('moving a schedule leaves past and in-flight runs with their agent', async () => {
