@@ -7450,9 +7450,13 @@ test('the first model request is admitted only after the request is prepared', a
         shouldStop: () => false,
         onEvent: () => {},
       });
-      const prompting = session.prompt('Reply OK.', []).catch(() => {});
+      let done = false;
+      const prompting = session
+        .prompt('Reply OK.', [])
+        .catch(() => {})
+        .finally(() => (done = true));
       try {
-        while (!order.includes('prepare')) await setTimeout(5);
+        while (!order.length && !done) await setTimeout(5);
         await setTimeout(50);
         assert.deepEqual(order, ['prepare']);
       } finally {
