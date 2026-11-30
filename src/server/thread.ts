@@ -2289,6 +2289,7 @@ async function loadTurnContext(turn: any, dependencies: ThreadDependencies) {
       threadId,
       undefined,
       turn.background ? { turnId: turn.id, sessionId: turn.session_id } : undefined,
+      turn.id,
     ),
     pool.query<{ title: string; status: string; createdAt: Date }>(
       `SELECT COALESCE(title,action) AS title,status,created_at AS "createdAt" FROM approvals

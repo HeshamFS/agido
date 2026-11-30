@@ -10128,6 +10128,35 @@ async function noteCases(
       },
     );
 
+    await t.test('a turn samples the conversation language only from its own chat', async () => {
+      const languageOf = (turn: string) => {
+        const request = opened.find((entry) => entry.turnId === turn)?.request ?? '';
+        const marker = 'Request data (JSON):\n';
+        const data = request.slice(request.indexOf(marker) + marker.length);
+        return JSON.stringify(
+          (JSON.parse(data.slice(0, data.lastIndexOf('}') + 1)) as Record<string, unknown>)
+            .conversationLanguage ?? null,
+        );
+      };
+      behaviours.set(
+        'Synthetic agent language turn',
+        async () => 'Synthetic agent language reply.',
+      );
+      behaviours.set('Synthetic main language turn', async () => 'Synthetic main language reply.');
+      await finished(await ask('Synthetic agent language turn', jobHunter));
+      const main = await ask('Synthetic main language check');
+      await finished(main);
+      const mainLanguage = languageOf(main);
+      assert.ok(mainLanguage.includes('Synthetic main language check'), mainLanguage);
+      assert.ok(!mainLanguage.includes('Synthetic agent language'), mainLanguage);
+      await finished(await ask('Synthetic main language turn'));
+      const agent = await ask('Synthetic agent language check', jobHunter);
+      await finished(agent);
+      const agentLanguage = languageOf(agent);
+      assert.ok(agentLanguage.includes('Synthetic agent language reply.'), agentLanguage);
+      assert.ok(!agentLanguage.includes('Synthetic main language'), agentLanguage);
+    });
+
     const deferNotes = async () => {
       await pool.query(
         `CREATE OR REPLACE FUNCTION crew_test_defer_note() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN
