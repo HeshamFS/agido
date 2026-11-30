@@ -4894,19 +4894,20 @@ async function crewScheduleCases(
         (await view()).schedules[jobHunter].assigned as Array<{ id: string; blocked?: string }>
       ).find((item) => item.id === looked.id)?.blocked;
     assert.equal(await blocked(), 'lookup_failed');
-    const pausing = t.mock.method(models, 'paused', () => true);
-    try {
-      assert.equal(await fire(looked.id), undefined);
-    } finally {
-      pausing.mock.restore();
-    }
-    assert.equal(await blocked(), 'lookup_failed');
     const recovered = (await fire(looked.id))!;
     assert.ok(recovered);
     await settled(recovered);
     assert.equal(await blocked(), undefined);
     assignmentLookup.replace = 'SELECT 1/0';
     assert.equal(await fire(looked.id), undefined);
+    assert.equal(await blocked(), 'lookup_failed');
+    await pool.query('UPDATE schedule_runs SET model_failed=true WHERE turn_id=$1', [recovered]);
+    const pausing = t.mock.method(models, 'paused', () => true);
+    try {
+      assert.equal(await fire(looked.id), undefined);
+    } finally {
+      pausing.mock.restore();
+    }
     assert.equal(await blocked(), 'lookup_failed');
     await assigned(looked.id, fundingScout);
     await assigned(looked.id, jobHunter);
@@ -4932,6 +4933,14 @@ async function crewScheduleCases(
       assert.ok(run, 'the agent’s healthy model runs');
       await settled(run);
       assert.equal((await started(run)).model, agentModel);
+      await pool.query('UPDATE schedule_runs SET model_failed=true WHERE turn_id=$1', [run]);
+      const again = (await fire(hunting.id))!;
+      assert.ok(again, 'the agent’s healthy model runs after a model failure');
+      await settled(again);
+      const reported = (await fire(scouting.id))!;
+      assert.ok(reported, 'the paused default model runs once to report the pause');
+      await settled(reported);
+      await pool.query('UPDATE schedule_runs SET model_failed=true WHERE turn_id=$1', [reported]);
       assert.equal(await fire(scouting.id), undefined);
       assert.equal(
         (
@@ -5267,22 +5276,18 @@ async function crewScheduleCases(
     }
   });
 
-  await t.test('a paused fire leaves the earlier waiting run and its card alone', async () => {
+  await t.test('a skipped fire leaves the earlier waiting run and its card alone', async () => {
     const waiting = await schedule('Synthetic paused supersede');
     await assigned(waiting.id, jobHunter);
     behaviours.set('Synthetic paused supersede', sendsOutreach('Synthetic paused application'));
     review = () => ({ run: false, terms: [] });
     const first = (await fire(waiting.id))!;
     assert.equal((await settled(first)).status, 'waiting');
-    const pausing = t.mock.method(models, 'paused', () => true);
-    try {
-      const before = await jobOf(waiting.id);
-      assert.equal(await fire(waiting.id), undefined);
-      const after = await jobOf(waiting.id);
-      assert.ok(after.job_id && after.job_id !== before.job_id);
-    } finally {
-      pausing.mock.restore();
-    }
+    const before = await jobOf(waiting.id);
+    assignmentLookup.replace = 'SELECT 1/0';
+    assert.equal(await fire(waiting.id), undefined);
+    const after = await jobOf(waiting.id);
+    assert.ok(after.job_id && after.job_id !== before.job_id);
     assert.equal((await statusOf(first)).status, 'waiting');
     assert.equal((await approvalsOf(first))[0]!.status, 'pending');
     behaviours.set('Synthetic paused supersede', async () => 'Synthetic replacing report.');
