@@ -111,6 +111,7 @@ export interface RuntimeContext {
   withScope?<T>(name: string, params: unknown, run: () => Promise<T>): Promise<T>;
   threadId: string;
   turnId: string;
+  fenceToken?: number;
   sessionId: string;
   resumed?: boolean;
   contextRestart?: string;

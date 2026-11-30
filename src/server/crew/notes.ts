@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import {
+  noteContent,
+  noteInputError,
   noteInputSchema,
   noteLimit,
   noteLimitError,
@@ -8,7 +10,6 @@ import {
   type NotePresentation,
 } from '../../shared/crew/notes.ts';
 import type { CrewPlace } from '../../shared/crew/visibility.ts';
-import { untrustedBlock } from '../../shared/untrusted.ts';
 import { refresh } from '../events.ts';
 import { lockKey } from '../locks.ts';
 import { afterCommit, transaction } from '../transaction.ts';
@@ -25,7 +26,7 @@ export interface NoteDependencies {
   ownerId: string;
   lockThread(client: PoolClient): Promise<{ id: string }>;
   withTurnLock<T>(
-    turnId: string,
+    turn: { turnId: string; signal: AbortSignal; fenceToken?: number },
     operation: (client: PoolClient) => Promise<T>,
     database: PoolClient,
   ): Promise<T>;
@@ -41,9 +42,8 @@ export interface NoteDependencies {
   ): Promise<string>;
 }
 
-export function notePrompt(from: string, text: string) {
-  return untrustedBlock(`a note from ${from}, another agent of the owner`, text);
-}
+export const stoppedSenderError =
+  'This work stopped or lost its claim before the note was saved, so the note was not sent.';
 
 export function createCrewNotes(dependencies: NoteDependencies) {
   const { pool, ownerId } = dependencies;
@@ -108,55 +108,67 @@ export function createCrewNotes(dependencies: NoteDependencies) {
     return { chainId: from.chain_id, seq: from.seq + 1 };
   }
 
-  async function message(turn: { threadId: string; turnId: string }, raw: unknown) {
-    const input = noteInputSchema.safeParse(raw);
-    if (!input.success)
-      throw new Error(
-        `The note was not sent: ${input.error.issues.map((issue) => `${issue.path.join('.') || 'input'} ${issue.message}`).join('; ')}`,
-      );
-    const { to, text } = input.data;
-    const sent = await transaction(async (client) => {
-      const thread = await dependencies.lockThread(client);
-      return dependencies.withTurnLock(
-        turn.turnId,
-        async () => {
-          const from = await sender(client, turn.turnId);
-          const target = await receiver(client, to, thread.id);
-          if (target.agentId === from.agent_id || (target.is_primary && from.primary))
-            throw new Error(selfNoteError);
-          const link = await chain(client, from);
-          const binding: TurnBinding = {
-            agentId: target.agentId,
-            place: 'note',
-            conversationId: target.conversationId,
-            chainId: link.chainId,
-            seq: link.seq,
-          };
-          const noteTurn = await dependencies.enqueueTurn(notePrompt(from.name, text), {
-            source: 'note',
-            background: true,
-            channel: 'web',
-            client,
-            binding,
-          });
-          const presentation: NotePresentation = { kind: 'note', from: from.name };
-          await client.query(
-            `INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id,presentation)
-             VALUES($1,$2,'assistant',$3,$4,$5,$6)`,
-            [randomUUID(), ownerId, text, thread.id, noteTurn, JSON.stringify(presentation)],
-          );
-          afterCommit(client, refresh);
-          return { to: target.name, seq: link.seq };
-        },
-        client,
-      );
-    }, pool);
+  async function message(
+    turn: { threadId: string; turnId: string; signal: AbortSignal; fenceToken?: number },
+    raw: unknown,
+  ) {
+    const refused = noteInputError(raw);
+    if (refused) throw new Error(refused);
+    const { to, text } = noteInputSchema.parse(raw);
+    const sent = await transaction(
+      async (client) => {
+        const thread = await dependencies.lockThread(client);
+        return dependencies.withTurnLock(
+          { turnId: turn.turnId, signal: turn.signal, fenceToken: turn.fenceToken },
+          async () => {
+            const from = await sender(client, turn.turnId);
+            const target = await receiver(client, to, thread.id);
+            if (target.agentId === from.agent_id || (target.is_primary && from.primary))
+              throw new Error(selfNoteError);
+            const link = await chain(client, from);
+            turn.signal.throwIfAborted();
+            const current = await client.query(
+              `UPDATE turns SET outside_action_at=COALESCE(outside_action_at,clock_timestamp())
+               WHERE id=$1 AND owner_id=$2 AND status='running'
+                 AND ($3::integer IS NULL OR fence_token=$3)
+                 AND (lease_expires_at IS NULL OR lease_expires_at>clock_timestamp())`,
+              [turn.turnId, ownerId, turn.fenceToken ?? null],
+            );
+            if (!current.rowCount) throw new Error(stoppedSenderError);
+            const binding: TurnBinding = {
+              agentId: target.agentId,
+              place: 'note',
+              conversationId: target.conversationId,
+              chainId: link.chainId,
+              seq: link.seq,
+            };
+            const noteTurn = await dependencies.enqueueTurn(noteContent(from.name, text), {
+              source: 'note',
+              background: true,
+              channel: 'web',
+              client,
+              binding,
+            });
+            const presentation: NotePresentation = { kind: 'note', from: from.name };
+            await client.query(
+              `INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id,presentation)
+               VALUES($1,$2,'assistant',$3,$4,$5,$6)`,
+              [randomUUID(), ownerId, text, thread.id, noteTurn, JSON.stringify(presentation)],
+            );
+            afterCommit(client, refresh);
+            return { to: target.name, seq: link.seq };
+          },
+          client,
+        );
+      },
+      pool,
+      turn.signal,
+    );
     return {
       status: 'sent',
       to: sent.to,
       message: `The note reached ${sent.to}. Its answer, if any, arrives later as a note in this chat; do not wait for it.`,
     };
   }
-
   return { message };
 }

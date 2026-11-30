@@ -2622,7 +2622,12 @@ async function initializeApplication(
                     ? {
                         crew: (input: unknown) =>
                           crewNotes.message(
-                            { threadId: context.threadId, turnId: context.turnId },
+                            {
+                              threadId: context.threadId,
+                              turnId: context.turnId,
+                              signal: context.signal,
+                              fenceToken: context.fenceToken,
+                            },
                             input,
                           ),
                       }

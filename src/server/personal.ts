@@ -1,3 +1,4 @@
+// Modified by Hesham Salama: see MODIFICATIONS.md
 import { z } from 'zod';
 import type { InstructionChange } from './owner-instructions.ts';
 import type { PoolClient } from 'pg';
@@ -291,7 +292,7 @@ export function createPersonalService(dependencies: PersonalDependencies) {
       remembered('forget', 'agent');
       return result;
     }
-    if (action === 'history_search') return searchHistory(args);
+    if (action === 'history_search') return searchHistory(args, provenance?.turnId);
     throw new Error('This personal-data action is not available.');
   }
 

@@ -139,6 +139,9 @@ export const scopeRefusal = (message: string) =>
 export const noteTurnError =
   'This turn answers a note from another agent, so it can only send a note or a message to the owner. Nothing was run or changed.';
 
+export const noteReplyError =
+  'While answering a note, a message to the owner is plain text only: no card, file, reply target or question. Nothing was sent.';
+
 const reason = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 const bounded = (value: string) => value.replace(/[^A-Za-z0-9_]/g, '').slice(0, 64);
@@ -237,9 +240,16 @@ export function createCrewGuard(pool: Pool, ownerId: string, readers: CrewGuardR
     return noted.rowCount ? noteTurnError : undefined;
   }
 
-  function noteContext(agent: RuntimeAgent): Partial<RuntimeContext> {
+  function noteContext(
+    agent: RuntimeAgent,
+    reply: RuntimeContext['reply'] | undefined,
+  ): Partial<RuntimeContext> {
     const refuse = () => Promise.reject(scopeRefusal(noteTurnError));
     return {
+      reply: (text, streamId, replyToMessageId, presentation, handoff) =>
+        !reply || replyToMessageId || presentation !== undefined || handoff
+          ? Promise.reject(scopeRefusal(noteReplyError))
+          : reply(text, streamId),
       connectedApps: [],
       mcpServers: [],
       learnedSkills: [],
@@ -651,9 +661,10 @@ export function createCrewGuard(pool: Pool, ownerId: string, readers: CrewGuardR
       context: Pick<
         RuntimeContext,
         'turnId' | 'connectedApps' | 'mcpServers' | 'learnedSkills' | 'publish' | 'createAudio'
-      >,
+      > &
+        Partial<Pick<RuntimeContext, 'reply'>>,
     ): Partial<RuntimeContext> {
-      if (agent?.place === 'note') return noteContext(agent);
+      if (agent?.place === 'note') return noteContext(agent, context.reply);
       if (!agent || agent.primary) return {};
       const { scope } = agent;
       const turnId = context.turnId;

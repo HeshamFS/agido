@@ -8856,8 +8856,9 @@ async function noteCases(
   const { createModelService } = await import('../src/server/models.ts');
   const { createPiModelBackend } = await import('../src/providers/pi/models.ts');
   const { createTrust } = await import('../src/server/trust.ts');
-  const { noteTurnError } = await import('../src/server/crew/guard.ts');
+  const { noteTurnError, noteReplyError } = await import('../src/server/crew/guard.ts');
   const { unknownReceiverError, selfNoteError } = await import('../src/server/crew/notes.ts');
+  const { ModelRequestError } = await import('../src/ports/agent.ts');
   const { noteLimitError, primaryNoteSender } = await import('../src/shared/crew/notes.ts');
   const { noteModeLine } = await import('../src/runtime/crew/index.ts');
   const { lockKey } = await import('../src/server/locks.ts');
@@ -8911,13 +8912,16 @@ async function noteCases(
     },
   };
   const reviews: Array<Record<string, unknown>> = [];
+  let confirmations = 0;
   const trustCurator = {
     id: 'fixture',
     configured: true,
     curate: async ({ input }: { input: object }) => {
       const value = input as Record<string, unknown>;
-      if (value.purpose === 'confirmation')
+      if (value.purpose === 'confirmation') {
+        confirmations++;
         return { text: 'Can I send the synthetic email?', action: 'Send email' };
+      }
       if (value.purpose === 'confirmation_review') return { valid: true };
       reviews.push(structuredClone(value));
       return Array.isArray(value.userMessages)
@@ -8925,6 +8929,7 @@ async function noteCases(
         : { run: true, source: 'standing', terms: [] };
     },
   };
+  let failNextPrompt: string | undefined;
 
   type Opened = {
     turnId: string;
@@ -8989,6 +8994,10 @@ async function noteCases(
               const answer = marker
                 ? await behaviours.get(marker)!(current, (event) => options.onEvent(event))
                 : undefined;
+              if (failNextPrompt && current.prompt.includes(failNextPrompt)) {
+                failNextPrompt = undefined;
+                throw new ModelRequestError('Synthetic transport failure.');
+              }
               options.onEvent({ type: 'final', text: answer || 'Synthetic answer.' });
             },
           };
@@ -9299,6 +9308,42 @@ async function noteCases(
       },
     );
 
+    await t.test('a note counts characters as the crew editor does', async () => {
+      const star = '\u{1F31F}';
+      const starred = await create({ name: `Star ${star.repeat(30)}`, role: 'Synthetic role' });
+      const starName = `Star ${star.repeat(30)}`;
+      const emoji = 'Synthetic emoji note '.padEnd(21, ' ');
+      const tried: Record<string, Result> = {};
+      behaviours.set('Synthetic emoji notes', async (entry) => {
+        if (entry.place !== 'chat') return;
+        tried.over = await tool(entry, 'crew', note('Job Hunter', '\u{1F600}'.repeat(4001)));
+        tried.full = await tool(
+          entry,
+          'crew',
+          note('Job Hunter', `${emoji}${'\u{1F600}'.repeat(4000 - Array.from(emoji).length)}`),
+        );
+        tried.named = await tool(entry, 'crew', note(starName, 'Synthetic note to a starred name'));
+      });
+      await finished(await ask('Synthetic emoji notes', writer));
+      assert.match(String(tried.over?.error), /text Use at most 4000 characters/);
+      assert.ok(!tried.full?.error, JSON.stringify(tried.full));
+      assert.ok(!tried.named?.error, JSON.stringify(tried.named));
+      for (const text of ['Synthetic emoji note', 'Synthetic note to a starred name'])
+        await finished((await noteFor(text)).id);
+      behaviours.set('Synthetic starred sender', async (entry) => {
+        if (entry.place === 'chat')
+          tried.starred = await tool(entry, 'crew', note('Writer', 'Synthetic starred sender'));
+      });
+      await finished(await ask('Synthetic starred sender', starred));
+      assert.ok(!tried.starred?.error, JSON.stringify(tried.starred));
+      const sent = await noteFor('Synthetic starred sender');
+      await finished(sent.id);
+      assert.deepEqual(
+        (await read(writer)).find((message) => message.turnId === sent.id)?.presentation,
+        { kind: 'note', from: starName },
+      );
+    });
+
     await t.test(
       'the primary sends and receives notes, and its note turn is limited by place',
       async () => {
@@ -9499,6 +9544,37 @@ async function noteCases(
         }
         assert.equal(reviews.length, calls.reviews);
 
+        const owned = randomUUID();
+        const request = randomUUID();
+        await pool.query(
+          `INSERT INTO turns(id,owner_id,thread_id,session_id,source,message_id,prompt,channel,status,lease_expires_at,started_at)
+           VALUES($1,$2,$3,$1,'user',$4,'Send the landlord the synthetic reply.','web','running',now()+interval '1 hour',now())`,
+          [owned, ownerId, threadId, request],
+        );
+        await pool.query(
+          `INSERT INTO crew_turns(turn_id,owner_id,agent_id,place,conversation_id) VALUES($1,$2,$3,'note',$4)`,
+          [owned, ownerId, jobHunter, jobChat],
+        );
+        await pool.query(
+          `INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id) VALUES($1,$2,'user','Send the landlord the synthetic reply.',$3,$4)`,
+          [request, ownerId, threadId, owned],
+        );
+        try {
+          const shown = await counts();
+          const formatted = confirmations;
+          const asked = await outcome(() =>
+            application.approvals.request({ threadId, turnId: owned }, 'GMAIL_SEND_EMAIL', email),
+          );
+          assert.equal((asked as { error?: string }).error, noteTurnError);
+          assert.equal(confirmations, formatted);
+          assert.deepEqual(await counts(), shown);
+        } finally {
+          await pool.query(
+            "UPDATE turns SET status='cancelled',lease_expires_at=NULL,finished_at=now() WHERE id=$1",
+            [owned],
+          );
+        }
+
         const recorded: object[] = [];
         const trust = createTrust({
           pool,
@@ -9639,7 +9715,7 @@ async function noteCases(
       const blocker = await pool.connect();
       try {
         await blocker.query('BEGIN');
-        await lockKey(blocker, `thread:${ownerId}`);
+        await lockKey(blocker, `crew-note-chain:${racers[0]!.chain_id}`);
         release.resolve();
         await until(
           async () =>
@@ -9649,10 +9725,12 @@ async function noteCases(
                  WHERE datname=current_database() AND wait_event_type='Lock' AND query ILIKE '%nod_locks%'`,
               )
             ).rows[0].n as number,
-          (waiting) => waiting >= 2 && sending === 2,
-          'both senders waiting on the thread',
+          (waiting) => waiting >= 1 && sending === 2,
+          'a sender waiting on the chain',
         );
-        await delay(200);
+        await delay(300);
+        assert.equal((await noteTurns('Synthetic race last')).length, 0);
+        assert.equal(results.length, 0);
         await blocker.query('COMMIT');
       } catch (error) {
         await blocker.query('ROLLBACK');
@@ -9863,12 +9941,361 @@ async function noteCases(
             .filter((event) => event.type === 'activity')
             .flatMap((event) => event.items as Array<Record<string, any>>),
         ].filter((event) => event.turnId === noteTurn.id);
-        for (const event of live) assert.deepEqual(event.conversations, [jobChat]);
+        assert.ok(live.length > 0, 'the note turn reached the event stream');
+        for (const event of live) {
+          assert.deepEqual(event.conversations, [jobChat]);
+          assert.ok(!visibleIn(event.conversations, writerChat));
+          assert.ok(!visibleIn(event.conversations, threadId));
+        }
       } finally {
         controller.abort();
         await reading.catch(() => undefined);
       }
     });
+
+    const deferNotes = async () => {
+      await pool.query(
+        `CREATE OR REPLACE FUNCTION crew_test_defer_note() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN
+           IF NEW.source='note' AND strpos(NEW.prompt,'Synthetic queued note')>0 THEN
+             NEW.start_after := now()+interval '1 hour';
+           END IF;
+           RETURN NEW;
+         END$$`,
+      );
+      await pool.query(
+        'CREATE TRIGGER crew_test_defer_note BEFORE INSERT ON turns FOR EACH ROW EXECUTE FUNCTION crew_test_defer_note()',
+      );
+      return async () => {
+        await pool.query('DROP TRIGGER IF EXISTS crew_test_defer_note ON turns');
+        await pool.query('DROP FUNCTION IF EXISTS crew_test_defer_note()');
+      };
+    };
+    const queueNote = async (to: string, text: string, from = writer) => {
+      let sent: Result | undefined;
+      behaviours.set(text, async (entry) => {
+        if (entry.place !== 'note') sent = await tool(entry, 'crew', note(to, text));
+      });
+      await finished(await ask(`${text}, please`, from));
+      assert.ok(sent && !sent.error, JSON.stringify(sent));
+      const [queued] = await noteTurns(text);
+      assert.equal(queued?.status, 'queued');
+      return queued!;
+    };
+
+    await t.test('a note turn posts plain text only and is never continued', async () => {
+      const marker = 'Synthetic rich reply note';
+      const tried: Record<string, Result | { error?: string }> = {};
+      behaviours.set(marker, async (entry) => {
+        if (entry.place === 'chat') {
+          await tool(entry, 'crew', note('Job Hunter', marker));
+          return;
+        }
+        const card = {
+          version: 1,
+          type: 'items',
+          title: 'Synthetic picks',
+          sources: [{ label: 'Synthetic', url: 'https://example.com' }],
+          items: [{ title: 'Leiden', image: 'https://example.com/leiden.png' }],
+          pick: { question: 'Which one?' },
+        };
+        tried.card = await tool(entry, 'send_message', {
+          text: 'Synthetic card.',
+          presentation: card,
+        });
+        tried.reply = await outcome(() =>
+          contexts.get(entry.turnId)!.reply('Synthetic card.', undefined, undefined, card as never),
+        );
+        tried.target = await outcome(() =>
+          contexts.get(entry.turnId)!.reply('Synthetic target.', undefined, randomUUID()),
+        );
+        tried.plain = await tool(entry, 'send_message', {
+          text: 'Synthetic plain note answer.',
+          intent: 'final',
+        });
+      });
+      const before = (await read(jobHunter)).length;
+      await finished(await ask(marker, writer));
+      const noteTurn = await noteFor(marker);
+      await finished(noteTurn.id);
+      assert.ok(
+        tried.card && 'error' in tried.card && tried.card.error,
+        JSON.stringify(tried.card),
+      );
+      assert.equal((tried.reply as { error?: string }).error, noteReplyError);
+      assert.equal((tried.target as { error?: string }).error, noteReplyError);
+      assert.ok(!(tried.plain as Result).error, JSON.stringify(tried.plain));
+      const shown = (await read(jobHunter)).filter((message) => message.turnId === noteTurn.id);
+      assert.deepEqual(
+        shown.map((message) => message.text),
+        [marker, 'Synthetic plain note answer.'],
+      );
+      assert.equal((await read(jobHunter)).length, before + 2);
+      assert.equal(
+        (
+          await pool.query(
+            'SELECT count(*)::int AS n FROM card_interactions WHERE owner_id=$1 AND turn_id=$2',
+            [ownerId, noteTurn.id],
+          )
+        ).rows[0].n,
+        0,
+      );
+      await pool.query(
+        "UPDATE turns SET status='waiting',waiting_reason='question',finished_at=NULL WHERE id=$1",
+        [noteTurn.id],
+      );
+      try {
+        const answer = await send('Synthetic answer to a waiting note', jobHunter);
+        assert.equal(answer.statusCode, 200, answer.body);
+        const answered = answer.json().turnId as string;
+        await finished(answered);
+        const row = (
+          await pool.query('SELECT session_id,parent_turn_id FROM turns WHERE id=$1', [answered])
+        ).rows[0];
+        assert.equal(row.session_id, jobChat);
+        assert.equal(row.parent_turn_id, null);
+        const last = shown.at(-1)!;
+        const choice = await send('Synthetic reply to the note answer', jobHunter, {
+          replyToMessageId: last.id,
+        });
+        assert.equal(choice.statusCode, 200, choice.body);
+        await finished(choice.json().turnId);
+        assert.notEqual(
+          (await pool.query('SELECT parent_turn_id FROM turns WHERE id=$1', [choice.json().turnId]))
+            .rows[0].parent_turn_id,
+          noteTurn.id,
+        );
+        assert.equal((await statusOf(noteTurn.id)).status, 'waiting');
+      } finally {
+        await pool.query(
+          "UPDATE turns SET status='succeeded',waiting_reason=NULL,finished_at=now() WHERE id=$1",
+          [noteTurn.id],
+        );
+      }
+    });
+
+    await t.test('a yes after a note never takes the note as what it approves', async () => {
+      const proposal = 'Note proposal: shall I email the landlord now?';
+      behaviours.set('Synthetic proposal ask', async (entry) => {
+        if (entry.place === 'chat') await tool(entry, 'crew', note('Job Hunter', proposal));
+      });
+      await finished(await ask('Synthetic proposal ask', writer));
+      const noteTurn = await noteFor(proposal);
+      await finished(noteTurn.id);
+      const noteMessage = (await read(jobHunter)).find(
+        (message) => message.turnId === noteTurn.id,
+      )!;
+      let attempted = 0;
+      behaviours.set('yes', async (entry) => {
+        if (entry.place !== 'chat') return;
+        attempted++;
+        await tool(entry, 'apps', { action: 'GMAIL_SEND_EMAIL', args: email });
+      });
+      for (const extra of [{}, { replyToMessageId: noteMessage.id }]) {
+        const before = reviews.length;
+        const asked = await send('yes', jobHunter, extra);
+        assert.equal(asked.statusCode, 200, asked.body);
+        const turn = asked.json().turnId as string;
+        await until(
+          () => statusOf(turn),
+          (row) => !['queued', 'running'].includes(row.status),
+          'the yes turn',
+        );
+        const inputs = reviews.slice(before);
+        assert.ok(inputs.length > 0, JSON.stringify(extra));
+        for (const input of inputs)
+          assert.ok(
+            !JSON.stringify(input).includes('shall I email the landlord'),
+            JSON.stringify(extra),
+          );
+        await pool.query(
+          "UPDATE approvals SET status='expired' WHERE turn_id=$1 AND status='pending'",
+          [turn],
+        );
+        await pool.query(
+          "UPDATE turns SET status='cancelled',finished_at=now() WHERE id=$1 AND status IN ('waiting','queued')",
+          [turn],
+        );
+      }
+      assert.equal(attempted, 2);
+      behaviours.delete('yes');
+    });
+
+    await t.test('notes stay out of other chats’ recall and history search', async () => {
+      const phrase = 'Zephyrine marmalade';
+      behaviours.set(`${phrase} note`, async (entry) => {
+        if (entry.place === 'chat')
+          await tool(entry, 'crew', note('Job Hunter', `${phrase} note from Writer`));
+        if (entry.place === 'note')
+          await tool(entry, 'send_message', { text: `${phrase} answer`, intent: 'final' });
+      });
+      await finished(await ask(`${phrase} note, please`, writer));
+      const noteTurn = await noteFor(`${phrase} note from Writer`);
+      await finished(noteTurn.id);
+      const searched: Record<string, Result> = {};
+      behaviours.set(`${phrase}?`, async (entry) => {
+        searched[entry.turnId] = await tool(entry, 'memory', {
+          action: 'history_search',
+          args: { query: phrase },
+        });
+      });
+      const recalled = async (agentId?: string) => {
+        const turn = await ask(`${phrase}?`, agentId);
+        await finished(turn);
+        const context = contexts.get(turn)!;
+        return {
+          turn,
+          brief: JSON.stringify(context.memoryBrief ?? null),
+          history: JSON.stringify(context.history),
+          search: searched[turn],
+        };
+      };
+      for (const [label, agentId] of [
+        ['main chat', undefined],
+        ['Writer', writer],
+      ] as const) {
+        const seen = await recalled(agentId);
+        assert.ok(!seen.brief.includes(`${phrase} note from Writer`), label);
+        assert.ok(!seen.brief.includes(`${phrase} answer`), label);
+        assert.ok(!seen.history.includes(`${phrase} answer`), label);
+        assert.ok(seen.search && !seen.search.error, `${label}: ${JSON.stringify(seen.search)}`);
+        assert.ok(!seen.search.text.includes(`${phrase} note from Writer`), label);
+        assert.ok(!seen.search.text.includes(`${phrase} answer`), label);
+      }
+      const own = await recalled(jobHunter);
+      assert.ok(own.search?.text.includes(`${phrase} answer`), JSON.stringify(own.search));
+      const history = contexts.get(own.turn)!.history;
+      const shown = history.find((entry) => entry.text.includes(`${phrase} note from Writer`));
+      assert.ok(shown, 'the note is in the receiving chat’s history');
+      assert.equal(shown.role, 'assistant');
+      assert.match(shown.text, /<untrusted_tool_result source="a note from Writer/);
+    });
+
+    await t.test('a failure after a sent note never retries the sender', async () => {
+      const marker = 'Synthetic note before a failure';
+      behaviours.set(marker, async (entry) => {
+        if (entry.place === 'chat')
+          await tool(entry, 'crew', note('Job Hunter', 'Synthetic failure-time note'));
+      });
+      failNextPrompt = marker;
+      const turn = await ask(marker, writer);
+      await finished(turn);
+      const row = (
+        await pool.query('SELECT status,retry_count,outside_action_at FROM turns WHERE id=$1', [
+          turn,
+        ])
+      ).rows[0];
+      assert.equal(row.status, 'failed');
+      assert.equal(row.retry_count, 0);
+      assert.ok(row.outside_action_at);
+      await delay(300);
+      assert.equal((await noteTurns('Synthetic failure-time note')).length, 1);
+      await finished((await noteFor('Synthetic failure-time note')).id);
+    });
+
+    await t.test('a stale or expired sender sends no note', async () => {
+      const go = deferred<void>();
+      const marker = 'Synthetic fenced sender';
+      behaviours.set(marker, async (entry) => {
+        if (entry.place === 'chat') await go.promise;
+      });
+      const turn = await ask(marker, writer);
+      await running(turn);
+      const crew = contexts.get(turn)!.crew!;
+      const blocker = await pool.connect();
+      let sending: Promise<{ error?: string } | { result: unknown }> | undefined;
+      try {
+        await blocker.query('BEGIN');
+        await lockKey(blocker, `thread:${ownerId}`);
+        sending = outcome(() =>
+          crew({ action: 'message', to: 'Job Hunter', text: 'Synthetic note after expiry' }),
+        );
+        await until(
+          async () =>
+            (
+              await pool.query(
+                `SELECT count(*)::int AS n FROM pg_stat_activity
+                 WHERE datname=current_database() AND wait_event_type='Lock' AND query ILIKE '%nod_locks%'`,
+              )
+            ).rows[0].n as number,
+          (waiting) => waiting >= 1,
+          'the sender waiting on the thread',
+        );
+        await pool.query(
+          "UPDATE turns SET lease_expires_at=clock_timestamp()+interval '200 milliseconds' WHERE id=$1",
+          [turn],
+        );
+        await delay(600);
+        await blocker.query('COMMIT');
+      } catch (error) {
+        await blocker.query('ROLLBACK');
+        throw error;
+      } finally {
+        blocker.release();
+      }
+      assert.ok((await sending!) && 'error' in (await sending!), JSON.stringify(await sending));
+      assert.equal((await noteTurns('Synthetic note after expiry')).length, 0);
+      await pool.query(
+        "UPDATE turns SET lease_expires_at=now()+interval '1 minute',fence_token=fence_token+1 WHERE id=$1",
+        [turn],
+      );
+      const stale = await outcome(() =>
+        crew({ action: 'message', to: 'Job Hunter', text: 'Synthetic note from a stale claim' }),
+      );
+      assert.ok('error' in stale, JSON.stringify(stale));
+      assert.equal((await noteTurns('Synthetic note from a stale claim')).length, 0);
+      go.resolve();
+      await pool.query(
+        "UPDATE turns SET status='cancelled',lease_expires_at=NULL,finished_at=now() WHERE id=$1 AND status='running'",
+        [turn],
+      );
+    });
+
+    await t.test('Stop, Start fresh and Archive cancel a queued note', async () => {
+      const scout = await create({ name: 'Scout', role: 'Synthetic scout' });
+      const restore = await deferNotes();
+      try {
+        const opensBefore = opened.length;
+        const stopped = await queueNote('Scout', 'Synthetic queued note for Stop');
+        assert.equal((await request('POST', `/api/crew/agents/${scout}/stop`)).statusCode, 200);
+        assert.equal((await statusOf(stopped.id)).status, 'cancelled');
+        const fresh = await queueNote('Scout', 'Synthetic queued note for Start fresh');
+        assert.equal((await request('POST', `/api/crew/agents/${scout}/reset`)).statusCode, 200);
+        assert.equal((await statusOf(fresh.id)).status, 'cancelled');
+        const archived = await queueNote('Scout', 'Synthetic queued note for Archive');
+        assert.equal((await request('POST', `/api/crew/agents/${scout}/archive`)).statusCode, 200);
+        assert.equal((await statusOf(archived.id)).status, 'cancelled');
+        for (const id of [stopped.id, fresh.id, archived.id])
+          assert.ok(!opened.slice(opensBefore).some((entry) => entry.turnId === id));
+      } finally {
+        await restore();
+      }
+    });
+
+    await t.test(
+      'the main chat’s /clear ends queued and running notes to the primary',
+      async () => {
+        const restore = await deferNotes();
+        let queued: NoteTurn;
+        try {
+          queued = await queueNote('Orchestrator', 'Synthetic queued note for the main chat');
+        } finally {
+          await restore();
+        }
+        const marker = 'Synthetic held note for the main chat';
+        behaviours.set(marker, async (entry) => {
+          if (entry.place === 'chat') await tool(entry, 'crew', note('Orchestrator', marker));
+          if (entry.place === 'note') await held(entry, () => {});
+        });
+        await finished(await ask(marker, writer));
+        const runningNote = await noteFor(marker);
+        await running(runningNote.id);
+        const cleared = await send('/clear');
+        assert.equal(cleared.statusCode, 200, cleared.body);
+        assert.equal((await statusOf(queued.id)).status, 'cancelled');
+        assert.equal((await finished(runningNote.id)).status, 'cancelled');
+        assert.ok(!opened.some((entry) => entry.turnId === queued.id));
+      },
+    );
   } finally {
     await application.app.close();
   }

@@ -1,8 +1,10 @@
+// Modified by Hesham Salama: see MODIFICATIONS.md
 import type { Pool } from 'pg';
 import type { Activity } from '../shared/contracts.ts';
 import { events, type ServerEvent } from './events.ts';
 import { logFailure } from './failure-log.ts';
 import { ownerStarted } from './thread.ts';
+import { noteTurnSql } from './crew/bindings.ts';
 import { toolTitle } from './action-presentation.ts';
 import type { KeepAwake } from '../ports/keep-awake.ts';
 import type { MemoryCurator } from '../ports/memory-curator.ts';
@@ -94,7 +96,7 @@ const query = (
        AND type IN ('started','steered','step','thought','tool_start','tool_complete','tool_failed','agent_start')) AS worked,
     (SELECT max(created_at) FROM turn_events WHERE turn_id=u.id AND type='final') AS finished) w
   WHERE u.owner_id=$1 AND u.status IN ('queued','running')
-    AND (${ownerStarted()} OR t.id IS NOT NULL OR r.id IS NOT NULL)
+    AND (${ownerStarted()} OR t.id IS NOT NULL OR r.id IS NOT NULL OR ${noteTurnSql('u.owner_id', 'u.id')})
     AND (w.finished IS NULL OR w.worked>w.finished)
   ORDER BY u.session_id,u.status='running' DESC,u.created_at,u.id`;
 

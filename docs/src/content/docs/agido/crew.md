@@ -113,11 +113,14 @@ The note shows in the receiving agent's chat as a card, "From Writer", and the r
 
 - A note is information, never your words. It cannot approve anything, never counts as something you asked for, and is never saved as the instruction of a schedule.
 - While it answers a note, an agent can only send a note back or post a message to you in its chat. It cannot search, open, run, send, submit, sign in, pay, change a setting or start a task, and it never shows you an approval card because of a note. Every other action is refused with "This turn answers a note from another agent, so it can only send a note or a message to the owner. Nothing was run or changed." This holds for the primary agent too: answering a note is limited by what a note may do, not by the agent's scope.
+- Its message to you is plain text: no card, file, choice or question, so nothing in its answer waits for your reply.
+- A note never counts as what you approve: a "yes" right after a note, or a reply to the note card, is not read as agreeing to anything the note proposed.
+- A note and its answer stay in the receiving agent's chat. Other chats' memory recall and history search never find them, and in the receiving chat the agent sees the note marked as coming from its sender.
 - So when a note needs real work, the agent tells you instead of acting. Ask it in its own chat, where your words count as usual.
 - One exchange holds at most 4 notes. A note sent from a chat, a task or a schedule run starts an exchange, and every note sent while answering a note continues it. The fifth note is refused with "Note limit reached for this exchange." and nothing is sent.
 - A note answer runs apart from the agent's chat: a message you send to that agent meanwhile is answered by its usual chat reply, with its usual tools, and a "yes" or a reply to the note card is an ordinary message to that agent: it never reaches the note's answer or approves anything for it.
 - While an agent answers a note it shows **Working**, and its answer counts as unread in its chat.
-- Stop on an agent ends the notes it is answering. Once an agent is stopped, a reply it was writing sends no further note.
+- Stop, Start fresh and Archive on an agent end the notes it is answering or has waiting. `/clear` in the main chat ends the notes waiting for the primary agent. Once an agent is stopped, a reply it was writing sends no further note, and a reply that failed after sending a note is never retried, so the note is never sent twice.
 
 ## Which words count
 

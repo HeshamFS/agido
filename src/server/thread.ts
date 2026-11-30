@@ -91,6 +91,7 @@ import {
   bindTurn,
   chatSessionSql,
   continuesIn,
+  conversationNoteTurns,
   memberScopeSql,
   refusedTurns,
   replyVisibleSql,
@@ -103,6 +104,7 @@ import {
   visibleInSql,
   type TurnBinding,
 } from './crew/bindings.ts';
+import { noteContent, noteOf } from '../shared/crew/notes.ts';
 import { chatReactionSql, reactionWakes } from './crew/chats.ts';
 
 const queue = 'thread-drain';
@@ -1393,6 +1395,9 @@ export async function clearChatContext(
       previous.abort(clearedIntakeError());
     });
     await cancelTurns(client, thread.id, { sessionId: thread.id, withdrawRequest: false });
+    const notes = await conversationNoteTurns(client, ownerId, thread.id);
+    if (notes.length)
+      await cancelTurns(client, thread.id, { turnIds: notes, withdrawRequest: false });
     const turnId = randomUUID();
     await client.query(
       `INSERT INTO turns(id,owner_id,thread_id,session_id,source,source_id,message_id,prompt,channel,status,finished_at)
@@ -2800,6 +2805,8 @@ ${withheld}`;
         row.role === 'assistant' ? presentationSchema.safeParse(presentation) : undefined;
       if (visual?.success)
         row.text = [row.text, presentationText(visual.data)].filter(Boolean).join('\n\n');
+      const note = row.role === 'assistant' ? noteOf(presentation) : undefined;
+      if (note) row.text = noteContent(note.from, row.text);
       const choices =
         row.role === 'assistant' ? answerChoicesSchema.safeParse(answerChoices) : undefined;
       if (choices?.success) row.text = questionWithChoices(row.text, choices.data);
@@ -2894,6 +2901,7 @@ ${withheld}`;
     const result = await dependencies.runTurn({
       threadId,
       turnId,
+      ...(fenceToken !== undefined ? { fenceToken } : {}),
       sessionId: turn.session_id,
       resumed: turn.source === 'resume' || Boolean(turn.parent_turn_id),
       prompt: initialPrompt,

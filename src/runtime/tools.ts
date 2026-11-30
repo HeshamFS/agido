@@ -1,7 +1,7 @@
 // Modified by Hesham Salama: see MODIFICATIONS.md
 import { isEnterKey } from '../shared/browser-keys.ts';
 import { listed, outOfScope } from '../shared/crew/scope.ts';
-import { crewTool, currentAgent, skillAllowed } from './crew/index.ts';
+import { checkedNote, crewTool, currentAgent, skillAllowed } from './crew/index.ts';
 import {
   Kind,
   Type,
@@ -1782,7 +1782,7 @@ export function nodTools(
     ...(context.crew && !turn.execution.parentRunId
       ? [
           {
-            ...bind(crewTool, (p) => context.crew!(p)),
+            ...bind(crewTool, (p) => context.crew!(checkedNote(p))),
             eager: context.agent?.place === 'note',
           },
         ]
