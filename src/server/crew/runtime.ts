@@ -108,8 +108,13 @@ export function createCrewRuntime(pool: Pool, ownerId: string) {
   }
 
   async function agent(turnId: string): Promise<RuntimeAgent | undefined> {
+    const unread = (event: string, place: CrewPlace | null) => (error: unknown) => {
+      logFailure(event, error);
+      return unreadable(place);
+    };
     let row: (AgentRow & { unread?: true }) | undefined =
-      (await profile(turnId)) ?? (await primaryNote(turnId));
+      (await profile(turnId)) ??
+      (await primaryNote(turnId).catch(unread('crew_agent_profile_unread', null)));
     if (!row) return undefined;
     let roster: Array<{ name: string; role: string }> = [];
     if (!row.unread)
@@ -125,10 +130,14 @@ export function createCrewRuntime(pool: Pool, ownerId: string) {
         logFailure('crew_agent_roster_unread', error);
         row = unreadable(row.place);
       }
-    const group =
-      !row.unread && row.place === 'group' && row.conversation_id
-        ? await groupOf(row.conversation_id)
-        : undefined;
+    let group: RuntimeAgent['group'];
+    if (!row.unread && row.place === 'group' && row.conversation_id)
+      try {
+        group = await groupOf(row.conversation_id);
+      } catch (error) {
+        row = unread('crew_agent_group_unread', row.place)(error);
+        roster = [];
+      }
     return {
       ...(group ? { group } : {}),
       ...(row.unread ? { unread: true } : {}),
@@ -156,13 +165,18 @@ export function createCrewRuntime(pool: Pool, ownerId: string) {
     const row = await profile(turnId);
     if (!row || row.is_primary) return tasks;
     if (row.unread) return [];
-    const { rows } = await pool.query<{ id: string }>(
-      `SELECT t.id FROM tasks t JOIN crew_turns ct ON ct.owner_id=t.owner_id AND ct.turn_id=t.turn_id
-       WHERE t.owner_id=$1 AND t.id=ANY($2::uuid[]) AND ct.agent_id=$3`,
-      [ownerId, tasks.map((task) => task.id), row.id],
-    );
-    const owned = new Set(rows.map((entry) => entry.id));
-    return tasks.filter((task) => owned.has(task.id));
+    try {
+      const { rows } = await pool.query<{ id: string }>(
+        `SELECT t.id FROM tasks t JOIN crew_turns ct ON ct.owner_id=t.owner_id AND ct.turn_id=t.turn_id
+         WHERE t.owner_id=$1 AND t.id=ANY($2::uuid[]) AND ct.agent_id=$3`,
+        [ownerId, tasks.map((task) => task.id), row.id],
+      );
+      const owned = new Set(rows.map((entry) => entry.id));
+      return tasks.filter((task) => owned.has(task.id));
+    } catch (error) {
+      logFailure('crew_agent_tasks_unread', error);
+      return [];
+    }
   }
 
   async function relatedIn<T extends { id?: string }>(sourceMessageId: string | null, items: T[]) {

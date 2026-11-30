@@ -6773,6 +6773,16 @@ async function agentChatCases(
         assert.ok(!names.includes(name), name);
       assert.deepEqual(await feeds(sent.json().turnId, since), unfed);
     });
+    await memory.test('a group that cannot be read runs without memory or apps', async () => {
+      const turnId = await seeded(writer, 'group', 'merlin');
+      const fed = await faulty('SELECT g.name,(SELECT a.name FROM crew_agents a', () =>
+        drained(turnId),
+      );
+      const names = (await running(turnId)).tools.map((item) => item.name);
+      for (const name of ['memory', 'apps', 'manage_apps', 'nod', 'computer', 'browser'])
+        assert.ok(!names.includes(name), name);
+      assert.deepEqual(fed, unfed);
+    });
 
     await memory.test('one failed Memory read denies memory for the rest of the turn', async () => {
       const holderRead = 'SELECT ct.agent_id,ct.turn_id IS NOT NULL AS bound';
