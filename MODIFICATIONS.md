@@ -62,6 +62,17 @@ This repository is a modified version of [Nod](https://github.com/n8n-io/nod) by
 - `src/server/composition.ts`: a startup that fails after the job queue started stops the queue and its workers, so nothing keeps polling.
 - `src/server/thread.ts`: the job queue's error listener is registered once, even when the application starts again in the same process.
 - `tests/channel-application.test.ts`: added a WhatsApp case for a crew agent's schedule run: its question names the agent, and WhatsApp answers stay in the main chat.
+- `src/server/app.ts`: chat reads, sends, reactions and card selections take an optional group; an agent and a group together are refused; a group's reaction wakes no turn, `/clear` in a group is refused, and a group message or card choice is bound to its addressed member inside the message's own transaction.
+- `src/server/thread.ts`: a message can name its addressed member under the thread lock through a callback, and an answer to a group member's question keeps the group binding of that member instead of deriving one.
+- `tests/thread.test.ts`: added a worker case: a running group turn never takes in a queued message addressed to another member.
+- `src/server/history.ts`: a history search created with `scoped` (only the automatic memory recall) shows matches, nearby rows, cursors and turn summaries only from the acting turn's conversation; only the primary agent in the main chat sees every conversation, and an acting turn without a crew record sees nothing once crew is active. The history search tool stays thread-wide.
+- `src/server/memory-recall.ts`: the automatic memory brief searches history scoped to the acting turn's conversation.
+- `src/server/agent-reactions.ts`: in a group, an agent sets or removes a reaction only on an owner message addressed to that same agent in that group.
+- `src/server/composition.ts`: after a crew Stop, a session's browser is cleared through the thread's stopped-browser cleanup.
+- `src/server/thread.ts`: a stopped session's browser is cleared only when, under the thread lock, no turn of that session runs or waits; the clear then runs outside the thread lock under a per-session advisory lock with a 10-second limit, and the worker does not start a turn of a session whose browser is being cleared (it retries a second later).
+- `src/server/thread.ts`: when a cancellation decides which waiting requests to withdraw, a later turn of another group member no longer counts as superseding.
+- `src/server/card-interactions.ts`: in a group, a new message closes and a finished turn fulfills only the cards of its own member.
+- `src/server/thread.ts`: a retried message ID counts as a retry only when the stored message is visible in the requested conversation; a finished turn fulfills only its own member's group cards; cancelling listed turns clears a browser only for a turn that was running or waiting and while no other turn in that session is still running or waiting.
 
 ## Removed
 

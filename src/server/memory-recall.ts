@@ -40,6 +40,7 @@ export function createMemoryRecall(options: {
     ownerId: options.ownerId,
     standing: true,
     includeTurns: false,
+    scoped: true,
   });
   async function ask(
     instructions: string,

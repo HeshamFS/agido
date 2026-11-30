@@ -227,6 +227,7 @@ export interface CrewResponse {
   agents: CrewAgent[];
   archived: CrewAgent[];
   groups: CrewGroup[];
+  groupStatus: Record<string, { unread: number }>;
   primaryStatus: CrewStatus;
   status: Record<string, CrewStatus>;
   untied: { spentUsd: number; planUsd: number };

@@ -247,6 +247,7 @@ interface SubmitUserMessageOptions {
   sessionId?: string;
   conversationId?: string;
   binding?: TurnBinding;
+  address?: (client: PoolClient, replyToMessageId?: string) => Promise<TurnBinding>;
   chatClearedAt?: string | null;
   threadId?: string;
   sourceId?: string;
@@ -946,8 +947,11 @@ export async function submitUserMessage(
     if (options.clientMessageId) {
       const previous = (
         await client.query(
-          'SELECT id,owner_id,role,text,display_text,audio_caption,thread_id,turn_id,attachments,reply_to_message_id,reply_quote,question_answer,card_choice,approval_answer,(SELECT a.id FROM approvals a WHERE a.execution_turn_id=messages.turn_id AND a.owner_id=messages.owner_id LIMIT 1) AS approval_id FROM messages WHERE id=$1',
-          [options.clientMessageId],
+          `SELECT id,owner_id,role,text,display_text,audio_caption,thread_id,turn_id,attachments,reply_to_message_id,reply_quote,question_answer,card_choice,approval_answer,(SELECT a.id FROM approvals a WHERE a.execution_turn_id=messages.turn_id AND a.owner_id=messages.owner_id LIMIT 1) AS approval_id,${visibleInSql('messages.owner_id', 'messages.turn_id', 'messages.thread_id', '$2::uuid')} AS visible FROM messages WHERE id=$1`,
+          [
+            options.clientMessageId,
+            options.binding?.conversationId ?? options.conversationId ?? thread.id,
+          ],
         )
       ).rows[0];
       if (previous) {
@@ -955,6 +959,7 @@ export async function submitUserMessage(
           previous.owner_id !== ownerId ||
           previous.role !== 'user' ||
           previous.thread_id !== thread.id ||
+          !previous.visible ||
           previous.text !== text ||
           previous.display_text !== (options.displayText ?? null) ||
           previous.audio_caption !== (options.audioCaption ?? null) ||
@@ -982,6 +987,12 @@ export async function submitUserMessage(
       if (prior) return { threadId: thread.id, turnId: prior.id, messageId: prior.message_id };
     }
     await messageIntakeSignal(stop, { ...options, threadId: thread.id }, client);
+    if (options.address)
+      options = {
+        ...options,
+        binding: await options.address(client, options.replyToMessageId),
+        address: undefined,
+      };
     await assertReplyTarget(client, thread.id, options.replyToMessageId, false, [
       options.binding?.conversationId ?? options.conversationId ?? thread.id,
     ]);
@@ -1133,7 +1144,18 @@ export async function submitUserMessage(
         startAfter,
       ],
     );
-    await bindTurn(client, ownerId, turnId, question ? undefined : options.binding);
+    await bindTurn(
+      client,
+      ownerId,
+      turnId,
+      question &&
+        !(
+          options.binding?.place === 'group' &&
+          question.session_id === options.binding.conversationId
+        )
+        ? undefined
+        : options.binding,
+    );
     if (taskTarget) await taskTarget.record(turnId);
     if (live) {
       await confirmAction?.close(client, sessionId, turnId);
@@ -1236,8 +1258,8 @@ export async function cancelTurns(
     scope.background ?? false,
     scope.turnIds ?? null,
   ];
-  const candidates = await client.query<{ id: string; live: boolean }>(
-    `SELECT u.id,u.status<>'waiting' OR NOT ${laterSupersedingTurnSql} AS live FROM turns u
+  const candidates = await client.query<{ id: string; live: boolean; owned: boolean }>(
+    `SELECT u.id,u.status<>'waiting' OR NOT ${withMemberSupersession(laterSupersedingTurnSql, laterSupersedingTurnSql)} AS live,u.status<>'queued' AS owned FROM turns u
      WHERE u.thread_id=$1 AND u.owner_id=$2 AND ($3::uuid IS NULL OR u.session_id=$3) AND (NOT $4 OR u.session_id<>$1) AND ($5::uuid[] IS NULL OR u.id=ANY($5::uuid[])) AND u.status IN ('queued','running','waiting')`,
     values,
   );
@@ -1277,14 +1299,32 @@ export async function cancelTurns(
       for (const _task of tasks)
         capture?.({ event: 'task_finished', properties: { status: 'cancelled', actor } });
     });
+  const sessions = [
+    ...new Set(
+      current.rows
+        .filter(
+          (row) =>
+            !scope.turnIds || candidates.rows.some(({ id, owned }) => id === row.id && owned),
+        )
+        .map((row) => row.session_id as string)
+        .filter((id) => id !== threadId),
+    ),
+  ];
+  const surviving = scope.turnIds
+    ? new Set(
+        (
+          await client.query<{ session_id: string }>(
+            `SELECT DISTINCT session_id FROM turns
+             WHERE owner_id=$1 AND session_id=ANY($2::uuid[]) AND status IN ('running','waiting')`,
+            [ownerId, sessions],
+          )
+        ).rows.map((row) => row.session_id),
+      )
+    : new Set<string>();
   return {
     tasks,
     ids: current.rows.map((row) => row.id as string),
-    browsers: [
-      ...new Set(
-        current.rows.map((row) => row.session_id as string).filter((id) => id !== threadId),
-      ),
-    ],
+    browsers: sessions.filter((id) => !surviving.has(id)),
   };
 }
 
@@ -1992,6 +2032,70 @@ export async function startThreadWorkers(dependencies: ThreadDependencies) {
   else await start();
 }
 
+const browserCleanupKey = (sessionId: string) => `browser:${ownerId}:${sessionId}`;
+const browserClearLimitMs = 10_000;
+
+async function clearingBrowsers(client: PoolClient, sessionIds: string[]) {
+  const unique = [...new Set(sessionIds)];
+  if (!unique.length) return new Set<string>();
+  const { rows } = await client.query<{ session_id: string }>(
+    `SELECT s AS session_id FROM unnest($1::text[]) AS s
+     WHERE NOT pg_try_advisory_xact_lock(hashtextextended($2 || s, 0))`,
+    [unique, browserCleanupKey('')],
+  );
+  return new Set(rows.map((row) => row.session_id));
+}
+
+export async function clearStoppedBrowser(
+  sessionId: string,
+  clear: (sessionId: string) => Promise<unknown>,
+) {
+  const client = await pool.connect();
+  const key = browserCleanupKey(sessionId);
+  let held = false;
+  try {
+    await client.query('BEGIN');
+    try {
+      await lockThread(client);
+      const owned = await client.query(
+        "SELECT 1 FROM turns WHERE owner_id=$1 AND session_id=$2 AND status IN ('running','waiting')",
+        [ownerId, sessionId],
+      );
+      if (!owned.rowCount)
+        held = (
+          await client.query<{ held: boolean }>(
+            'SELECT pg_try_advisory_lock(hashtextextended($1, 0)) AS held',
+            [key],
+          )
+        ).rows[0]!.held;
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    }
+    if (!held) return false;
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([
+      clear(sessionId),
+      new Promise((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`The browser did not clear within ${browserClearLimitMs} ms.`)),
+          browserClearLimitMs,
+        );
+      }),
+    ])
+      .catch((error: unknown) => logFailure('crew_browser_clear', error))
+      .finally(() => clearTimeout(timer));
+    return true;
+  } finally {
+    if (held)
+      await client
+        .query('SELECT pg_advisory_unlock(hashtextextended($1, 0))', [key])
+        .catch(() => undefined);
+    client.release();
+  }
+}
+
 async function claimTurns(threadId: string) {
   return transaction(async (client) => {
     if ((await lockThread(client)).id !== threadId) return [];
@@ -2029,9 +2133,14 @@ async function claimTurns(threadId: string) {
       afterCommit(client, refresh);
     }
     const sessions = new Set(busy.rows.map((row) => row.session_id as string));
+    const clearing = await clearingBrowsers(
+      client,
+      rows.filter((row) => !refused.has(row.id)).map((row) => row.session_id as string),
+    );
+    if (clearing.size) await sendDrain(client, threadId, new Date(Date.now() + 1000));
     const claimed = rows.filter((row) => {
       if (refused.has(row.id)) return false;
-      if (sessions.has(row.session_id)) return false;
+      if (sessions.has(row.session_id) || clearing.has(row.session_id)) return false;
       sessions.add(row.session_id);
       return true;
     });
@@ -3271,7 +3380,7 @@ ${withheld}`;
     }
     await current(async (client) => {
       if (result.status === 'succeeded') {
-        await cardInteractions.fulfillSession(client, turn.session_id);
+        await cardInteractions.fulfillSession(client, turn.session_id, turnId);
         return finishTurn(client, turnId, 'succeeded');
       }
       const waiting = await finishTurn(client, turnId, 'waiting', {

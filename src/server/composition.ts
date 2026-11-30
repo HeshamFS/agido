@@ -223,6 +223,7 @@ import {
   activeThread,
   boss,
   cancelTurns,
+  clearStoppedBrowser,
   createUserMessageService,
   enqueueTurn,
   initializeThreads,
@@ -3485,7 +3486,11 @@ async function initializeApplication(
         cancelTurns(client, threadId, { turnIds }, snapshotAnalytics(captureAnalytics)),
       afterStop: async ({ ids, browsers }) => {
         abortTurns(ids);
-        await Promise.allSettled(browsers.map((id) => adapters.computer.clear(id)));
+        await Promise.allSettled(
+          browsers.map((id) =>
+            clearStoppedBrowser(id, (session) => adapters.computer.clear(session)),
+          ),
+        );
         refresh();
       },
     },

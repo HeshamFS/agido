@@ -172,12 +172,30 @@ If you roll Agido back to a version without the crew, the rollback script turns 
 
 ## Groups
 
-A group is a chat with you and 2 to 6 of your agents, such as "Applications" with Job Hunter and Writer. Groups are listed under the agent cards on the Crew page, for example **Groups: # Applications (Job Hunter, Writer)**. The group chat itself comes in a later version.
+A group is a chat with you and 2 to 6 of your agents, such as "Applications" with Job Hunter and Writer. Groups are listed under the agent cards on the Crew page, for example **Groups: # Applications (Job Hunter, Writer)**. The group chat page comes in a later version; how a group chat answers is described in [Group chat](#group-chat).
 
 - **Make a group**: choose **New** on the groups line, give the group a name, tick its members and pick its lead. A name has 1 to 40 characters, and two active groups cannot share a name, ignoring capital letters. Members are your active agents other than the primary agent, each once.
 - **The lead** answers a group message that mentions no one. It is the first member you tick unless you pick another, and it is always a member.
 - **Change a group**: choose the group on the groups line to rename it, change its members or pick a new lead. To take the lead out of the group, pick a new lead from the remaining members in the same change. A member you take out stops its work in that group at once; its own chat is not touched. If the group was changed somewhere else since you opened its settings, for example in another tab, nothing is saved and you are asked to reload it first.
 - **Archive a group**: **Archive group** in the group's settings stops every reply of the group that is queued, running or waiting, expires its waiting approvals and removes the group from the Crew page. Its chat stays readable but takes no new messages. An archived group cannot be changed or restored.
+
+## Group chat
+
+In a group chat you address a member with `@` and its name, such as "@Writer tighten the second paragraph" or "@Job Hunter is the Leiden post still open?". Capital letters do not matter, and a name with a space is written as it is.
+
+- **Who answers**: the first member you mention answers. "@Writer and @Job Hunter, check the second paragraph" goes to Writer; Job Hunter joins only if Writer sends it a note. A message that mentions no member goes to the lead, also when it mentions an agent that is not in the group. A mention always names the agent with the longest matching name, so "@Job Hunter" never reaches a member called Job. When two agents' names match the same mention equally, it is plain text. A member reacts only to your messages addressed to it.
+- **Replies and choices**: a reply to a member's message without a mention goes to that member, or to the lead when that agent is no longer in the group. Choosing an option on a member's question card answers that member, and only while it is still in the group. When a member asks you something, your next message to that member answers it; a message to another member leaves the question open.
+- **Order**: messages are answered one at a time, in the order you wrote them. The member is fixed when you send the message, and work for one member never takes in a message you wrote to another.
+- **No approvals in a group**: anything that would need your approval is refused with "This needs your approval: ask in Writer's own chat.", and no approval card appears. Sign-in and payments are refused the same way, and a member cannot start tasks or use your computer or local files in a group. This keeps every approval in the chat of the agent that asks for it, where a "yes" counts only for that agent.
+- **Words to one member**: what you write to one member never lets another member act, even in the same group. "@Writer yes, send it" does not let Job Hunter send anything. A "yes" or a security code typed in a group never answers a card or a payment waiting in an agent's own chat.
+- **Notes**: a member can pass work to another agent with a note. A note from a group starts its own exchange of at most 4 notes, carries no permission, and is answered in the receiving agent's own chat.
+- **Stop**: **Stop** in the group stops every reply of the group that is queued, running or waiting and expires their approvals; the members' work in their own chats keeps running. **Stop** on an agent also stops its replies in groups, and the other members keep working.
+- **Reactions**: a reaction on a message in a group is saved and starts no reply.
+- **Attention**: a group shows the count of replies you have not read, cleared by opening it. A member answering in a group shows **Working**, and the cost counts for that member.
+- `/clear` works only in the main chat. In a group it is refused and clears nothing.
+- A group's answers show only in the group, also while they stream, and never in the members' own chats.
+- When a member asks you a question in a group, it stays open until you answer that member: messages to other members neither close its choice card nor clear its **Needs you**.
+- The memory an agent recalls on its own before it answers comes only from the conversation it is working in: its own chat, the group, or for a delegated task also the chat that handed it over. Only the primary agent in the main chat recalls from every conversation. An agent with the Memory group can still search all past messages with history search, as data.
 
 ## Archive and restore
 

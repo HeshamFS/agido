@@ -75,7 +75,26 @@ export function personaBlock(agent: RuntimeAgent | undefined) {
   return `${personaLine}\n${untrustedBlock(
     'agent profile',
     JSON.stringify({ name: agent.name, role: agent.role, persona: agent.persona }),
-  )}${agent.place === 'note' ? `\n${noteModeLine}` : ''}`;
+  )}${agent.place === 'note' ? `\n${noteModeLine}` : ''}${groupBlock(agent)}`;
+}
+
+export const groupModeLine =
+  'This is a group chat: answer only what is addressed to you; hand work to a member with crew message.';
+
+function groupBlock(agent: RuntimeAgent) {
+  if (agent.place !== 'group') return '';
+  return `\n${groupModeLine}${
+    agent.group
+      ? `\n${untrustedBlock(
+          'group',
+          JSON.stringify({
+            name: agent.group.name,
+            lead: agent.group.lead,
+            members: agent.group.members,
+          }),
+        )}`
+      : ''
+  }`;
 }
 
 export const noteModeLine =
@@ -129,7 +148,7 @@ export function crewTools<T extends { name: string; description: string; paramet
   agent: RuntimeAgent | undefined,
   tools: T[],
 ): T[] {
-  if (!agent || (agent.primary && agent.place !== 'note')) return tools;
+  if (!agent || (agent.primary && agent.place !== 'note' && agent.place !== 'group')) return tools;
   return tools
     .filter((tool) => !toolRefusal(agent, tool.name))
     .map((tool) =>

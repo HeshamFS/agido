@@ -4,7 +4,7 @@ import { isMessageReaction, reactionEmoji } from '../shared/emoji.ts';
 import type { AgentReactionResult, MessageReaction } from '../shared/contracts.ts';
 import { transaction } from './transaction.ts';
 import { lockThread } from './thread.ts';
-import { replyVisibleSql, turnConversationsSql } from './crew/bindings.ts';
+import { replyVisibleSql, sameGroupMemberSql, turnConversationsSql } from './crew/bindings.ts';
 
 export interface AgentReactionInput {
   threadId: string;
@@ -51,6 +51,7 @@ export function createAgentReactionService(dependencies: {
           `SELECT m.assistant_reaction,m.assistant_reacted_at FROM messages m
            WHERE m.id=$1 AND m.owner_id=$2 AND m.role='user' AND m.thread_id=$3
              AND ${replyVisibleSql('m', turnConversationsSql('$2', '$4::uuid', '$3::uuid'))}
+             AND ${sameGroupMemberSql('m.owner_id', 'm.turn_id', '$4::uuid')}
            FOR UPDATE OF m`,
           [input.messageId, dependencies.ownerId, thread.id, input.turnId],
         );

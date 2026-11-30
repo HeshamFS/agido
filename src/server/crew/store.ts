@@ -180,6 +180,9 @@ export function createCrewStore(pool: Pool, ownerId: string, readers: CrewReader
       agents: agents.filter((agent) => !agent.isPrimary && !agent.archivedAt),
       archived: agents.filter((agent) => agent.archivedAt),
       groups,
+      groupStatus: Object.fromEntries(
+        groups.map((group) => [group.id, { unread: attention.group(group.id) }]),
+      ),
       primaryStatus: statusOf({ id: primaryKey, isPrimary: true } as CrewAgent),
       status: Object.fromEntries(
         agents.filter((agent) => !agent.isPrimary).map((agent) => [agent.id, statusOf(agent)]),

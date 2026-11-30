@@ -1,6 +1,15 @@
 import type { Pool, PoolClient } from 'pg';
 import { conversationsOf, visibleIn, type CrewPlace } from '../../shared/crew/visibility.ts';
-import { admitAgent, archivedError, crewFailure } from './admission.ts';
+import {
+  admitAgent,
+  archivedError,
+  archivedGroupError,
+  crewFailure,
+  groupMemberError,
+  groupMemberRequiredError,
+  missingAgentError,
+  missingGroupError,
+} from './admission.ts';
 import { scheduleBinding } from './schedules.ts';
 
 export interface TurnBinding {
@@ -147,14 +156,74 @@ export async function refusedTurns(client: Query, ownerId: string, turnIds: stri
     [ownerId, turnIds],
   );
   const refused = new Map<string, string>();
+  const stopped = (reason: string) =>
+    `${reason} This work was stopped. Nothing was sent or changed.`;
   for (const row of rows)
     if (row.unbound) refused.set(row.id, unboundTurnError);
-    else if (row.archived !== null)
-      refused.set(
-        row.id,
-        `${archivedError(row.archived)} This work was stopped. Nothing was sent or changed.`,
-      );
+    else if (row.archived !== null) refused.set(row.id, stopped(archivedError(row.archived)));
+  for (const [id, reason] of await groupRefusals(client, ownerId, turnIds))
+    if (!refused.has(id)) refused.set(id, stopped(reason));
   return refused;
+}
+
+async function groupRefusals(client: Query, ownerId: string, turnIds: string[]) {
+  const turns = (
+    await client.query<{
+      turn_id: string;
+      agent_id: string | null;
+      conversation_id: string;
+      session_id: string | null;
+    }>(
+      `SELECT ct.turn_id,ct.agent_id,ct.conversation_id,u.session_id FROM crew_turns ct
+       LEFT JOIN turns u ON u.owner_id=ct.owner_id AND u.id=ct.turn_id
+       WHERE ct.owner_id=$1 AND ct.turn_id=ANY($2::uuid[]) AND ct.place='group'`,
+      [ownerId, turnIds],
+    )
+  ).rows;
+  const refusals = new Map<string, string>();
+  if (!turns.length) return refusals;
+  const agents = new Map(
+    (
+      await client.query<{ id: string; name: string; archived: boolean }>(
+        `SELECT id,name,archived_at IS NOT NULL AS archived FROM crew_agents
+         WHERE owner_id=$1 AND id=ANY($2::uuid[]) ORDER BY id FOR SHARE`,
+        [ownerId, turns.flatMap((turn) => (turn.agent_id ? [turn.agent_id] : []))],
+      )
+    ).rows.map((row) => [row.id, row]),
+  );
+  const groups = new Map(
+    (
+      await client.query<{
+        session_id: string;
+        name: string;
+        members: string[];
+        archived: boolean;
+      }>(
+        `SELECT session_id,name,members::text[] AS members,archived_at IS NOT NULL AS archived FROM crew_groups
+         WHERE owner_id=$1 AND session_id=ANY($2::uuid[]) ORDER BY id FOR SHARE`,
+        [ownerId, turns.map((turn) => turn.conversation_id)],
+      )
+    ).rows.map((row) => [row.session_id, row]),
+  );
+  for (const turn of turns) {
+    const agent = turn.agent_id ? agents.get(turn.agent_id) : undefined;
+    const group = groups.get(turn.conversation_id);
+    const reason = !turn.agent_id
+      ? groupMemberRequiredError
+      : !agent
+        ? missingAgentError
+        : agent.archived
+          ? archivedError(agent.name)
+          : !group || turn.session_id !== turn.conversation_id
+            ? missingGroupError
+            : group.archived
+              ? archivedGroupError(group.name)
+              : !group.members.includes(agent.id)
+                ? groupMemberError(agent.name, group.name)
+                : undefined;
+    if (reason) refusals.set(turn.turn_id, reason);
+  }
+  return refusals;
 }
 export function withMemberSupersession(sql: string, superseding: string) {
   if (!sql.includes(superseding) || !superseding.endsWith(')'))
@@ -297,6 +366,21 @@ export const otherGroupMemberSql = (owner: string, turn: string, other: string) 
 
 export const chatSessionSql = (owner: string, session: string, thread: string) =>
   `(${session}=${thread} OR EXISTS (SELECT 1 FROM crew_sessions cs WHERE cs.owner_id=${owner} AND cs.session_id=${session} AND cs.kind='chat'))`;
+
+export const actingSeesSql = (owner: string, turn: string, thread: string, acting: string) =>
+  `CASE WHEN ${acting} IS NULL OR NOT EXISTS (SELECT 1 FROM crew_turns ab WHERE ab.owner_id=${owner} AND ab.turn_id=${acting})
+     THEN NOT EXISTS (SELECT 1 FROM crew_activation av WHERE av.owner_id=${owner})
+     ELSE EXISTS (SELECT 1 FROM crew_turns ab LEFT JOIN crew_agents aa ON aa.owner_id=ab.owner_id AND aa.id=ab.agent_id
+       WHERE ab.owner_id=${owner} AND ab.turn_id=${acting} AND (
+         ((ab.agent_id IS NULL OR aa.is_primary) AND ab.place IN ('chat','legacy') AND ab.conversation_id=${thread})
+         OR ${visibleInSql(owner, turn, thread, 'ab.conversation_id')}
+         OR (ab.origin_conversation_id IS NOT NULL AND ${visibleInSql(owner, turn, thread, 'ab.origin_conversation_id')})))
+   END`;
+
+export const sameGroupMemberSql = (owner: string, turn: string, acting: string) =>
+  `NOT EXISTS (SELECT 1 FROM crew_turns actor WHERE actor.owner_id=${owner} AND actor.turn_id=${acting} AND actor.place='group'
+    AND NOT EXISTS (SELECT 1 FROM crew_turns target WHERE target.owner_id=actor.owner_id AND target.turn_id=${turn}
+      AND target.place='group' AND target.conversation_id=actor.conversation_id AND target.agent_id=actor.agent_id))`;
 
 export const noteTurnSql = (owner: string, turn: string) =>
   `EXISTS (SELECT 1 FROM crew_turns nt WHERE nt.owner_id=${owner} AND nt.turn_id=${turn} AND nt.place='note')`;

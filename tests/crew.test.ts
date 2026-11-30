@@ -1344,6 +1344,12 @@ async function turnBindingCases(
     );
     if (kind === 'chat' && agentId)
       await pool.query('UPDATE crew_agents SET session_id=$2 WHERE id=$1', [agentId, id]);
+    if (kind === 'group')
+      await pool.query(
+        `INSERT INTO crew_groups(owner_id,name,session_id,members,lead_agent_id)
+         VALUES($1,$2,$3,$4::uuid[],$5)`,
+        [ownerId, `Synthetic group ${id.slice(0, 8)}`, id, [writer, jobHunter, inbox], writer],
+      );
     return id;
   };
   let executed = 0;
@@ -2166,16 +2172,17 @@ async function turnBindingCases(
     assert.equal(await parentOf(sent.turnId), null);
     assert.equal((await bindingOf(sent.turnId))?.agent_id, jobHunter);
     const own = await waitingIn();
-    const turnsBefore = await turnCount();
-    await assert.rejects(
-      thread.submitUserMessage('@Writer warm and short.', [], {
-        ...addressed(writer, own.group),
-        replyToMessageId: own.question,
-      }),
-      (error: Error) => error.message === groupBindingError,
-    );
-    assert.equal(await turnCount(), turnsBefore);
-    assert.equal((await statusOf(own.asking)).status, 'waiting');
+    const answered = await thread.submitUserMessage('@Writer warm and short.', [], {
+      ...addressed(writer, own.group),
+      replyToMessageId: own.question,
+    });
+    assert.equal(await parentOf(answered.turnId), own.asking);
+    assert.deepEqual(await bindingOf(answered.turnId), {
+      agent_id: writer,
+      place: 'group',
+      conversation_id: own.group,
+      origin_conversation_id: null,
+    });
   });
 
   await t.test('in a group another member’s newer turn leaves a question open', async () => {
@@ -2198,22 +2205,31 @@ async function turnBindingCases(
       });
       return { turnId, messageId: await seedMessage(threadId, turnId, 'assistant', text) };
     };
-    const refused = async (text: string, options: Record<string, unknown>) => {
-      const turnsBefore = await turnCount();
-      await assert.rejects(
-        thread.submitUserMessage(text, [], options),
-        (error: Error) => error.message === groupBindingError,
-        text,
-      );
-      assert.equal(await turnCount(), turnsBefore);
+    const continues = async (text: string, options: Record<string, unknown>, asked: string) => {
+      const sent = await thread.submitUserMessage(text, [], options);
+      const row = (
+        await pool.query('SELECT parent_turn_id,session_id FROM turns WHERE id=$1', [sent.turnId])
+      ).rows[0];
+      assert.deepEqual(row, { parent_turn_id: asked, session_id: group }, text);
+      assert.equal((await bindingOf(sent.turnId))?.agent_id, writer, text);
     };
     const question = await asks(writer, 'Which tone?');
-    await thread.submitUserMessage('@Job Hunter find two postings.', [], member(jobHunter));
+    const hunting = await thread.submitUserMessage(
+      '@Job Hunter find two postings.',
+      [],
+      member(jobHunter),
+    );
+    assert.equal(
+      (await pool.query('SELECT parent_turn_id FROM turns WHERE id=$1', [hunting.turnId])).rows[0]
+        .parent_turn_id,
+      null,
+    );
     assert.equal((await statusOf(question.turnId)).status, 'waiting');
-    await refused('@Writer warm and short.', {
-      ...member(writer),
-      replyToMessageId: question.messageId,
-    });
+    await continues(
+      '@Writer warm and short.',
+      { ...member(writer), replyToMessageId: question.messageId },
+      question.turnId,
+    );
     const choice = await asks(writer, 'Which day?');
     await pool.query('UPDATE messages SET answer_choices=$1 WHERE id=$2', [
       JSON.stringify({ options: [{ id: randomUUID(), label: 'Monday' }], multiple: false }),
@@ -2229,14 +2245,14 @@ async function turnBindingCases(
       ).rows[0].pending,
       true,
     );
-    await refused('Tuesday instead.', {
-      ...member(writer),
-      replyToMessageId: choice.messageId,
-      questionAnswer: { custom: true },
-    });
-    await asks(writer, 'Formal or casual?');
+    await continues(
+      'Tuesday instead.',
+      { ...member(writer), replyToMessageId: choice.messageId, questionAnswer: { custom: true } },
+      choice.turnId,
+    );
+    const formal = await asks(writer, 'Formal or casual?');
     await asks(jobHunter, 'Which city?');
-    await refused('@Writer casual.', member(writer));
+    await continues('@Writer casual.', member(writer), formal.turnId);
   });
 
   await t.test('in a group only the acting member’s words can authorize it', async () => {
@@ -2388,6 +2404,11 @@ async function turnBindingCases(
       seedTurn(threadId, { session: bound.conversation, status: 'queued', bound });
     const agentTurn = await queued(writerBound);
     const groupTurn = await queued({ agent: null, place: 'group', conversation: randomUUID() });
+    const memberGroupTurn = await queued({
+      agent: writer,
+      place: 'group',
+      conversation: await session(null, 'group'),
+    });
     const noteTurn = await queued({ agent: null, place: 'note', conversation: threadId });
     const primaryTurn = await queued({ agent: null, conversation: threadId });
     const agentApproval = await seedApproval(threadId, agentTurn, 'Agent');
@@ -2435,6 +2456,7 @@ async function turnBindingCases(
     });
     assert.equal((await statusOf(agentTurn)).status, 'cancelled');
     assert.equal((await statusOf(groupTurn)).status, 'cancelled');
+    assert.equal((await statusOf(memberGroupTurn)).status, 'cancelled');
     assert.equal((await statusOf(noteTurn)).status, 'cancelled');
     assert.equal(await approvalStatus(agentApproval), 'expired');
     assert.equal((await statusOf(primaryTurn)).status, 'queued');
@@ -2757,12 +2779,70 @@ async function turnBindingCases(
     assert.equal(left.error, unboundTurnError);
   });
 
+  await t.test('the worker opens no group turn its member or group cannot take', async () => {
+    const { groupMemberError, groupMemberRequiredError, archivedGroupError, missingGroupError } =
+      await import('../src/server/crew/admission.ts');
+    const threadId = (await thread.activeThread()).id;
+    const open = await session(null, 'group');
+    const closed = await session(null, 'group');
+    const former = await session(null, 'group');
+    await pool.query('UPDATE crew_groups SET archived_at=now() WHERE session_id=$1', [closed]);
+    await pool.query('UPDATE crew_groups SET members=$2::uuid[] WHERE session_id=$1', [
+      former,
+      [writer, inbox],
+    ]);
+    const groupName = async (sessionId: string) =>
+      (await pool.query('SELECT name FROM crew_groups WHERE session_id=$1', [sessionId])).rows[0]
+        .name as string;
+    const queued = (
+      prompt: string,
+      sessionId: string,
+      agent: string | null,
+      conversation = sessionId,
+    ) =>
+      seedTurn(threadId, {
+        session: sessionId,
+        status: 'queued',
+        prompt,
+        created: new Date(),
+        bound: { agent, place: 'group', conversation },
+      });
+    const cases: Array<[string, string]> = [
+      [await queued('Synthetic group turn with no member', open, null), groupMemberRequiredError],
+      [
+        await queued('Synthetic group turn of a former member', former, jobHunter),
+        groupMemberError('Job Hunter', await groupName(former)),
+      ],
+      [
+        await queued('Synthetic group turn in a closed group', closed, writer),
+        archivedGroupError(await groupName(closed)),
+      ],
+      [
+        await queued('Synthetic group turn outside its group', randomUUID(), writer, open),
+        missingGroupError,
+      ],
+    ];
+    const wake = await thread.submitUserMessage('Synthetic wake for group admission');
+    await ran('Synthetic wake for group admission', wake.turnId);
+    for (const [turnId, reason] of cases) {
+      const left = await until(
+        () => statusOf(turnId),
+        (row) => row.status !== 'queued' && row.status !== 'running',
+        reason,
+      );
+      assert.equal(left.status, 'failed', reason);
+      assert.equal(left.error, `${reason} This work was stopped. Nothing was sent or changed.`);
+      assert.deepEqual(reached(turnId), [], reason);
+    }
+  });
+
   await thread.stopThreadWorkers();
 
   await t.test('after activation a turn without a crew record never reaches Pi', async () => {
     const { createApplication } = await import('../src/server/composition.ts');
     const { fakeComputer, fakeWorkspace } = await import('./runtime-fixtures.ts');
     const { createIntegrationFixture } = await import('../scripts/e2e-fixtures.ts');
+    await pool.query('DELETE FROM crew_groups WHERE owner_id=$1', [ownerId]);
     await pool.query('DELETE FROM crew_agents WHERE owner_id=$1', [ownerId]);
     await pool.query('DELETE FROM crew_activation WHERE owner_id=$1', [ownerId]);
     const threadId = await fresh();
@@ -4799,6 +4879,8 @@ async function agentChatCases(
 
   await t.test('groups are made of active agents and follow them through archive', async (g) => {
     const { groupBindingError } = await import('../src/server/crew/bindings.ts');
+    const { groupMemberError, groupMemberRequiredError } =
+      await import('../src/server/crew/admission.ts');
     const { staleGroupError } = await import('../src/server/crew/groups.ts');
     const call = async (
       method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE',
@@ -5379,16 +5461,25 @@ async function agentChatCases(
       );
       const messagesBefore = (await pool.query('SELECT count(*)::int AS n FROM messages')).rows[0]
         .n;
-      await assert.rejects(
-        thread.submitUserMessage('Synthetic warm and short.', [], {
-          sessionId: room.sessionId,
-          conversationId: room.sessionId,
-          binding: { agentId: two, place: 'group', conversationId: room.sessionId },
-          replyToMessageId: question,
-        }),
-        (error: Error) => error.message === groupBindingError,
-        'an answer to a member’s question',
-      );
+      const outsider = await create({ name: 'Binding Outsider' });
+      for (const [label, agentId, error] of [
+        [
+          'an agent outside the group',
+          outsider,
+          groupMemberError('Binding Outsider', 'Binding Room'),
+        ],
+        ['no member', null, groupMemberRequiredError],
+      ] as const)
+        await assert.rejects(
+          thread.submitUserMessage('Synthetic warm and short.', [], {
+            sessionId: room.sessionId,
+            conversationId: room.sessionId,
+            binding: { agentId, place: 'group', conversationId: room.sessionId },
+            replyToMessageId: question,
+          }),
+          (thrown: Error) => thrown.message === error,
+          label,
+        );
       assert.equal(
         (await pool.query('SELECT count(*)::int AS n FROM turns')).rows[0].n,
         turnsBefore,
@@ -5398,6 +5489,18 @@ async function agentChatCases(
         messagesBefore,
       );
       assert.equal((await statusOf(parent.id)).status, 'waiting');
+      const answered = await thread.submitUserMessage('Synthetic warm and short.', [], {
+        sessionId: room.sessionId,
+        conversationId: room.sessionId,
+        binding: { agentId: two, place: 'group', conversationId: room.sessionId },
+        replyToMessageId: question,
+      });
+      assert.equal(
+        (await pool.query('SELECT parent_turn_id FROM turns WHERE id=$1', [answered.turnId]))
+          .rows[0].parent_turn_id,
+        parent.id,
+      );
+      await finished(answered.turnId);
       assert.equal((await call('POST', `/api/crew/groups/${room.id}/archive`)).statusCode, 200);
     });
   });
@@ -5736,7 +5839,15 @@ async function agentChatCases(
   await t.test('the wired trust check refuses an approval in a group turn', async () => {
     const { approvalPlaceError } = await import('../src/server/crew/guard.ts');
     const threadId = (await thread.activeThread()).id;
-    const session = randomUUID();
+    const room = await request('POST', '/api/crew/groups', {
+      name: 'Wired Trust Room',
+      members: [writer, await create({ name: 'Wired Partner' })],
+    });
+    assert.equal(room.statusCode, 201, room.body);
+    const { id: roomId, sessionId: session } = room.json().group as {
+      id: string;
+      sessionId: string;
+    };
     const queued = randomUUID();
     await pool.query(
       `INSERT INTO turns(id,owner_id,thread_id,session_id,source,prompt,status,channel)
@@ -5767,6 +5878,7 @@ async function agentChatCases(
         .rows[0].n,
       0,
     );
+    assert.equal((await request('POST', `/api/crew/groups/${roomId}/archive`)).statusCode, 200);
   });
 
   await t.test('the wired wake-check evaluator reads nothing once the scope narrows', async () => {
@@ -8856,11 +8968,12 @@ async function noteCases(
   const { createModelService } = await import('../src/server/models.ts');
   const { createPiModelBackend } = await import('../src/providers/pi/models.ts');
   const { createTrust } = await import('../src/server/trust.ts');
-  const { noteTurnError, noteReplyError } = await import('../src/server/crew/guard.ts');
+  const { noteTurnError, noteReplyError, approvalPlaceError, groupPlaceError, groupTurnError } =
+    await import('../src/server/crew/guard.ts');
   const { unknownReceiverError, selfNoteError } = await import('../src/server/crew/notes.ts');
   const { ModelRequestError, appConfirmation } = await import('../src/ports/agent.ts');
   const { noteLimitError, primaryNoteSender } = await import('../src/shared/crew/notes.ts');
-  const { noteModeLine } = await import('../src/runtime/crew/index.ts');
+  const { noteModeLine, groupModeLine } = await import('../src/runtime/crew/index.ts');
   const { lockKey } = await import('../src/server/locks.ts');
   const thread = await import('../src/server/thread.ts');
   const { ownerId, port } = await import('../src/server/config.ts');
@@ -8911,6 +9024,8 @@ async function noteCases(
       };
     },
   };
+  const clearedBrowsers: string[] = [];
+  let clearHold: ((id: string) => Promise<void>) | undefined;
   const reviews: Array<Record<string, unknown>> = [];
   let confirmations = 0;
   let repeats = 0;
@@ -9012,6 +9127,10 @@ async function noteCases(
         dispose() {},
       },
       computer: fakeComputer({
+        clear: async (id) => {
+          clearedBrowsers.push(id);
+          await clearHold?.(id);
+        },
         act: async () => {
           computerCalls.push('act');
           return { text: 'Fixture page', url: 'https://example.com' };
@@ -10538,6 +10657,1373 @@ async function noteCases(
         assert.equal((await statusOf(queued.id)).status, 'cancelled');
         assert.equal((await finished(runningNote.id)).status, 'cancelled');
         assert.ok(!opened.some((entry) => entry.turnId === queued.id));
+      },
+    );
+    const inboxAgent = await create({ name: 'Inbox', role: 'Sorts mail' });
+    const proofreader = await create({ name: 'Proofreader', role: 'Checks spelling' });
+    const madeGroup = await request('POST', '/api/crew/groups', {
+      name: 'Applications',
+      members: [jobHunter, writer, proofreader],
+      lead: jobHunter,
+    });
+    assert.equal(madeGroup.statusCode, 201, madeGroup.body);
+    const group = madeGroup.json().group as { id: string; sessionId: string };
+    const room = group.sessionId;
+    const foreignGroup = (
+      await pool.query(
+        `INSERT INTO crew_groups(owner_id,name,session_id,members,lead_agent_id)
+         VALUES('crew-other-owner','Theirs',$1,$2::uuid[],$3) RETURNING id`,
+        [randomUUID(), [jobHunter, writer], jobHunter],
+      )
+    ).rows[0].id as string;
+    const say = (text: string, extra: Record<string, unknown> = {}) =>
+      send(text, undefined, { groupId: group.id, ...extra });
+    const said = async (text: string, extra: Record<string, unknown> = {}) => {
+      const sent = await say(text, extra);
+      assert.equal(sent.statusCode, 200, sent.body);
+      return sent.json() as { turnId: string; messageId: string };
+    };
+    const inGroup = (agentId: string) => ({
+      agent_id: agentId,
+      place: 'group',
+      conversation_id: room,
+      origin_conversation_id: null,
+    });
+    const boundTo = async (turnId: string) =>
+      (
+        await pool.query(
+          'SELECT agent_id,place,conversation_id,origin_conversation_id FROM crew_turns WHERE owner_id=$1 AND turn_id=$2',
+          [ownerId, turnId],
+        )
+      ).rows[0];
+    const turnOf = async (turnId: string) =>
+      (await pool.query('SELECT parent_turn_id,session_id,status FROM turns WHERE id=$1', [turnId]))
+        .rows[0] as { parent_turn_id: string | null; session_id: string; status: string };
+    const settledTurn = (turnId: string) =>
+      until(
+        () => statusOf(turnId),
+        (row) => !['queued', 'running'].includes(row.status),
+        turnId,
+      );
+    const heldTurns = new Set<string>();
+    const holdIn = async (name: string, marker: string) => {
+      behaviours.set(marker, held);
+      const sent = await said(`@${name} ${marker}`);
+      heldTurns.add(sent.turnId);
+      await running(sent.turnId);
+      return sent;
+    };
+    const groupTest = (name: string, run: () => Promise<void>) =>
+      t.test(name, async () => {
+        try {
+          await run();
+        } finally {
+          for (const id of heldTurns) gate(id).release();
+          heldTurns.clear();
+          await pool.query(
+            `UPDATE turns SET status='cancelled',finished_at=now()
+             WHERE owner_id=$1 AND session_id=$2 AND status IN ('queued','waiting')`,
+            [ownerId, room],
+          );
+          await until(
+            async () =>
+              (
+                await pool.query(
+                  `SELECT count(*)::int AS n FROM turns WHERE owner_id=$1 AND session_id=$2 AND status='running'`,
+                  [ownerId, room],
+                )
+              ).rows[0].n as number,
+            (count) => count === 0,
+            'the group to settle',
+          );
+        }
+      });
+    const releaseHeld = async (turnId: string) => {
+      gate(turnId).release();
+      return finished(turnId);
+    };
+    const lastReply = async (turnId: string) =>
+      (
+        await pool.query(
+          "SELECT id FROM messages WHERE turn_id=$1 AND role='assistant' ORDER BY created_at DESC,id DESC LIMIT 1",
+          [turnId],
+        )
+      ).rows[0]?.id as string;
+    const childrenOf = async (turnId: string) =>
+      (await pool.query('SELECT id FROM turns WHERE parent_turn_id=$1', [turnId])).rows.map(
+        (row) => row.id as string,
+      );
+    const groupMembers = async (members: string[]) => {
+      const { revision } = (
+        await pool.query('SELECT revision FROM crew_groups WHERE id=$1', [group.id])
+      ).rows[0];
+      const changed = await request('PATCH', `/api/crew/groups/${group.id}`, {
+        members,
+        revision,
+      });
+      assert.equal(changed.statusCode, 200, changed.body);
+    };
+    const ownerTurns = async () =>
+      (await pool.query('SELECT count(*)::int AS n FROM turns WHERE owner_id=$1', [ownerId]))
+        .rows[0].n as number;
+    let tighten!: { turnId: string; messageId: string };
+    let proofTurn!: string;
+
+    await groupTest('a group message is answered by the member it mentions, in order', async () => {
+      const hold = await holdIn('Proofreader', 'Grp order hold');
+      proofTurn = hold.turnId;
+      tighten = await said('@Writer tighten the second paragraph');
+      const leiden = await said('@Job Hunter is the Leiden post still open?');
+      assert.deepEqual(await boundTo(hold.turnId), inGroup(proofreader));
+      assert.deepEqual(await boundTo(tighten.turnId), inGroup(writer));
+      assert.deepEqual(await boundTo(leiden.turnId), inGroup(jobHunter));
+      for (const sent of [tighten, leiden])
+        assert.equal((await turnOf(sent.turnId)).session_id, room);
+      await releaseHeld(hold.turnId);
+      await finished(tighten.turnId);
+      await finished(leiden.turnId);
+      const runs = opened.filter((entry) => [tighten.turnId, leiden.turnId].includes(entry.turnId));
+      assert.deepEqual(
+        runs.map((entry) => entry.turnId),
+        [tighten.turnId, leiden.turnId],
+      );
+      assert.ok(runs[0]!.system.includes('{"name":"Writer","role":"Drafts letters","persona"'));
+      assert.ok(
+        runs[1]!.system.includes('{"name":"Job Hunter","role":"Finds job posts","persona"'),
+      );
+      for (const entry of runs) {
+        assert.equal(entry.place, 'group');
+        assert.ok(entry.system.includes(groupModeLine));
+        assert.ok(entry.system.includes('"name":"Applications","lead":"Job Hunter"'));
+      }
+      const owners = (
+        await pool.query('SELECT id,turn_id FROM messages WHERE id=ANY($1::uuid[])', [
+          [tighten.messageId, leiden.messageId],
+        ])
+      ).rows;
+      assert.deepEqual(Object.fromEntries(owners.map((row) => [row.id, row.turn_id])), {
+        [tighten.messageId]: tighten.turnId,
+        [leiden.messageId]: leiden.turnId,
+      });
+      for (const [text, agentId] of [
+        ["Grp what's next?", jobHunter],
+        ['@Inbox Grp sort the landlord mail', jobHunter],
+        ['@writer Grp lower case', writer],
+        ['@Writer and @Job Hunter, Grp check the second paragraph', writer],
+      ] as const) {
+        const sent = await said(text);
+        assert.deepEqual(await boundTo(sent.turnId), inGroup(agentId), text);
+        await finished(sent.turnId);
+      }
+    });
+
+    await groupTest(
+      'words to one member never authorize another, and a group turn makes no card',
+      async () => {
+        const draft = await said('@Writer Grp draft the landlord reply');
+        await finished(draft.turnId);
+        const yes = await said('@Writer yes, send it', {
+          replyToMessageId: await lastReply(draft.turnId),
+        });
+        assert.deepEqual(await boundTo(yes.turnId), inGroup(writer));
+        await finished(yes.turnId);
+        let refused: { error?: string } | undefined;
+        behaviours.set('Grp landlord send', async (entry) => {
+          if (entry.place === 'group')
+            refused = (await outcome(() =>
+              contexts.get(entry.turnId)!.integration('GMAIL_SEND_EMAIL', email),
+            )) as { error?: string };
+        });
+        const before = await counts();
+        const shown = { reviews: reviews.length, confirmations, service: serviceCalls.length };
+        const asked = '@Job Hunter Grp landlord send the synthetic reply';
+        const sending = await said(asked);
+        await finished(sending.turnId);
+        assert.equal(refused?.error, approvalPlaceError('Job Hunter'));
+        assert.ok(reviews.length > shown.reviews);
+        const words = reviews.at(-1)!.userMessages as Array<{
+          text: string;
+          canAuthorize?: boolean;
+          replyTo?: unknown;
+        }>;
+        const toWriter = words.find((message) => message.text === '@Writer yes, send it');
+        assert.ok(toWriter);
+        assert.equal(toWriter.canAuthorize, false);
+        assert.equal(toWriter.replyTo, undefined);
+        const own = words.find((message) => message.text === asked);
+        assert.ok(own);
+        assert.notEqual(own.canAuthorize, false);
+        assert.equal((await counts()).approvals, before.approvals);
+        assert.equal(confirmations, shown.confirmations);
+        assert.equal(serviceCalls.length, shown.service);
+
+        const [root, current, asking, reply, question] = Array.from({ length: 5 }, () =>
+          randomUUID(),
+        );
+        await pool.query(
+          `INSERT INTO turns(id,owner_id,thread_id,session_id,source,message_id,prompt,channel,status,waiting_reason)
+           VALUES($1,$2,$3,$4,'user',$5,'Email the landlord the group reply.','web','waiting','question')`,
+          [root, ownerId, threadId, room, asking],
+        );
+        await pool.query(
+          `INSERT INTO turns(id,owner_id,thread_id,session_id,source,message_id,parent_turn_id,prompt,channel,status,lease_expires_at,started_at)
+           VALUES($1,$2,$3,$4,'user',$5,$6,'Send it again, please.','web','running',now()+interval '1 hour',now())`,
+          [current, ownerId, threadId, room, reply, root],
+        );
+        await pool.query(
+          `INSERT INTO crew_turns(turn_id,owner_id,agent_id,place,conversation_id)
+           VALUES($1,$3,$4,'group',$5),($2,$3,$4,'group',$5)`,
+          [root, current, ownerId, jobHunter, room],
+        );
+        await pool.query(
+          `INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id,created_at) VALUES
+           ($1,$2,'user','Email the landlord the group reply.',$3,$4,clock_timestamp()),
+           ($5,$2,'assistant','Sent. Should I send it again?',$3,$4,clock_timestamp()+interval '1 millisecond')`,
+          [asking, ownerId, threadId, root, question],
+        );
+        await pool.query(
+          `INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id,reply_to_message_id,created_at)
+           VALUES($1,$2,'user','Send it again, please.',$3,$4,$5,clock_timestamp()+interval '2 milliseconds')`,
+          [reply, ownerId, threadId, current, question],
+        );
+        await pool.query(
+          `INSERT INTO approvals(id,owner_id,thread_id,turn_id,action,args,status,source_message_id,result)
+           VALUES($1,$2,$3,$4,'GMAIL_SEND_EMAIL',$5,'completed',$6,'{"sent":true}')`,
+          [randomUUID(), ownerId, threadId, root, JSON.stringify(email), asking],
+        );
+        try {
+          const repeatsBefore = repeats;
+          const again = await outcome(() =>
+            application.approvals.request(
+              { threadId, turnId: current },
+              'GMAIL_SEND_EMAIL',
+              email,
+              { allowed: true },
+            ),
+          );
+          assert.equal((again as { error?: string }).error, approvalPlaceError('Job Hunter'));
+          assert.equal(repeats, repeatsBefore + 1);
+          assert.deepEqual(
+            (
+              await pool.query(
+                `SELECT (SELECT count(*)::int FROM approvals WHERE turn_id=$1) AS approvals,
+                   (SELECT count(*)::int FROM messages WHERE turn_id=$1) AS messages`,
+                [current],
+              )
+            ).rows[0],
+            { approvals: 0, messages: 1 },
+          );
+          assert.equal(confirmations, shown.confirmations);
+        } finally {
+          await pool.query(
+            "UPDATE turns SET status='cancelled',lease_expires_at=NULL,finished_at=now() WHERE id=ANY($1::uuid[])",
+            [[root, current]],
+          );
+        }
+        assert.equal(serviceCalls.length, shown.service);
+      },
+    );
+
+    await groupTest('a group turn reaches no task, sign-in, payment or desktop tool', async () => {
+      const hold = await holdIn('Job Hunter', 'Grp dispatcher hold');
+      const entry = await running(hold.turnId);
+      const context = contexts.get(hold.turnId)!;
+      const before = await counts();
+      const calls = { service: serviceCalls.length, computer: computerCalls.length };
+      const tried: Array<[string, string | undefined, string]> = [];
+      const attempt = async (label: string, expected: string, run: () => Promise<unknown>) => {
+        tried.push([label, ((await outcome(run)) as { error?: string }).error, expected]);
+      };
+      for (const input of [
+        { action: 'list' },
+        { action: 'start', title: 'Synthetic group task', doneWhen: 'Done.' },
+        { action: 'update', id: randomUUID(), now: 'Synthetic step' },
+        { action: 'reply', ids: [randomUUID()] },
+        { action: 'stop', id: randomUUID() },
+      ])
+        await attempt(`task ${input.action}`, groupPlaceError('Job Hunter', 'tasks'), () =>
+          context.task!(input),
+        );
+      await attempt('sign-in', approvalPlaceError('Job Hunter'), () =>
+        context.requestCredential({ origin: 'https://example.com' }),
+      );
+      await attempt('payment', approvalPlaceError('Job Hunter'), () =>
+        context.requestPayment!({ merchant: 'Synthetic shop', amount: 5, currency: 'EUR' }),
+      );
+      const desktop = groupPlaceError('Job Hunter', 'the computer or local files');
+      await attempt('computer', desktop, () => context.integration('COMPUTER_SCREENSHOT', {}));
+      await attempt('local files', desktop, () =>
+        context.integration('LOCAL_FILES_LIST', { path: '.' }),
+      );
+      for (const [label, error, expected] of tried) assert.equal(error, expected, label);
+      const names = entry.tools.map((item) => item.name);
+      for (const name of ['task', 'sign_in', 'pay', 'computer', 'files'])
+        assert.ok(!names.includes(name), name);
+      assert.ok(names.includes('crew'));
+      assert.deepEqual(await counts(), before);
+      assert.deepEqual({ service: serviceCalls.length, computer: computerCalls.length }, calls);
+      await releaseHeld(hold.turnId);
+    });
+
+    await groupTest('a note from a group turn starts its own capped exchange', async () => {
+      const results: Record<string, Result> = {};
+      const hop = (name: string, to: string, next: string) =>
+        behaviours.set(`Grp hop ${name}`, async (entry) => {
+          if (entry.place === 'note')
+            results[next] = await tool(entry, 'crew', note(to, `Grp hop ${next}`));
+        });
+      behaviours.set('Grp hop one', async (entry) => {
+        if (entry.place === 'group')
+          results.one = await tool(
+            entry,
+            'crew',
+            note('Writer', 'Grp hop one: which paragraph should change?'),
+          );
+        if (entry.place === 'note')
+          results.two = await tool(entry, 'crew', note('Job Hunter', 'Grp hop two'));
+      });
+      hop('two', 'Writer', 'three');
+      hop('three', 'Job Hunter', 'four');
+      hop('four', 'Writer', 'five');
+      const asked = await said('@Job Hunter ask Writer which paragraph to change, Grp hop one');
+      await finished(asked.turnId);
+      await until(async () => results.five, Boolean, 'the fifth note attempt');
+      const chain = await noteTurns('Grp hop');
+      for (const row of chain) await finished(row.id);
+      for (const name of ['one', 'two', 'three', 'four'])
+        assert.ok(!results[name]?.error, `${name}: ${JSON.stringify(results[name])}`);
+      assert.deepEqual(
+        chain.map((row) => [row.seq, row.agent_id]),
+        [
+          [1, writer],
+          [2, jobHunter],
+          [3, writer],
+          [4, jobHunter],
+        ],
+      );
+      assert.equal(new Set(chain.map((row) => row.chain_id)).size, 1);
+      const first = chain[0]!;
+      assert.equal(first.place, 'note');
+      assert.equal(first.parent_turn_id, null);
+      assert.equal(first.session_id, first.id);
+      assert.equal(first.conversation_id, await sessionOf(writer));
+      assert.equal(
+        (
+          await pool.query(
+            'SELECT count(*)::int AS n FROM crew_turns WHERE chain_id=$1 AND NOT turn_id=ANY($2::uuid[])',
+            [first.chain_id, chain.map((row) => row.id)],
+          )
+        ).rows[0].n,
+        0,
+      );
+      assert.equal(results.five?.error, noteLimitError);
+      assert.equal((await noteTurns('Grp hop five')).length, 0);
+      assert.deepEqual(
+        opened
+          .find((entry) => entry.turnId === first.id)!
+          .tools.map((item) => item.name)
+          .sort(),
+        ['crew', 'send_message'],
+      );
+      assert.ok((await read(writer)).some((message) => message.turnId === first.id));
+      assert.ok(!(await read()).some((message) => message.turnId === first.id));
+    });
+
+    await groupTest(
+      'a member’s question stays open for that member and its card answers only it',
+      async () => {
+        behaviours.set('Grp tone question', async (entry) => {
+          if (entry.place === 'group')
+            await tool(entry, 'ask_user', { question: 'Synthetic question: which tone?' });
+        });
+        const asked = await said('@Writer Grp tone question');
+        assert.equal((await settledTurn(asked.turnId)).status, 'waiting');
+        const approval = randomUUID();
+        await pool.query(
+          `INSERT INTO approvals(id,owner_id,thread_id,turn_id,action,args,status,title)
+           VALUES($1,$2,$3,$4,'GMAIL_SEND_EMAIL','{}','pending','Synthetic group approval')`,
+          [approval, ownerId, threadId, asked.turnId],
+        );
+        const approvalOf = async () =>
+          (await pool.query('SELECT status FROM approvals WHERE id=$1', [approval])).rows[0]
+            .status as string;
+        const hunting = await said('@Job Hunter Grp find two postings');
+        assert.equal((await turnOf(hunting.turnId)).parent_turn_id, null);
+        assert.deepEqual(await boundTo(hunting.turnId), inGroup(jobHunter));
+        await finished(hunting.turnId);
+        assert.equal((await turnOf(asked.turnId)).status, 'waiting');
+        assert.equal(await approvalOf(), 'pending');
+        const answer = await said('@Writer warm and short');
+        const answered = await turnOf(answer.turnId);
+        assert.equal(answered.parent_turn_id, asked.turnId);
+        assert.equal(answered.session_id, room);
+        assert.deepEqual(await boundTo(answer.turnId), inGroup(writer));
+        await finished(answer.turnId);
+        await pool.query("UPDATE approvals SET status='expired' WHERE id=$1 AND status='pending'", [
+          approval,
+        ]);
+
+        behaviours.set('Grp day question', async (entry) => {
+          if (entry.place === 'group')
+            await tool(entry, 'ask_user', {
+              question: 'Synthetic question: which day?',
+              choices: [{ label: 'Monday' }, { label: 'Tuesday' }],
+            });
+        });
+        const cardOf = async (turnId: string) =>
+          (
+            await pool.query(
+              "SELECT id,options FROM card_interactions WHERE turn_id=$1 AND status='open'",
+              [turnId],
+            )
+          ).rows[0] as { id: string; options: Array<{ id: string }> };
+        const hunterTurns = async () =>
+          (
+            await pool.query('SELECT count(*)::int AS n FROM crew_turns WHERE agent_id=$1', [
+              jobHunter,
+            ])
+          ).rows[0].n as number;
+        const day = await said('@Writer Grp day question');
+        assert.equal((await settledTurn(day.turnId)).status, 'waiting');
+        const card = await cardOf(day.turnId);
+        assert.ok(card, 'the choice card');
+        const huntersBefore = await hunterTurns();
+        const picked = await request('POST', `/api/interactions/${card.id}/select`, {
+          optionIds: [card.options[0]!.id],
+          groupId: group.id,
+        });
+        assert.equal(picked.statusCode, 200, picked.body);
+        const resumed = await childrenOf(day.turnId);
+        assert.equal(resumed.length, 1);
+        assert.deepEqual(await boundTo(resumed[0]!), inGroup(writer));
+        await finished(resumed[0]!);
+        assert.equal(await hunterTurns(), huntersBefore);
+
+        const again = await said('@Writer Grp day question');
+        assert.equal((await settledTurn(again.turnId)).status, 'waiting');
+        const second = await cardOf(again.turnId);
+        await groupMembers([jobHunter, proofreader, inboxAgent]);
+        const refusedPick = await request('POST', `/api/interactions/${second.id}/select`, {
+          optionIds: [second.options[0]!.id],
+          groupId: group.id,
+        });
+        assert.ok(refusedPick.statusCode >= 400, refusedPick.body);
+        assert.deepEqual(await childrenOf(again.turnId), []);
+        await groupMembers([jobHunter, proofreader, inboxAgent, writer]);
+      },
+    );
+
+    await groupTest('a yes or a code typed in the group reaches no other chat', async () => {
+      const inboxChat = await chatOf(inboxAgent);
+      const [waiting, card, approval, paying, payment] = Array.from({ length: 5 }, () =>
+        randomUUID(),
+      );
+      await pool.query(
+        `INSERT INTO turns(id,owner_id,thread_id,session_id,source,prompt,status,waiting_reason,channel,started_at)
+         VALUES($1,$2,$3,$4,'user','Synthetic inbox send','waiting','approval','web',now()),
+               ($5,$2,$3,$6,'user','Synthetic checkout','waiting','credentials','web',now())`,
+        [waiting, ownerId, threadId, inboxChat, paying, await sessionOf(writer)],
+      );
+      await pool.query(
+        `INSERT INTO crew_turns(turn_id,owner_id,agent_id,place,conversation_id)
+         VALUES($1,$2,$3,'chat',$4),($5,$2,$6,'chat',$7)`,
+        [waiting, ownerId, inboxAgent, inboxChat, paying, writer, await sessionOf(writer)],
+      );
+      await pool.query(
+        `INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id)
+         VALUES($1,$2,'assistant','Can I send the synthetic email?',$3,$4)`,
+        [card, ownerId, threadId, waiting],
+      );
+      await pool.query(
+        `INSERT INTO approvals(id,owner_id,thread_id,turn_id,action,args,status,confirmation_message_id,title)
+         VALUES($1,$2,$3,$4,'GMAIL_SEND_EMAIL',$5,'pending',$6,'Synthetic inbox send')`,
+        [approval, ownerId, threadId, waiting, JSON.stringify(email), card],
+      );
+      await pool.query(
+        `INSERT INTO vault_payments(id,owner_id,thread_id,turn_id,origin,amount_minor,currency,card_id,fields,document,destinations)
+         VALUES($1,$2,$3,$4,'https://shop.example',1200,'EUR','synthetic-card','{}','','[]')`,
+        [payment, ownerId, threadId, paying],
+      );
+      try {
+        const yes = await said('yes');
+        assert.deepEqual(await boundTo(yes.turnId), inGroup(jobHunter));
+        await finished(yes.turnId);
+        assert.deepEqual(
+          (
+            await pool.query('SELECT status,execution_turn_id FROM approvals WHERE id=$1', [
+              approval,
+            ])
+          ).rows[0],
+          { status: 'pending', execution_turn_id: null },
+        );
+        assert.deepEqual(await childrenOf(waiting), []);
+        const typed = await say('123');
+        assert.ok([200, 409].includes(typed.statusCode), typed.body);
+        if (typed.statusCode === 200) await finished(typed.json().turnId);
+        assert.equal(
+          (
+            await pool.query(
+              'SELECT count(*)::int AS n FROM chat_verification_submissions WHERE request_id=$1',
+              [payment],
+            )
+          ).rows[0].n,
+          0,
+        );
+        assert.equal(
+          (await pool.query('SELECT status FROM vault_payments WHERE id=$1', [payment])).rows[0]
+            .status,
+          'pending',
+        );
+      } finally {
+        await pool.query("UPDATE approvals SET status='expired' WHERE id=$1", [approval]);
+        await pool.query("UPDATE vault_payments SET status='cancelled' WHERE id=$1", [payment]);
+        await pool.query(
+          "UPDATE turns SET status='cancelled',finished_at=now() WHERE id=ANY($1::uuid[])",
+          [[waiting, paying]],
+        );
+      }
+    });
+
+    await groupTest('a group answer streams and reads only in the group', async () => {
+      const address = application.app.server.address() as { port: number };
+      const origin = `http://127.0.0.1:${address.port}`;
+      const controller = new AbortController();
+      const clients = [[], []] as Array<Array<Record<string, any>>>;
+      const reads = clients.map(async (wire) => {
+        const response = await new Promise<IncomingMessage>((resolve, reject) => {
+          get(`${origin}/api/events`, { headers, signal: controller.signal }, resolve).on(
+            'error',
+            reject,
+          );
+        });
+        assert.equal(response.statusCode, 200);
+        const decoder = new TextDecoder();
+        let pending = '';
+        try {
+          for await (const chunk of response) {
+            pending += decoder.decode(chunk, { stream: true });
+            let boundary;
+            while ((boundary = pending.indexOf('\n\n')) >= 0) {
+              const frame = pending.slice(0, boundary);
+              pending = pending.slice(boundary + 2);
+              if (frame.startsWith('data: ')) wire.push(JSON.parse(frame.slice(6)));
+            }
+          }
+        } catch (error) {
+          if (!controller.signal.aborted) throw error;
+        }
+      });
+      let streamed!: { turnId: string };
+      try {
+        await until(
+          async () => clients.every((wire) => wire.some((event) => event.type === 'refresh')),
+          Boolean,
+          'both event subscribers',
+        );
+        behaviours.set('Grp stream', async (_entry, emit) => {
+          for (const part of ['Streaming ', 'group ', 'text.']) {
+            emit({ type: 'message_start' });
+            emit({ type: 'text_delta', text: part });
+            await delay(50);
+          }
+          emit({ type: 'message_end', status: 'succeeded' });
+          return 'Grp streamed group answer.';
+        });
+        streamed = await said('@Writer Grp stream');
+        await finished(streamed.turnId);
+        await delay(100);
+        for (const wire of clients) {
+          const deltas = wire.filter(
+            (event) => event.type === 'delta' && event.turnId === streamed.turnId,
+          );
+          assert.ok(deltas.length > 0, 'the group answer streamed to every subscriber');
+          for (const event of deltas) assert.deepEqual(event.conversations, [room]);
+          const items = wire
+            .filter((event) => event.type === 'activity')
+            .flatMap((event) => event.items as Array<Record<string, any>>)
+            .filter((item) => item.turnId === streamed.turnId);
+          assert.ok(items.length > 0, 'activity reached every subscriber');
+          for (const item of items) assert.deepEqual(item.conversations, [room]);
+        }
+      } finally {
+        controller.abort();
+        await Promise.allSettled(reads);
+      }
+      assert.ok(!(await read(writer)).some((message) => message.turnId === streamed.turnId));
+      const groupRead = (await request('GET', `/api/messages?groupId=${group.id}`)).json()
+        .messages as Shown[];
+      assert.ok(groupRead.some((message) => message.text === 'Grp streamed group answer.'));
+      const shownIn = (
+        await pool.query(
+          `SELECT DISTINCT COALESCE(ct.conversation_id,m.thread_id) AS conversation FROM messages m
+           LEFT JOIN crew_turns ct ON ct.owner_id=m.owner_id AND ct.turn_id=m.turn_id
+           WHERE m.id=ANY($1::uuid[])`,
+          [groupRead.map((message) => message.id)],
+        )
+      ).rows.map((row) => row.conversation);
+      assert.deepEqual(shownIn, [room]);
+      assert.equal(
+        (await request('GET', `/api/state?groupId=${group.id}`)).json().conversationId,
+        room,
+      );
+      for (const url of [
+        `/api/messages?groupId=${foreignGroup}`,
+        `/api/state?groupId=${randomUUID()}`,
+        `/api/messages/search?q=Grp&groupId=not-a-group`,
+        `/api/messages?groupId=${group.id}&agentId=${writer}`,
+      ])
+        assert.equal(
+          (await request('GET', url)).statusCode,
+          url.includes('agentId') ? 400 : 404,
+          url,
+        );
+    });
+
+    await groupTest('a reaction in the group is saved and wakes nobody', async () => {
+      const target = await lastReply(tighten.turnId);
+      const before = await ownerTurns();
+      const reacted = await request('POST', `/api/messages/${target}/reaction`, {
+        reaction: '👍',
+        groupId: group.id,
+      });
+      assert.equal(reacted.statusCode, 200, reacted.body);
+      assert.notEqual(
+        (await pool.query('SELECT reaction FROM messages WHERE id=$1', [target])).rows[0].reaction,
+        null,
+      );
+      await delay(200);
+      assert.equal(await ownerTurns(), before);
+      const outside = (
+        await pool.query(
+          `SELECT m.id FROM messages m JOIN crew_turns ct ON ct.owner_id=m.owner_id AND ct.turn_id=m.turn_id
+           WHERE ct.conversation_id=$1 AND m.role='assistant' AND m.hidden_at IS NULL LIMIT 1`,
+          [await sessionOf(writer)],
+        )
+      ).rows[0].id as string;
+      const foreign = await request('POST', `/api/messages/${outside}/reaction`, {
+        reaction: '👍',
+        groupId: group.id,
+      });
+      assert.equal(foreign.statusCode, 404, foreign.body);
+      assert.equal(
+        (await pool.query('SELECT reaction FROM messages WHERE id=$1', [outside])).rows[0].reaction,
+        null,
+      );
+    });
+
+    await groupTest('the group shows unread replies and its members’ work and cost', async () => {
+      const crew = async () => (await request('GET', '/api/crew')).json();
+      assert.ok((await crew()).groupStatus[group.id].unread > 0);
+      const latest = (
+        await pool.query(
+          `SELECT m.id FROM messages m JOIN crew_turns ct ON ct.owner_id=m.owner_id AND ct.turn_id=m.turn_id
+           WHERE ct.conversation_id=$1 AND ct.place='group' AND m.role='assistant' AND m.hidden_at IS NULL
+           ORDER BY m.created_at DESC,m.id DESC LIMIT 1`,
+          [room],
+        )
+      ).rows[0].id as string;
+      const seen = (targetId: string) =>
+        request('POST', '/api/crew/seen', { targetId, conversationId: room, messageId: latest });
+      assert.equal((await seen(foreignGroup)).statusCode, 404);
+      assert.ok((await crew()).groupStatus[group.id].unread > 0);
+      const cleared = await seen(group.id);
+      assert.equal(cleared.statusCode, 200, cleared.body);
+      assert.equal((await crew()).groupStatus[group.id].unread, 0);
+      const hold = await holdIn('Writer', 'Grp working hold');
+      const status = (await crew()).status[writer] as { attention: string; spentUsd: number };
+      assert.equal(status.attention, 'working');
+      await pool.query(
+        `INSERT INTO model_usage(id,owner_id,turn_id,cost_usd,created_at,details)
+         VALUES($1,$2,$3,0.5,now(),'{}')`,
+        [randomUUID(), ownerId, hold.turnId],
+      );
+      assert.ok(Math.abs((await crew()).status[writer].spentUsd - status.spentUsd - 0.5) < 1e-9);
+      await releaseHeld(hold.turnId);
+      assert.ok((await crew()).groupStatus[group.id].unread > 0);
+    });
+
+    await groupTest('Stop on a member ends its group work and the others keep going', async () => {
+      const hold = await holdIn('Job Hunter', 'Grp stop hold');
+      const queued = await said('@Writer Grp stopped writer');
+      assert.equal((await statusOf(queued.turnId)).status, 'queued');
+      const clearedBefore = clearedBrowsers.length;
+      const stopped = await request('POST', `/api/crew/agents/${writer}/stop`);
+      assert.equal(stopped.statusCode, 200, stopped.body);
+      assert.equal((await statusOf(queued.turnId)).status, 'cancelled');
+      assert.equal((await statusOf(hold.turnId)).status, 'running');
+      assert.ok(!clearedBrowsers.slice(clearedBefore).includes(room), 'the group browser stays');
+      assert.equal((await releaseHeld(hold.turnId)).status, 'succeeded');
+      assert.ok(!opened.some((entry) => entry.turnId === queued.turnId));
+    });
+
+    await groupTest('the group Stop ends every group turn and no own chat', async () => {
+      behaviours.set('Grp own chat hold', held);
+      const own = await ask('Grp own chat hold', writer);
+      heldTurns.add(own);
+      await running(own);
+      const hold = await holdIn('Job Hunter', 'Grp group stop hold');
+      const queued = await said('@Writer Grp queued before the stop');
+      const [waiting, approval] = [randomUUID(), randomUUID()];
+      await pool.query(
+        `INSERT INTO turns(id,owner_id,thread_id,session_id,source,prompt,status,waiting_reason,channel,started_at)
+         VALUES($1,$2,$3,$4,'user','Synthetic group question','waiting','question','web',now())`,
+        [waiting, ownerId, threadId, room],
+      );
+      await pool.query(
+        `INSERT INTO crew_turns(turn_id,owner_id,agent_id,place,conversation_id) VALUES($1,$2,$3,'group',$4)`,
+        [waiting, ownerId, proofreader, room],
+      );
+      await pool.query(
+        `INSERT INTO approvals(id,owner_id,thread_id,turn_id,action,args,status,title)
+         VALUES($1,$2,$3,$4,'GMAIL_SEND_EMAIL','{}','pending','Synthetic group approval')`,
+        [approval, ownerId, threadId, waiting],
+      );
+      for (const id of [foreignGroup, randomUUID(), 'not-a-group'])
+        assert.equal((await request('POST', `/api/crew/groups/${id}/stop`)).statusCode, 404, id);
+      assert.equal((await statusOf(hold.turnId)).status, 'running');
+      const clearedBefore = clearedBrowsers.length;
+      const stopped = await request('POST', `/api/crew/groups/${group.id}/stop`);
+      assert.equal(stopped.statusCode, 200, stopped.body);
+      assert.ok(
+        clearedBrowsers.slice(clearedBefore).includes(room),
+        'the group browser is cleared',
+      );
+      assert.equal((await finished(hold.turnId)).status, 'cancelled');
+      assert.equal((await statusOf(queued.turnId)).status, 'cancelled');
+      assert.equal((await statusOf(waiting)).status, 'cancelled');
+      assert.equal(
+        (await pool.query('SELECT status FROM approvals WHERE id=$1', [approval])).rows[0].status,
+        'expired',
+      );
+      assert.equal((await statusOf(own)).status, 'running');
+      assert.equal((await releaseHeld(own)).status, 'succeeded');
+    });
+
+    await groupTest('the automatic memory brief stays in the acting conversation', async () => {
+      const { createMemoryRecall } = await import('../src/server/memory-recall.ts');
+      await finished(await ask('Grp lyrebird quillwritersecret in Writer’s own chat', writer));
+      await finished(await ask('Grp cassowary quillhuntersecret in Job Hunter’s chat', jobHunter));
+      const grouped = await said('@Writer Grp zebrafinch quillgroupsecret in the group');
+      await finished(grouped.turnId);
+      const brief = async (turnId: string) => {
+        await finished(turnId);
+        const request = opened.find((entry) => entry.turnId === turnId)?.request ?? '';
+        const marker = 'Request data (JSON):\n';
+        const data = request.slice(request.indexOf(marker) + marker.length);
+        const parsed = JSON.parse(data.slice(0, data.lastIndexOf('}') + 1)) as Record<
+          string,
+          unknown
+        >;
+        return String(parsed.memoryForThisRequest ?? '');
+      };
+      const fromWriter = async (word: string) => brief(await ask(`${word}?`, writer));
+      const fromGroup = async (word: string) => brief((await said(`@Writer ${word}?`)).turnId);
+      const mainTurn = await ask('zebrafinch lyrebird cassowary?');
+      const everything = await brief(mainTurn);
+      assert.ok(
+        !(await fromWriter('cassowary')).includes('quillhuntersecret'),
+        'Job Hunter’s own chat reached Writer’s brief',
+      );
+      assert.ok(
+        !(await fromWriter('zebrafinch')).includes('quillgroupsecret'),
+        'the group reached Writer’s brief',
+      );
+      assert.ok(
+        !(await fromGroup('lyrebird')).includes('quillwritersecret'),
+        'Writer’s own chat reached the group’s brief',
+      );
+      assert.ok(!(await fromGroup('cassowary')).includes('quillhuntersecret'));
+      for (const secret of ['quillgroupsecret', 'quillwritersecret', 'quillhuntersecret'])
+        assert.ok(everything.includes(secret), secret);
+      const recall = createMemoryRecall({
+        pool,
+        ownerId,
+        memory: { view: async () => ({ notes: [] }), find: async () => [] } as never,
+        curator: { id: 'fixture', configured: false, curate: async () => ({}) } as never,
+      });
+      const prepared = (turnId: string, prompt = 'zebrafinch?') =>
+        recall.prepare({
+          prompt,
+          history: [{ role: 'user', text: prompt }],
+          turnId,
+          signal: new AbortController().signal,
+          background: false,
+        } as never);
+      assert.ok(JSON.stringify((await prepared(mainTurn)) ?? null).includes('quillgroupsecret'));
+      assert.ok(
+        !JSON.stringify((await prepared(randomUUID())) ?? null).includes('quillgroupsecret'),
+        'an unknown acting turn recalled the group',
+      );
+      const primaryNote = randomUUID();
+      await pool.query(
+        `INSERT INTO turns(id,owner_id,thread_id,session_id,source,prompt,status,background,channel)
+         VALUES($1,$2,$3,$1,'note','Synthetic note to the primary','succeeded',true,'web')`,
+        [primaryNote, ownerId, threadId],
+      );
+      await pool.query(
+        "INSERT INTO crew_turns(turn_id,owner_id,agent_id,place,conversation_id) VALUES($1,$2,NULL,'note',$3)",
+        [primaryNote, ownerId, threadId],
+      );
+      const all = 'zebrafinch lyrebird cassowary?';
+      const fromMainChat = JSON.stringify((await prepared(mainTurn, all)) ?? null);
+      const noted = JSON.stringify((await prepared(primaryNote, all)) ?? null);
+      assert.ok(fromMainChat.includes('quillgroupsecret'), fromMainChat);
+      for (const secret of ['quillgroupsecret', 'quillwritersecret', 'quillhuntersecret'])
+        assert.ok(!noted.includes(secret), `a primary note turn recalled ${secret}`);
+    });
+    await groupTest('another member never closes or fulfills a member’s card', async () => {
+      behaviours.set('Grp month question', async (entry) => {
+        if (entry.place === 'group')
+          await tool(entry, 'ask_user', {
+            question: 'Synthetic question: which month?',
+            choices: [{ label: 'Grp held May' }, { label: 'Grp held June' }],
+          });
+      });
+      const cardOf = async (turnId: string) =>
+        (
+          await pool.query('SELECT id,status,options FROM card_interactions WHERE turn_id=$1', [
+            turnId,
+          ])
+        ).rows[0] as { id: string; status: string; options: Array<{ id: string }> };
+      const attention = async () =>
+        (await request('GET', '/api/crew')).json().status[writer].attention as string;
+      const asked = await said('@Writer Grp month question');
+      assert.equal((await settledTurn(asked.turnId)).status, 'waiting');
+      assert.equal(await attention(), 'needs_you');
+      await finished((await said('@Job Hunter Grp unrelated postings')).turnId);
+      assert.equal((await cardOf(asked.turnId)).status, 'open');
+      assert.equal(await attention(), 'needs_you');
+      const hold = await holdIn('Job Hunter', 'Grp card hold');
+      assert.equal(await attention(), 'needs_you');
+      behaviours.set('Grp held May', held);
+      const card = await cardOf(asked.turnId);
+      const picked = await request('POST', `/api/interactions/${card.id}/select`, {
+        optionIds: [card.options[0]!.id],
+        groupId: group.id,
+      });
+      assert.equal(picked.statusCode, 200, picked.body);
+      const [continuation] = await childrenOf(asked.turnId);
+      assert.ok(continuation);
+      heldTurns.add(continuation);
+      assert.equal((await releaseHeld(hold.turnId)).status, 'succeeded');
+      await running(continuation);
+      assert.equal((await cardOf(asked.turnId)).status, 'selected');
+      assert.equal((await releaseHeld(continuation)).status, 'succeeded');
+      assert.equal((await cardOf(asked.turnId)).status, 'fulfilled');
+    });
+
+    await groupTest('a removed member’s card choice is refused, also as a retry', async () => {
+      behaviours.set('Grp week question', async (entry) => {
+        if (entry.place === 'group')
+          await tool(entry, 'ask_user', {
+            question: 'Synthetic question: which week?',
+            choices: [{ label: 'Grp week one' }, { label: 'Grp week two' }],
+          });
+      });
+      const asked = await said('@Writer Grp week question');
+      assert.equal((await settledTurn(asked.turnId)).status, 'waiting');
+      const card = (
+        await pool.query('SELECT id,options FROM card_interactions WHERE turn_id=$1', [
+          asked.turnId,
+        ])
+      ).rows[0] as { id: string; options: Array<{ id: string }> };
+      behaviours.set('Grp week one', held);
+      const choose = () =>
+        request('POST', `/api/interactions/${card.id}/select`, {
+          optionIds: [card.options[0]!.id],
+          groupId: group.id,
+        });
+      const first = await choose();
+      assert.equal(first.statusCode, 200, first.body);
+      const [continuation] = await childrenOf(asked.turnId);
+      assert.ok(continuation);
+      heldTurns.add(continuation);
+      await running(continuation);
+      const members = (
+        await pool.query('SELECT members::text[] AS members FROM crew_groups WHERE id=$1', [
+          group.id,
+        ])
+      ).rows[0].members as string[];
+      await groupMembers(members.filter((member) => member !== writer));
+      try {
+        const retried = await choose();
+        assert.equal(retried.statusCode, 409, retried.body);
+        assert.equal((await childrenOf(asked.turnId)).length, 1);
+        assert.equal((await finished(continuation)).status, 'cancelled');
+      } finally {
+        await groupMembers(members);
+      }
+    });
+
+    await groupTest(
+      'a group reaction waiting on the thread is refused once it closed',
+      async () => {
+        const made = await request('POST', '/api/crew/groups', {
+          name: 'Grp Late Room',
+          members: [writer, inboxAgent],
+        });
+        assert.equal(made.statusCode, 201, made.body);
+        const late = made.json().group as { id: string };
+        const posted = await send('@Writer Grp late room message', undefined, { groupId: late.id });
+        assert.equal(posted.statusCode, 200, posted.body);
+        await finished(posted.json().turnId);
+        const target = await lastReply(posted.json().turnId);
+        const blocker = await pool.connect();
+        let reacting: Promise<Reply> | undefined;
+        try {
+          await blocker.query('BEGIN');
+          await lockKey(blocker, `thread:${ownerId}`);
+          reacting = request('POST', `/api/messages/${target}/reaction`, {
+            reaction: '👍',
+            groupId: late.id,
+          });
+          await until(
+            async () =>
+              (
+                await pool.query(
+                  `SELECT count(*)::int AS n FROM pg_stat_activity
+                 WHERE datname=current_database() AND wait_event_type='Lock' AND query ILIKE '%nod_locks%'`,
+                )
+              ).rows[0].n as number,
+            (waiting) => waiting >= 1,
+            'the reaction waiting on the thread',
+          );
+          await blocker.query('UPDATE crew_groups SET archived_at=now() WHERE id=$1', [late.id]);
+          await blocker.query('COMMIT');
+        } catch (error) {
+          await blocker.query('ROLLBACK');
+          throw error;
+        } finally {
+          blocker.release();
+        }
+        const reacted = await reacting!;
+        assert.equal(reacted.statusCode, 409, reacted.body);
+        assert.equal(
+          (await pool.query('SELECT reaction FROM messages WHERE id=$1', [target])).rows[0]
+            .reaction,
+          null,
+        );
+      },
+    );
+
+    await groupTest('a message id from another chat is never a group retry', async () => {
+      const id = randomUUID();
+      const own = await request('POST', '/api/messages', {
+        clientMessageId: id,
+        text: 'Grp same words',
+        agentId: writer,
+      });
+      assert.equal(own.statusCode, 200, own.body);
+      await finished(own.json().turnId);
+      const reused = await request('POST', '/api/messages', {
+        clientMessageId: id,
+        text: 'Grp same words',
+        groupId: group.id,
+      });
+      assert.equal(reused.statusCode, 409, reused.body);
+      const retry = randomUUID();
+      const sent = await request('POST', '/api/messages', {
+        clientMessageId: retry,
+        text: '@Writer Grp retried words',
+        groupId: group.id,
+      });
+      assert.equal(sent.statusCode, 200, sent.body);
+      const again = await request('POST', '/api/messages', {
+        clientMessageId: retry,
+        text: '@Writer Grp retried words',
+        groupId: group.id,
+      });
+      assert.equal(again.statusCode, 200, again.body);
+      assert.equal(again.json().turnId, sent.json().turnId);
+      assert.deepEqual(await boundTo(sent.json().turnId), inGroup(writer));
+      await finished(sent.json().turnId);
+    });
+
+    await groupTest('a mention of a longer non-member name is plain text', async () => {
+      const job = await create({ name: 'Job', role: 'Synthetic short name' });
+      const made = await request('POST', '/api/crew/groups', {
+        name: 'Grp Name Room',
+        members: [writer, job],
+        lead: writer,
+      });
+      assert.equal(made.statusCode, 201, made.body);
+      const named = made.json().group as { id: string; sessionId: string };
+      const sent = await send('@Job Hunter check the posting', undefined, { groupId: named.id });
+      assert.equal(sent.statusCode, 200, sent.body);
+      assert.equal((await boundTo(sent.json().turnId)).agent_id, writer);
+      await finished(sent.json().turnId);
+      const short = await send('@Job check the posting', undefined, { groupId: named.id });
+      assert.equal((await boundTo(short.json().turnId)).agent_id, job);
+      await finished(short.json().turnId);
+      assert.equal((await request('POST', `/api/crew/groups/${named.id}/archive`)).statusCode, 200);
+    });
+
+    await groupTest(
+      'Stop withdraws a waiting member’s request after another member’s turn',
+      async () => {
+        behaviours.set('Grp authority ask', async (entry) => {
+          if (entry.place === 'group')
+            await tool(entry, 'ask_user', {
+              question: 'Synthetic question: which landlord address?',
+            });
+        });
+        for (const [label, stop] of [
+          ['group Stop', () => request('POST', `/api/crew/groups/${group.id}/stop`)],
+          ['agent Stop', () => request('POST', `/api/crew/agents/${writer}/stop`)],
+        ] as const) {
+          const text = `@Writer Grp authority ask: send the landlord the ${label} reply`;
+          const asked = await said(text);
+          assert.equal((await settledTurn(asked.turnId)).status, 'waiting', label);
+          await finished((await said(`@Job Hunter Grp later work after ${label}`)).turnId);
+          const stopped = await stop();
+          assert.equal(stopped.statusCode, 200, stopped.body);
+          assert.deepEqual(
+            (await pool.query('SELECT status,withdrawn FROM turns WHERE id=$1', [asked.turnId]))
+              .rows[0],
+            { status: 'cancelled', withdrawn: true },
+            label,
+          );
+          const marker = `Grp authority check after ${label}`;
+          behaviours.set(marker, async (entry) => {
+            if (entry.place === 'group')
+              await outcome(() =>
+                contexts.get(entry.turnId)!.integration('GMAIL_SEND_EMAIL', email),
+              );
+          });
+          const before = reviews.length;
+          await finished((await said(`@Writer ${marker}`)).turnId);
+          assert.ok(reviews.length > before, label);
+          const heard = reviews.at(-1)!.userMessages as Array<{
+            text: string;
+            canAuthorize?: boolean;
+          }>;
+          assert.ok(
+            !heard.some((message) => message.text === text && message.canAuthorize !== false),
+            `${label}: the stopped request still authorizes Writer`,
+          );
+        }
+      },
+    );
+
+    await groupTest('a member reacts only to the messages addressed to it', async () => {
+      const addressed = await said('@Writer Grp reaction target');
+      await finished(addressed.turnId);
+      const reactionOf = async () =>
+        (
+          await pool.query(
+            'SELECT assistant_reaction,assistant_reacted_at FROM messages WHERE id=$1',
+            [addressed.messageId],
+          )
+        ).rows[0] as { assistant_reaction: string | null; assistant_reacted_at: Date | null };
+      behaviours.set('Grp foreign reaction', async (entry) => {
+        if (entry.place === 'group')
+          await tool(entry, 'react_to_message', {
+            messageId: addressed.messageId,
+            reaction: entry.prompt.includes('remove') ? null : '👍',
+          });
+      });
+      behaviours.set('Grp own reaction', async (entry) => {
+        if (entry.place === 'group')
+          await tool(entry, 'react_to_message', {
+            messageId: addressed.messageId,
+            reaction: '👌',
+          });
+      });
+      await finished((await said('@Job Hunter Grp foreign reaction set')).turnId);
+      assert.deepEqual(await reactionOf(), {
+        assistant_reaction: null,
+        assistant_reacted_at: null,
+      });
+      await finished((await said('@Writer Grp own reaction')).turnId);
+      const own = await reactionOf();
+      assert.ok(own.assistant_reaction, 'Writer reacts to its own addressed message');
+      await finished((await said('@Job Hunter Grp foreign reaction remove')).turnId);
+      assert.deepEqual(await reactionOf(), own);
+    });
+
+    const clearing = () => {
+      const entered = deferred<void>();
+      const gate = deferred<void>();
+      clearHold = async (id) => {
+        if (id !== room) return;
+        entered.resolve();
+        await gate.promise;
+      };
+      return { entered: entered.promise, release: () => gate.resolve() };
+    };
+
+    await groupTest('a stopped member’s browser is never cleared under its successor', async () => {
+      const hold = await holdIn('Writer', 'Grp browser owner hold');
+      const blocker = randomUUID();
+      await pool.query(
+        `INSERT INTO turns(id,owner_id,thread_id,session_id,source,prompt,status,channel,start_after)
+         VALUES($1,$2,$3,$4,'user','Synthetic group blocker','queued','web',now()+interval '1 hour')`,
+        [blocker, ownerId, threadId, room],
+      );
+      await pool.query(
+        "INSERT INTO crew_turns(turn_id,owner_id,agent_id,place,conversation_id) VALUES($1,$2,$3,'group',$4)",
+        [blocker, ownerId, jobHunter, room],
+      );
+      behaviours.set('Grp browser successor', held);
+      const successor = await said('@Job Hunter Grp browser successor');
+      heldTurns.add(successor.turnId);
+      const clear = clearing();
+      let stopping: Promise<Reply> | undefined;
+      try {
+        stopping = request('POST', `/api/crew/agents/${writer}/stop`);
+        await clear.entered;
+        await pool.query("UPDATE turns SET status='cancelled',finished_at=now() WHERE id=$1", [
+          blocker,
+        ]);
+        assert.equal((await send('Grp wake while clearing', inboxAgent)).statusCode, 200);
+        await delay(800);
+        assert.ok(
+          !opened.some((entry) => entry.turnId === successor.turnId),
+          'the successor started while its browser was cleared',
+        );
+        assert.equal((await statusOf(successor.turnId)).status, 'queued');
+      } finally {
+        clear.release();
+        clearHold = undefined;
+        await pool.query(
+          "UPDATE turns SET status='cancelled',finished_at=now() WHERE id=$1 AND status='queued'",
+          [blocker],
+        );
+      }
+      assert.equal((await stopping!).statusCode, 200);
+      await running(successor.turnId);
+      assert.equal((await statusOf(hold.turnId)).status, 'cancelled');
+    });
+
+    await groupTest(
+      'a browser with a running or waiting turn in its session is not cleared',
+      async () => {
+        const cleared: string[] = [];
+        const clear = async (id: string) => {
+          cleared.push(id);
+        };
+        const hold = await holdIn('Job Hunter', 'Grp browser keeper hold');
+        assert.equal(await thread.clearStoppedBrowser(room, clear), false);
+        await releaseHeld(hold.turnId);
+        const waiting = randomUUID();
+        await pool.query(
+          `INSERT INTO turns(id,owner_id,thread_id,session_id,source,prompt,status,waiting_reason,channel,started_at)
+         VALUES($1,$2,$3,$4,'user','Synthetic waiting keeper','waiting','question','web',now())`,
+          [waiting, ownerId, threadId, room],
+        );
+        await pool.query(
+          "INSERT INTO crew_turns(turn_id,owner_id,agent_id,place,conversation_id) VALUES($1,$2,$3,'group',$4)",
+          [waiting, ownerId, writer, room],
+        );
+        try {
+          assert.equal(await thread.clearStoppedBrowser(room, clear), false);
+        } finally {
+          await pool.query("UPDATE turns SET status='cancelled',finished_at=now() WHERE id=$1", [
+            waiting,
+          ]);
+        }
+        assert.deepEqual(cleared, []);
+        assert.equal(await thread.clearStoppedBrowser(room, clear), true);
+        assert.deepEqual(cleared, [room]);
+      },
+    );
+
+    await groupTest('another chat keeps working while a stopped browser clears', async () => {
+      await holdIn('Writer', 'Grp browser stalled hold');
+      const clear = clearing();
+      let stopping: Promise<Reply> | undefined;
+      try {
+        stopping = request('POST', `/api/crew/agents/${writer}/stop`);
+        await clear.entered;
+        const elsewhere = await Promise.race([
+          send('Grp other chat while clearing', inboxAgent),
+          delay(5000).then(() => undefined),
+        ]);
+        assert.ok(elsewhere, 'the other chat waited for the browser clear');
+        assert.equal(elsewhere.statusCode, 200, elsewhere.body);
+        const ran = await Promise.race([
+          finished(elsewhere.json().turnId),
+          delay(5000).then(() => undefined),
+        ]);
+        assert.equal(ran?.status, 'succeeded', 'the other chat did not run while clearing');
+      } finally {
+        clear.release();
+        clearHold = undefined;
+      }
+      assert.equal((await stopping!).statusCode, 200);
+    });
+
+    await groupTest(
+      'a group turn bound to the primary is refused by the worker and every dispatcher',
+      async () => {
+        const lead = (
+          await pool.query(
+            'SELECT id,name FROM crew_agents WHERE owner_id=$1 AND is_primary AND archived_at IS NULL',
+            [ownerId],
+          )
+        ).rows[0] as { id: string; name: string };
+        const queued = randomUUID();
+        await pool.query(
+          `INSERT INTO turns(id,owner_id,thread_id,session_id,source,prompt,status,channel)
+           VALUES($1,$2,$3,$4,'user','Synthetic primary group turn','queued','web')`,
+          [queued, ownerId, threadId, room],
+        );
+        await pool.query(
+          "INSERT INTO crew_turns(turn_id,owner_id,agent_id,place,conversation_id) VALUES($1,$2,$3,'group',$4)",
+          [queued, ownerId, lead.id, room],
+        );
+        await finished(await ask('Grp wake for the primary group turn', inboxAgent));
+        const left = await finished(queued);
+        assert.equal(left.status, 'failed');
+        assert.ok(
+          String(left.error).includes(`${lead.name} is no longer in the group`),
+          left.error ?? '',
+        );
+        assert.ok(!opened.some((entry) => entry.turnId === queued));
+        const hold = await holdIn('Job Hunter', 'Grp primary dispatcher hold');
+        const context = contexts.get(hold.turnId)!;
+        const before = await counts();
+        const calls = { service: serviceCalls.length, computer: computerCalls.length };
+        await pool.query('UPDATE crew_turns SET agent_id=$2 WHERE turn_id=$1', [
+          hold.turnId,
+          lead.id,
+        ]);
+        try {
+          const tried: Array<[string, string | undefined]> = [];
+          const attempt = async (label: string, run: () => Promise<unknown>) => {
+            tried.push([label, ((await outcome(run)) as { error?: string }).error]);
+          };
+          await attempt('task list', () => context.task!({ action: 'list' }));
+          await attempt('task start', () =>
+            context.task!({ action: 'start', title: 'Synthetic primary task', doneWhen: 'Done.' }),
+          );
+          await attempt('sign-in', () =>
+            context.requestCredential({ origin: 'https://example.com' }),
+          );
+          await attempt('payment', () =>
+            context.requestPayment!({ merchant: 'Synthetic shop', amount: 5, currency: 'EUR' }),
+          );
+          await attempt('computer', () => context.integration('COMPUTER_SCREENSHOT', {}));
+          await attempt('local files', () =>
+            context.integration('LOCAL_FILES_LIST', { path: '.' }),
+          );
+          await attempt('app', () => context.integration('GMAIL_SEND_EMAIL', email));
+          for (const [label, error] of tried) assert.equal(error, groupTurnError, label);
+        } finally {
+          await pool.query('UPDATE crew_turns SET agent_id=$2 WHERE turn_id=$1', [
+            hold.turnId,
+            jobHunter,
+          ]);
+        }
+        assert.deepEqual(await counts(), before);
+        assert.deepEqual({ service: serviceCalls.length, computer: computerCalls.length }, calls);
+      },
+    );
+
+    await groupTest('a message waiting on a group change is refused once it closed', async () => {
+      const made = await request('POST', '/api/crew/groups', {
+        name: 'Grp Race Room',
+        members: [writer, inboxAgent],
+      });
+      assert.equal(made.statusCode, 201, made.body);
+      const raced = made.json().group as { id: string };
+      const holder = await pool.connect();
+      let sending: Promise<Reply> | undefined;
+      try {
+        await holder.query('BEGIN');
+        await holder.query('SELECT 1 FROM crew_groups WHERE id=$1 FOR UPDATE', [raced.id]);
+        sending = send('@Writer Grp raced message', undefined, { groupId: raced.id });
+        await until(
+          async () =>
+            (
+              await pool.query(
+                `SELECT count(*)::int AS n FROM pg_stat_activity
+                 WHERE datname=current_database() AND wait_event_type='Lock'
+                   AND query LIKE '%FROM crew_groups WHERE owner_id=$1 AND session_id=$2 FOR SHARE%'`,
+              )
+            ).rows[0].n as number,
+          (count) => count > 0,
+          'the message to wait for the group row',
+        );
+        await holder.query('UPDATE crew_groups SET archived_at=now() WHERE id=$1', [raced.id]);
+        await holder.query('COMMIT');
+      } catch (error) {
+        await holder.query('ROLLBACK');
+        throw error;
+      } finally {
+        holder.release();
+      }
+      const reply = await sending!;
+      assert.equal(reply.statusCode, 409, reply.body);
+      assert.equal(
+        (
+          await pool.query(
+            "SELECT count(*)::int AS n FROM messages WHERE text='@Writer Grp raced message'",
+          )
+        ).rows[0].n,
+        0,
+      );
+    });
+
+    await groupTest(
+      'a group message is refused when its group or addressee cannot take it',
+      async () => {
+        const before = await ownerTurns();
+        for (const [groupId, status] of [
+          [foreignGroup, 404],
+          [randomUUID(), 404],
+          ['not-a-group', 404],
+        ] as const)
+          assert.equal(
+            (await send('Grp refused message', undefined, { groupId })).statusCode,
+            status,
+            groupId,
+          );
+        assert.equal((await send('Grp both', writer, { groupId: group.id })).statusCode, 400);
+        const boundary = async () =>
+          (await pool.query('SELECT chat_cleared_at FROM threads WHERE id=$1', [threadId])).rows[0]
+            .chat_cleared_at as Date | null;
+        const clearedBefore = await boundary();
+        assert.equal((await say('/clear')).statusCode, 400);
+        assert.deepEqual(await boundary(), clearedBefore);
+        const spare = await request('POST', '/api/crew/groups', {
+          name: 'Grp Archive Room',
+          members: [writer, inboxAgent],
+        });
+        assert.equal(spare.statusCode, 201, spare.body);
+        const spareId = spare.json().group.id as string;
+        assert.equal(
+          (await request('POST', `/api/crew/groups/${spareId}/archive`)).statusCode,
+          200,
+        );
+        assert.equal(
+          (await send('Grp archived room', undefined, { groupId: spareId })).statusCode,
+          409,
+        );
+        for (const url of [`/api/messages?groupId=${spareId}`, `/api/state?groupId=${spareId}`])
+          assert.equal((await request('GET', url)).statusCode, 200, url);
+        assert.equal(await ownerTurns(), before);
+
+        const hold = await holdIn('Job Hunter', 'Grp archive hold');
+        const queued = await said('@Proofreader Grp archived addressee');
+        assert.deepEqual(await boundTo(queued.turnId), inGroup(proofreader));
+        const archived = await request('POST', `/api/crew/agents/${proofreader}/archive`);
+        assert.equal(archived.statusCode, 200, archived.body);
+        await releaseHeld(hold.turnId);
+        assert.equal((await finished(queued.turnId)).status, 'cancelled');
+        assert.ok(!opened.some((entry) => entry.turnId === queued.turnId));
+
+        const toWriter = await said('Grp shorter please', {
+          replyToMessageId: await lastReply(tighten.turnId),
+        });
+        assert.deepEqual(await boundTo(toWriter.turnId), inGroup(writer));
+        await finished(toWriter.turnId);
+        const toFormer = await said('Grp and this one too', {
+          replyToMessageId: await lastReply(proofTurn),
+        });
+        assert.deepEqual(await boundTo(toFormer.turnId), inGroup(jobHunter));
+        await finished(toFormer.turnId);
+        await pool.query('DELETE FROM crew_groups WHERE id=$1', [foreignGroup]);
       },
     );
   } finally {

@@ -3986,6 +3986,64 @@ test(
         );
       });
 
+      await t.test(
+        'a running group turn never takes in a message addressed to another member',
+        async (t) => {
+          const [writer, hunter, room] = [randomUUID(), randomUUID(), randomUUID()];
+          const manage = dependencies.manage;
+          dependencies.manage = async () => ({});
+          t.after(async () => {
+            dependencies.manage = manage;
+            release('steer-group-writer');
+            await db.pool.query('DELETE FROM crew_groups WHERE session_id=$1', [room]);
+            await db.pool.query('DELETE FROM crew_agents WHERE id=ANY($1::uuid[])', [
+              [writer, hunter],
+            ]);
+          });
+          await db.pool.query(
+            `INSERT INTO crew_agents(id,owner_id,name,accent)
+             VALUES($1,$3,'Synthetic Queue Writer','teal'),($2,$3,'Synthetic Queue Hunter','teal')`,
+            [writer, hunter, ownerId],
+          );
+          await db.pool.query(
+            `INSERT INTO crew_groups(owner_id,name,session_id,members,lead_agent_id)
+             VALUES($1,'Synthetic Queue Room',$2,$3::uuid[],$4)`,
+            [ownerId, room, [hunter, writer], hunter],
+          );
+          const to = (agentId: string) => ({
+            channel: 'web',
+            sessionId: room,
+            conversationId: room,
+            binding: { agentId, place: 'group' as const, conversationId: room },
+          });
+          block('steer-group-writer');
+          const running = await thread.submitUserMessage('steer-group-writer', [], to(writer));
+          await waitFor(() => Boolean(ran(running.turnId)));
+          const own = await thread.submitUserMessage('steer-group-writer-more', [], to(writer));
+          const other = await thread.submitUserMessage('steer-group-hunter', [], to(hunter));
+          release('steer-group-writer');
+          await waitFor(settled(running.turnId));
+          await waitFor(settled(other.turnId));
+          assert.deepEqual(
+            taken.get(running.turnId)?.map((message) => message.id),
+            [own.messageId],
+          );
+          assert.equal(ran(other.turnId)?.prompt, 'steer-group-hunter');
+          assert.deepEqual(taken.get(other.turnId), []);
+          const bound = (
+            await db.pool.query(
+              `SELECT m.id,ct.agent_id FROM messages m JOIN crew_turns ct ON ct.turn_id=m.turn_id
+               WHERE m.id=ANY($1::uuid[])`,
+              [[own.messageId, other.messageId]],
+            )
+          ).rows;
+          assert.deepEqual(Object.fromEntries(bound.map((row) => [row.id, row.agent_id])), {
+            [own.messageId]: writer,
+            [other.messageId]: hunter,
+          });
+        },
+      );
+
       await t.test('a reached spending limit pauses all but owner messages', async (t) => {
         const raced = await thread.submitUserMessage('limit race fixture');
         await waitFor(settled(raced.turnId));

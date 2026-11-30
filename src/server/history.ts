@@ -2,7 +2,7 @@
 import { z } from 'zod';
 import type { Pool } from 'pg';
 import { withdrawnSql } from './turn-chain.ts';
-import { noteShownSql } from './crew/bindings.ts';
+import { actingSeesSql, noteShownSql } from './crew/bindings.ts';
 import { noteContent, noteOf } from '../shared/crew/notes.ts';
 export function activeThreadSql(alias = 'm') {
   return `${alias}.thread_id=(SELECT th.id FROM threads th WHERE th.owner_id=${alias}.owner_id AND th.archived_at IS NULL)`;
@@ -46,11 +46,13 @@ export function createHistorySearch({
   ownerId,
   standing = false,
   includeTurns = true,
+  scoped = false,
 }: {
   pool: Pick<Pool, 'query'>;
   ownerId: string;
   standing?: boolean;
   includeTurns?: boolean;
+  scoped?: boolean;
 }) {
   const kept = (alias: string) =>
     standing ? ` AND NOT (${alias}.role='user' AND ${withdrawnSql(alias)})` : '';
@@ -60,7 +62,7 @@ export function createHistorySearch({
       ? `'${actingTurnId}'::uuid`
       : 'NULL::uuid';
     const shown = (alias: string, turn = `${alias}.turn_id`) =>
-      noteShownSql(`${alias}.owner_id`, turn, acting);
+      `(${noteShownSql(`${alias}.owner_id`, turn, acting)} AND ${scoped ? actingSeesSql(`${alias}.owner_id`, turn, `${alias}.thread_id`, acting) : 'TRUE'})`;
     if (around) {
       const { rows } = await pool.query<HistoryMessage>(
         `WITH target AS (
