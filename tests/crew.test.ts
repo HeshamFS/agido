@@ -135,7 +135,7 @@ test('a restricted agent is offered and runs only its groups and skills, helpers
       apps: ['gmail'],
       tools: ['web', 'helpers', 'memory', 'apps'],
       skills: [allowed, 'synthetic-learned-kept'],
-      mcp: ['synthetic-server'],
+      mcp: ['synthetic-server', 'synthetic-other'],
     },
     roster: [],
   };
@@ -147,9 +147,16 @@ test('a restricted agent is offered and runs only its groups and skills, helpers
     accountName: 'Synthetic account',
     tools: [],
   };
-  const namespace = mcpToolNames([server])[0]!.namespace;
+  const otherServer = {
+    ...server,
+    connectionId: 'synthetic-other',
+    pathId: 'synthetic-other-path',
+    name: 'Synthetic Other',
+  };
+  const namespace = mcpToolNames([server, otherServer])[1]!.namespace;
   let narrowed = false;
   const children: Array<{ owner: string; system: string }> = [];
+  let childSearch = '';
   const directory = await mkdtemp(join(tmpdir(), 'crew-scope-'));
   const offered: string[][] = [];
   const exposed: string[][] = [];
@@ -173,6 +180,13 @@ test('a restricted agent is offered and runs only its groups and skills, helpers
         return {
           resumed: false,
           prompt: async () => {
+            if (options.ephemeral)
+              childSearch = await options
+                .runTool('nod_tool_search', {}, async () => {
+                  ran.push('child search');
+                  return { content: [{ type: 'text', text: 'child search ran' }] };
+                })
+                .then(text, text);
             if (!options.ephemeral) {
               const call = (name: string) =>
                 options
@@ -245,11 +259,14 @@ test('a restricted agent is offered and runs only its groups and skills, helpers
           access: ['api'],
         },
       ] as never,
-      mcpServers: [server],
+      mcpServers: [server, otherServer],
       learnedSkills: [{ name: 'synthetic-learned-kept', description: 'Synthetic kept skill' }],
       currentAgent: async () =>
         narrowed
-          ? { ...scout, scope: { apps: [], tools: ['helpers', 'web'], skills: [], mcp: [] } }
+          ? {
+              ...scout,
+              scope: { apps: [], tools: ['helpers', 'web'], skills: [], mcp: ['synthetic-server'] },
+            }
           : scout,
     });
   } finally {
@@ -281,16 +298,18 @@ test('a restricted agent is offered and runs only its groups and skills, helpers
   assert.ok(!child.includes('memory'), 'the helper follows the current scope');
   assert.ok(!child.includes('apps'), 'the helper has no apps tool');
   assert.equal(children.length, 1);
-  for (const leak of ['Synthetic Mail', 'Synthetic Server', 'synthetic-learned-kept'])
+  assert.ok(children[0]!.owner.includes('Synthetic Server'));
+  assert.ok(ran.includes('child search'), childSearch);
+  for (const leak of ['Synthetic Mail', 'Synthetic Other', 'synthetic-learned-kept'])
     assert.ok(!children[0]!.owner.includes(leak), leak);
   assert.ok(!children[0]!.system.includes(allowed));
   assert.ok(system.includes(allowed));
   assert.doesNotMatch(outcomes.guide!, /outside Scout's scope/);
-  assert.match(outcomes.guideAfter!, /Synthetic Server, which is outside Scout's scope/);
-  assert.match(outcomes.searchAfter!, /Synthetic Server, which is outside Scout's scope/);
+  assert.match(outcomes.guideAfter!, /Synthetic Other, which is outside Scout's scope/);
+  assert.match(outcomes.searchAfter!, /Synthetic Other, which is outside Scout's scope/);
   assert.ok(!outcomes.listAfter!.includes(allowed));
   assert.equal(toolRefusal(scout, 'nod_tool_search'), undefined);
-  assert.deepEqual(ran, ['web_search']);
+  assert.deepEqual(ran, ['web_search', 'child search']);
   assert.match(
     outcomes.codemode!,
     /This needs the Workspace group, which is outside Scout's scope/,
@@ -4572,6 +4591,51 @@ async function agentChatCases(
     await pool.query("UPDATE turns SET status='cancelled' WHERE id=$1", [turnId]);
   });
 
+  await t.test(
+    'a scope edit gives up with a clear error while a reply holds the agent',
+    async () => {
+      const { busyScopeError } = await import('../src/server/crew/scope-gate.ts');
+      const holder = await create({ name: 'Holder', role: 'Replies with files' });
+      const threadId = (await thread.activeThread()).id;
+      const session = randomUUID();
+      const turnId = randomUUID();
+      await pool.query(
+        `INSERT INTO turns(id,owner_id,thread_id,session_id,source,prompt,status,channel,started_at)
+       VALUES($1,$2,$3,$4,'user','Synthetic reply with files','running','web',now())`,
+        [turnId, ownerId, threadId, session],
+      );
+      await pool.query(
+        "INSERT INTO crew_turns(turn_id,owner_id,agent_id,place,conversation_id) VALUES($1,$2,$3,'chat',$4)",
+        [turnId, ownerId, holder, session],
+      );
+      const holding = createCrewGuard(pool, ownerId);
+      const replyFiles = holding.dispatchers(
+        {} as Parameters<typeof holding.dispatchers>[0],
+      ).replyFiles!;
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        assert.equal(await replyFiles(turnId, client), undefined);
+        const started = Date.now();
+        const patched = await request('PATCH', `/api/crew/agents/${holder}`, {
+          scope: { apps: [], tools: [], skills: [], mcp: [] },
+        });
+        assert.equal(patched.statusCode, 409, patched.body);
+        assert.equal(patched.json().error ?? patched.json().message, busyScopeError);
+        assert.ok(Date.now() - started < 20_000);
+        await client.query('COMMIT');
+      } finally {
+        client.release();
+      }
+      assert.equal(
+        (await pool.query('SELECT scope FROM crew_agents WHERE id=$1', [holder])).rows[0].scope
+          .tools,
+        'all',
+      );
+      await pool.query("UPDATE turns SET status='cancelled' WHERE id=$1", [turnId]);
+    },
+  );
+
   await t.test('a reply shares workspace files only with the Workspace group', async () => {
     const { outOfScope } = await import('../src/shared/crew/scope.ts');
     const threadId = (await thread.activeThread()).id;
@@ -5160,6 +5224,13 @@ async function scopeCases(t: TestContext, db: typeof import('../src/server/db.ts
     for (const action of ['channels_get', 'usage_get', 'memory_find', 'bug_report_draft'])
       assert.match((await manageOutcome(archivedTurn, action)).error ?? '', /is archived/, action);
     assert.equal(calls.length, allowed.length);
+    assert.ok(
+      'result' in
+        (await manageOutcome(generalistTurn, 'skill_save', {
+          name: 'synthetic-overlay',
+          overlayFor: 'connected-apps',
+        })),
+    );
     assert.deepEqual(
       await guard.overlays(scribeTurn, [
         { name: 'synthetic-sorting' },
@@ -5527,6 +5598,49 @@ async function scopeCases(t: TestContext, db: typeof import('../src/server/db.ts
       await stuck;
     },
   );
+
+  await t.test('a long command starts under the scope lease without holding it', async () => {
+    const { exclusiveScope, busyScopeError } = await import('../src/server/crew/scope-gate.ts');
+    const runner = await agent('Runner', {
+      apps: [],
+      tools: ['workspace', 'helpers'],
+      skills: [],
+      mcp: [],
+    });
+    const runnerTurn = await turn(runner);
+    const scoped = guard.context(
+      {
+        id: runner,
+        name: 'Runner',
+        role: '',
+        persona: '',
+        primary: false,
+        place: 'chat',
+        scope: { apps: [], tools: ['workspace', 'helpers'], skills: [], mcp: [] },
+        roster: [],
+      },
+      { turnId: runnerTurn.turnId, publish: async () => ({}) as never },
+    );
+    for (const name of ['bash', 'codemode', 'delegate']) {
+      let leased: string | undefined;
+      let finish!: () => void;
+      const done = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      const result = scoped.withScope!(name, {}, async () => {
+        leased = await exclusiveScope(runner, async () => 'free', 50).catch(
+          (error: Error) => error.message,
+        );
+        await done;
+        return name;
+      });
+      await delay(1300);
+      assert.equal(leased, busyScopeError, name);
+      assert.equal(await exclusiveScope(runner, async () => 'free', 200), 'free', name);
+      finish();
+      assert.equal(await result, name);
+    }
+  });
 
   await t.test('a scope check paused before an action keeps an edit waiting', async () => {
     const { createCrewStore } = await import('../src/server/crew/store.ts');
