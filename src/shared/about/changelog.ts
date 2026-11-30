@@ -10,6 +10,7 @@ export const changelog: ChangelogEntry[] = [
       'Ask the primary agent in the main chat to hand work to an agent by name: the task runs as that agent with its persona, scope and model, its approvals are answered only in that agent’s chat, and a payment it needs is done in that agent’s own chat.',
       'Delegated work shows in the main chat: a card says who it was handed to and its state with Open chat, the agent’s messages appear under its name and avatar, and an approval it needs says which agent is asking and links to that agent’s chat instead of showing buttons.',
       'Schedules can run as an agent: add a schedule in the agent’s editor and each run uses that agent’s persona, scope and model, with its report and approval cards in the agent’s chat. An agent with a schedule cannot be archived until the schedule is moved.',
+      'The Crew page makes groups of 2 to 6 agents with a lead, renames them, changes their members or lead and archives them. An agent that leads a group cannot be archived until you pick a new lead, and archiving any other member takes it out of its groups.',
     ],
   },
   {

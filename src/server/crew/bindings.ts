@@ -19,6 +19,9 @@ export const foreignCardError =
 export const unboundTurnError =
   'This work has no crew record, so it did not run. Nothing was sent or changed.';
 
+export const groupBindingError =
+  'The crew record could not be written: work in a group must name the member it is for.';
+
 type Query = Pick<PoolClient, 'query'>;
 
 interface BindingFacts {
@@ -95,6 +98,7 @@ export async function bindTurn(
       )
     ).rows[0];
     if (!facts) throw new Error('The crew record could not be written: the turn does not exist.');
+    if (facts.session_kind === 'group') throw new Error(groupBindingError);
     binding =
       parentBinding(facts) ??
       (facts.source === 'schedule'
