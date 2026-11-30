@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import type { Pool, PoolClient } from 'pg';
 import { logFailure } from '../failure-log.ts';
 import {
@@ -138,7 +139,8 @@ const titled = (action: string) => {
   return head ? `${head.charAt(0).toUpperCase()}${head.slice(1)}` : 'this app';
 };
 
-const unheldTools = new Set(['delegate', 'bash', 'codemode']);
+const unheldTools = new Set(['delegate', 'bash', 'codemode', 'tool_search', 'nod_tool_search']);
+const startLease = 1000;
 const heldTool = (name: string) =>
   Boolean(toolGroupOf.get(toolName(name))) && !unheldTools.has(name);
 
@@ -332,11 +334,7 @@ export function createCrewGuard(pool: Pool, ownerId: string, readers: CrewGuardR
     if (action === 'skill_save')
       return (
         skillCheck(agent, name) ??
-        (typeof args.overlayFor !== 'string'
-          ? undefined
-          : core().includes(args.overlayFor)
-            ? `Changes to the built-in ${args.overlayFor} guide are for the primary agent only in this version, so ${agent.name} cannot save one. Nothing was saved.`
-            : skillCheck(agent, args.overlayFor))
+        (typeof args.overlayFor === 'string' ? skillCheck(agent, args.overlayFor) : undefined)
       );
     return undefined;
   }
@@ -635,7 +633,11 @@ export function createCrewGuard(pool: Pool, ownerId: string, readers: CrewGuardR
             );
           };
           if (heldTool(name)) return admitted(turnId, check, () => run());
-          return admitted(turnId, check, async () => undefined).then(() => run());
+          return admitted(turnId, check, async () => {
+            const pending = run();
+            await Promise.race([pending.catch(() => undefined), delay(startLease)]);
+            return { pending };
+          }).then((started) => started.pending);
         },
         publish: (path, name) =>
           admitted(turnId, groupCheck('workspace', 'share_file'), () => publish(path, name)),

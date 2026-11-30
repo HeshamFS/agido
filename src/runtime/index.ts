@@ -931,6 +931,7 @@ export function createAgentRuntime(dependencies: {
           source: ExecutionScope,
           cwd: string,
           acting = context.agent,
+          inventory: Pick<RuntimeContext, 'agent' | 'currentAgent' | 'mcpServers'> = context,
         ): AgentSessionOptions['runTool'] =>
         (name, params, run, options) => {
           const admitted = name === 'bash' ? admission() : undefined;
@@ -942,11 +943,14 @@ export function createAgentRuntime(dependencies: {
               if (refusal) throw new Error(refusal);
               const scoped = <T>(work: () => Promise<T>) =>
                 context.withScope ? context.withScope(name, params, work) : work();
-              if (toolName(name) === 'tool_search') {
-                const revoked = await revokedServer(context);
-                if (revoked) throw new Error(revoked);
-              }
-              if (!admitted) return scoped(() => run());
+              if (!admitted)
+                return scoped(async () => {
+                  if (toolName(name) === 'tool_search') {
+                    const revoked = await revokedServer(inventory);
+                    if (revoked) throw new Error(revoked);
+                  }
+                  return run();
+                });
               await admitted.gate.admit(false);
               assertActive();
               const input = params as { command?: unknown; timeout?: unknown };
@@ -1226,11 +1230,11 @@ export function createAgentRuntime(dependencies: {
           draftText.trim();
         const childAgent =
           context.agent && context.currentAgent ? await context.currentAgent() : context.agent;
-        const childTool = sandboxTool(source, childPath, childAgent);
         const childContext =
           childAgent === context.agent
             ? context
             : { ...context, ...scopedLists(context, childAgent) };
+        const childTool = sandboxTool(source, childPath, childAgent, childContext);
         const childSkills = scopedSkills(skills, childAgent);
         const childSystem = (compact: boolean) =>
           context.proactivity?.instructions ??

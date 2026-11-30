@@ -50,7 +50,7 @@ export async function sharedScope<T>(key: string, run: () => Promise<T>): Promis
 
 export async function exclusiveScope<T>(
   key: string,
-  run: () => Promise<T>,
+  run: (remainingMs: number) => Promise<T>,
   waitMs = 15_000,
 ): Promise<T> {
   const gate = gateFor(key);
@@ -64,7 +64,7 @@ export async function exclusiveScope<T>(
     }
     gate.writing = true;
     try {
-      return await run();
+      return await run(Math.max(1, deadline - Date.now()));
     } finally {
       gate.writing = false;
     }
