@@ -7715,6 +7715,24 @@ async function delegationCases(
           )
         ).rows[0].n as number;
       const messagesBefore = await codeMessages();
+      const early = await seedRequest(
+        done.child!.session_id,
+        jobHunter,
+        jobChat,
+        threadId,
+        'Synthetic early fee: enter the card security code.',
+      );
+      await pool.query("UPDATE turns SET status='running',waiting_reason=NULL WHERE id=$1", [
+        early.turn,
+      ]);
+      spoken = '123';
+      const parking = await voice();
+      assert.equal(parking.statusCode, 409, parking.body);
+      assert.equal(parking.json().error ?? parking.json().message, elsewhere);
+      assert.equal(fills(), before);
+      assert.equal(await codeMessages(), messagesBefore);
+      await pool.query("UPDATE vault_payments SET status='cancelled' WHERE id=$1", [early.id]);
+      await pool.query("UPDATE turns SET status='cancelled' WHERE id=$1", [early.turn]);
       for (const [label, seed] of [
         [
           'a delegated payment whose turn has not parked yet',
