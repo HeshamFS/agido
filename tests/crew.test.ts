@@ -3329,6 +3329,37 @@ async function attentionCases(
       ]);
     else await pool.query('DELETE FROM preferences WHERE owner_id=$1', [ownerId]);
   });
+
+  await t.test('only the main chat’s state carries the phone offer', async () => {
+    const offerTurn = randomUUID();
+    const app = await createApp({
+      phoneOffer: async () => ({ turnId: offerTurn, channels: ['telegram'] }),
+    });
+    t.after(() => app.close());
+    const [group, room] = [randomUUID(), randomUUID()];
+    await pool.query(
+      `INSERT INTO crew_groups(id,owner_id,name,session_id,members,lead_agent_id)
+       VALUES($1,$2,'Synthetic offer room',$3,$4::uuid[],$5)`,
+      [group, ownerId, room, [hunter.id, writer.id], hunter.id],
+    );
+    await pool.query(
+      "INSERT INTO crew_sessions(session_id,owner_id,group_id,kind) VALUES($1,$2,$3,'group')",
+      [room, ownerId, group],
+    );
+    try {
+      const state = async (query = '') => {
+        const reply = await app.inject({ method: 'GET', url: `/api/state${query}`, headers });
+        assert.equal(reply.statusCode, 200, reply.body);
+        return reply.json() as { phoneOffer?: { turnId: string } };
+      };
+      assert.equal((await state()).phoneOffer?.turnId, offerTurn);
+      for (const query of [`?agentId=${hunter.id}`, `?groupId=${group}`])
+        assert.equal((await state(query)).phoneOffer, undefined, query);
+    } finally {
+      await pool.query('DELETE FROM crew_sessions WHERE session_id=$1', [room]);
+      await pool.query('DELETE FROM crew_groups WHERE id=$1', [group]);
+    }
+  });
   await cleanup();
 }
 

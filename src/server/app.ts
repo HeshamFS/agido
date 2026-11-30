@@ -563,7 +563,7 @@ export async function createApp(dependencies: AppDependencies = {}) {
         conversationLookup.activity(items),
       ),
       chatRecovery(thread.id),
-      dependencies.phoneOffer?.(),
+      chat.conversationId === thread.id ? dependencies.phoneOffer?.() : undefined,
     ]);
     const hasEarlierMessages = messages.rows.length > 150;
     const visibleIds = new Set(hiddenMessages.rows[0]!.visibleIds);

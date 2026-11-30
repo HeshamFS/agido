@@ -83,6 +83,7 @@ This repository is a modified version of [Nod](https://github.com/n8n-io/nod) by
 - `src/server/composition.ts`: the crew trust wrapper passes the trust check's response schema to the trust model.
 - `src/web/pages/chat.tsx`: Dismiss sends the agent or group chat it was sent from; a group chat's composer never treats `/clear` as ready without a model.
 - `src/web/pages/schedule.tsx`: every link to a run's question or attachment opens the chat of the agent whose run it is.
+- `src/server/app.ts`: the state read returns the phone offer only in the main chat.
 
 ## Removed
 
