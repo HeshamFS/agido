@@ -7,7 +7,7 @@ import { classifyVerificationReply, securityCodeIn } from '../shared/verificatio
 import { lockThread } from './thread.ts';
 import { transaction } from './transaction.ts';
 import { supersededSql, waitingTurnSql } from './turn-chain.ts';
-import { visibleInSql } from './crew/bindings.ts';
+import { boundToSql, visibleInSql } from './crew/bindings.ts';
 
 interface VerificationInput {
   clientMessageId: string;
@@ -117,7 +117,7 @@ export async function createChatVerification(
        FROM ${codeRequests} r JOIN turns u ON u.id=r.turn_id
        WHERE r.owner_id=$1 AND u.owner_id=$1 AND u.channel=$2
          AND r.status='pending' AND ${waitingTurnSql('u', 'credentials')}
-         AND ($3::uuid IS NULL OR ${visibleInSql('u.owner_id', 'u.id', 'u.thread_id', '$3::uuid')})
+         AND ($3::uuid IS NULL OR ${boundToSql('u.owner_id', 'u.id', 'u.thread_id', '$3::uuid')})
          ORDER BY u.created_at,r.id LIMIT 50`,
       [options.ownerId, channel, conversationId ?? null],
     );
@@ -221,15 +221,14 @@ export async function createChatVerification(
            AND r.status='pending' AND u.channel='web'
            AND ${waitingTurnSql('u', 'credentials')}
            AND ($3::uuid IS NULL OR r.turn_id=$3) AND ($4::text IS NULL OR r.id=$4)
-           AND ${visibleInSql('u.owner_id', 'u.id', 'u.thread_id', '$6::uuid')}
+           AND ${boundToSql('u.owner_id', 'u.id', 'u.thread_id', '$6::uuid')}
            ORDER BY u.created_at,r.id LIMIT 2`,
         [options.ownerId, channel, turnId ?? null, requestId ?? null, thread.id, conversation],
       );
       if (!requests.rowCount) {
-        if (requestId) throw conflict(unavailableMessage);
         const waiting = (
           await client.query<{ channel: string; elsewhere: boolean }>(
-            `SELECT u.channel,NOT ${visibleInSql('u.owner_id', 'u.id', 'u.thread_id', '$6::uuid')} AS elsewhere
+            `SELECT u.channel,NOT ${boundToSql('u.owner_id', 'u.id', 'u.thread_id', '$6::uuid')} AS elsewhere
              FROM ${codeRequests} r JOIN turns u ON u.id=r.turn_id
              WHERE r.owner_id=$1 AND u.owner_id=$1 AND r.thread_id=$3 AND r.status='pending'
                AND (u.status IN ('queued','running','waiting')
@@ -238,10 +237,19 @@ export async function createChatVerification(
                  'u',
                  `newer.created_at>u.created_at AND newer.created_at<now()-interval '10 minutes'`,
                )})
-               AND ($4::boolean OR u.channel=$2) LIMIT 1`,
-            [options.ownerId, channel, thread.id, codeLike, turnId ?? null, conversation],
+               AND ($4::boolean OR u.channel=$2) AND ($7::text IS NULL OR r.id=$7) LIMIT 1`,
+            [
+              options.ownerId,
+              channel,
+              thread.id,
+              codeLike,
+              turnId ?? null,
+              conversation,
+              requestId ?? null,
+            ],
           )
         ).rows[0];
+        if (requestId && !waiting?.elsewhere) throw conflict(unavailableMessage);
         if (waiting)
           throw conflict(
             waiting.elsewhere

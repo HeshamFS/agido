@@ -30,7 +30,7 @@ This repository is a modified version of [Nod](https://github.com/n8n-io/nod) by
 - `tests/thread.test.ts`: added an owner-isolation case for the last-backup record.
 - `tests/schedules.test.ts`: the schedule dispatch suite may run for 180 seconds instead of 30, since its subtests together take about 30 seconds on an idle machine and more under parallel load.
 - `src/server/app.ts`: chat reads, the state read and card selections take an optional agent and read only that agent's conversation; the state names its conversation and, in an agent chat, its newest assistant reply; live deltas and activity items name their conversations, and an event whose conversation cannot be read is shown in no chat; payment code requests, an agent chat's task list and card selections are limited to the chat's conversation; reply previews show only targets in the requested conversation; the reaction route takes the chat it was sent from; an agent chat refuses `/clear`.
-- `src/server/tasks.ts`: an agent chat counts as a chat; task operations are checked by the acting agent and place; a task an agent starts or receives an update for is bound to that agent; `stop` is returned for the crew controls; the task list can be limited to one conversation.
+- `src/server/tasks.ts`: an agent chat counts as a chat; task operations are checked by the acting agent and place; a task an agent starts or receives an update for is bound to that agent; `stop` is returned for the crew controls; the task list can be limited to one conversation; a task start can name an agent, which the crew rules accept only from the primary agent in the main chat and which then runs the task.
 - `src/ports/agent.ts`: `RuntimeContext.agent` carries the acting agent's profile, with callbacks that re-read its current scope; a session can be told which provider tools it may register.
 - `src/providers/pi/index.ts`: registers only the sandbox, web and codemode tools the session allows.
 - `src/server/integrations.ts`: tells the crew guard which app an action belongs to, by the same rule that runs it.
@@ -38,11 +38,11 @@ This repository is a modified version of [Nod](https://github.com/n8n-io/nod) by
 - `src/server/discovered-connections.ts`: the MCP server list and an app tool search can be limited to some connections before their MCP tool catalogs load.
 - `src/runtime/prompt.ts`: the agent's profile follows the fixed rules as untrusted data, and the owner context lists the crew.
 - `src/runtime/index.ts`: the agent goes into the system prompt; an agent other than the primary is offered, in its own tool list and its helpers', only the tools of its scope and place, never the computer, local files, the `nod` tool or the settings actions of `memory`; the skill guides it sees are its scope's; and a sandbox or web tool outside its scope is refused before it runs.
-- `src/runtime/tools.ts`: the skills tool reads a learned skill only when it is in the agent's scope.
+- `src/runtime/tools.ts`: the skills tool reads a learned skill only when it is in the agent's scope; `task start` takes the name of the agent that should do the work.
 - `src/web/pages/chat.tsx`: takes an agent: its reads, sends, card choices and Stop use that agent's chat, and it shows only that conversation's activity, without search, voice notes, restart or the first-run welcome; an archived agent's chat is read-only.
 - `src/web/components/composer.tsx`: voice notes can be switched off and the stop button renamed.
 - `src/server/agent-reactions.ts`: an agent reacts only to owner messages of its own conversation.
-- `src/server/chat-verification.ts`: a security code and the pending payment list are limited to the conversation the code was typed in.
+- `src/server/chat-verification.ts`: a security code and the pending payment list are limited to requests whose work belongs to the conversation the code was typed in, so a delegated task's code is used only in its agent's chat, while a reply to its request in the main chat is told to answer there.
 - `src/web/components/sidebar.tsx`: lists the crew's agents under Chat and hands the main chat's unread count to that list.
 - `src/web/hooks/use-app-state.ts`: reads one agent's chat state and drops live text from other conversations.
 

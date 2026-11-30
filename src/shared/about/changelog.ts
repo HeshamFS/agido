@@ -5,6 +5,12 @@ export interface ChangelogEntry {
 
 export const changelog: ChangelogEntry[] = [
   {
+    date: '2026-11-30',
+    changes: [
+      'Ask the primary agent in the main chat to hand work to an agent by name: the task runs as that agent with its persona, scope and model, and its approvals and payment codes are answered only in that agent’s chat.',
+    ],
+  },
+  {
     date: '2026-11-29',
     changes: [
       'Scopes are enforced: an agent is offered only the apps, tool groups, skills and MCP servers in its scope, anything outside it is refused before it runs, and an approval or planned check that runs later is checked again against the agent’s current scope.',

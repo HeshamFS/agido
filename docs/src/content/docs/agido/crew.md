@@ -1,6 +1,6 @@
 ---
 title: Crew
-description: What an agent is in Agido, the starter templates, the primary agent, scopes, agent chats, Stop and Start fresh, and how to archive and restore agents.
+description: What an agent is in Agido, the starter templates, the primary agent, scopes, agent chats, delegation, Stop and Start fresh, and how to archive and restore agents.
 editUrl: false
 sidebar:
   order: 3
@@ -91,6 +91,16 @@ The header shows the agent's avatar, name and role, with **Stop**, **Start fresh
 - **Start fresh** does everything Stop does, also expires the agent's waiting approval cards, then opens a new, empty chat. The old messages stay with the agent, but its chat shows only the new conversation.
 
 In the main chat, Stop still stops everything, for every agent. **Restart** and `/clear` are only in the main chat: they act on the whole conversation history, so they also clear what every agent chat remembers.
+
+## Delegation
+
+In the main chat, ask the primary agent to hand work to an agent by name, for example "Ask Job Hunter to find postdoc openings posted this week." The primary agent starts a task for that agent. The task runs as that agent, with its persona, scope and model (a model you chose for the task itself comes first), and your message goes with it as the words that let it act. Its messages show in the agent's chat and also in the main chat. The agent's badge and month cost include the task wherever it runs.
+
+- Only the primary agent can hand work over, and only from the main chat, also when you write to it on WhatsApp or Telegram. A task, a schedule run or another agent's chat cannot hand work to an agent.
+- The name must be an active agent's, ignoring capital letters. An unknown or archived name, or the primary agent's own name, starts nothing.
+- You can reply in the main chat to the task's messages and answer its questions there, and the primary agent can send the task your updates. Either way the work still runs as that agent, inside its scope.
+- An approval card or a payment security code the task needs is answered only in the agent's own chat. A "yes", a reply to the card, a card click or a voice note in the main chat, and a "yes" on WhatsApp or Telegram, do not approve it. A security code typed or spoken in the main chat is not used, and Agido answers "A payment in another chat is waiting for its security code. Nod did not use this code: answer it in that chat." Open the agent's chat and answer there.
+- Stop, Start fresh and Archive on the agent close its delegated tasks too. After Start fresh, the next task you hand over shows in the new chat.
 
 ## Which words count
 

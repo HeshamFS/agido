@@ -6,7 +6,7 @@ import { logFailure } from '../failure-log.ts';
 import { transaction } from '../transaction.ts';
 import { archivedError, crewFailure, missingAgentError, uuidPattern } from './admission.ts';
 import { admitAgent } from './admission.ts';
-import { visibleInSql, type TurnBinding } from './bindings.ts';
+import { boundToSql, visibleInSql, type TurnBinding } from './bindings.ts';
 
 type Query = Pick<PoolClient, 'query'>;
 
@@ -305,7 +305,16 @@ export async function reactionWakes(
   messageId: string,
   source: { conversationId?: string; agentId?: string },
 ) {
-  if (!source.agentId) return true;
+  if (!source.agentId)
+    return Boolean(
+      (
+        await client.query(
+          `SELECT 1 FROM messages m WHERE m.owner_id=$1 AND m.id=$2
+             AND ${boundToSql('m.owner_id', 'm.turn_id', 'm.thread_id', 'm.thread_id')}`,
+          [ownerId, messageId],
+        )
+      ).rowCount,
+    );
   const agent = (
     await client.query<{
       name: string;

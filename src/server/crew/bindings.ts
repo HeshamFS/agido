@@ -195,16 +195,19 @@ export async function withoutForeignReply<
   )
     return options;
   const conversation = options.binding?.conversationId ?? options.conversationId;
+  const reader = conversation ? '$3::uuid' : 'm.thread_id';
   const target = (
-    await client.query<{ visible: boolean }>(
-      `SELECT ${visibleInSql('m.owner_id', 'm.turn_id', 'm.thread_id', conversation ? '$3::uuid' : 'm.thread_id')} AS visible
+    await client.query<{ visible: boolean; foreign_card: boolean }>(
+      `SELECT ${visibleInSql('m.owner_id', 'm.turn_id', 'm.thread_id', reader)} AS visible,
+         EXISTS (SELECT 1 FROM approvals a WHERE a.owner_id=m.owner_id AND a.confirmation_message_id=m.id
+           AND NOT ${boundToSql('a.owner_id', 'a.turn_id', 'a.thread_id', reader)}) AS foreign_card
        FROM messages m WHERE m.owner_id=$1 AND m.id=$2`,
       conversation
         ? [ownerId, options.replyToMessageId, conversation]
         : [ownerId, options.replyToMessageId],
     )
   ).rows[0];
-  if (!target || target.visible) return options;
+  if (!target || (target.visible && !target.foreign_card)) return options;
   return { ...options, replyToMessageId: undefined, replyQuote: undefined };
 }
 

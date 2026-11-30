@@ -83,6 +83,7 @@ const input = z.discriminatedUnion('action', [
       waitingFor: waits.optional(),
       nextCheck: nextCheck.optional(),
       model: modelSelectionInput.optional(),
+      agent: z.string().trim().min(1).max(40).optional(),
     })
     .strict(),
   z
@@ -684,7 +685,7 @@ export function createTasks(options: {
             client,
             binding: current.proactive
               ? undefined
-              : await crewTaskStart(client, ownerId, turn.turnId, id),
+              : await crewTaskStart(client, ownerId, turn.turnId, id, crew.delegate),
           },
         );
         await client.query('UPDATE turns SET message_id=$1,task_revision=1 WHERE id=$2', [
