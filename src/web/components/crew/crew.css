@@ -551,3 +551,15 @@
 .crew-notes li {
   overflow-wrap: anywhere;
 }
+.crew-refusal {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--control-radius);
+  background: var(--surface-inset);
+}
+.crew-refusal p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}

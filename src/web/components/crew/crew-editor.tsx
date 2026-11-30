@@ -305,7 +305,7 @@ export function CrewEditor({
   onSaved(): void;
   onSchedulesChanged(): Promise<unknown>;
 }) {
-  const [blockers, setBlockers] = useState<CrewArchiveBlocker[]>([]);
+  const [refusal, setRefusal] = useState<CrewArchiveRefusal | null>(null);
   const editing = target.kind === 'edit' ? target.agent : null;
   const template = target.kind === 'create' ? target.template : null;
   const primary = editing ? editing.isPrimary : target.kind === 'create' && target.primary;
@@ -382,7 +382,7 @@ export function CrewEditor({
   async function archive(id: string) {
     setBusy(true);
     setError('');
-    setBlockers([]);
+    setRefusal(null);
     try {
       const response = await apiResponse(`/api/crew/agents/${id}/archive`, { method: 'POST' });
       if (response.status === 409) {
@@ -391,8 +391,10 @@ export function CrewEditor({
           .json()
           .catch(() => null)) as Partial<CrewArchiveRefusal> | null;
         if (Array.isArray(body?.blockers) && body.blockers.length) {
-          setError(body.error ?? '');
-          setBlockers(body.blockers);
+          setRefusal({
+            error: body.error ?? '',
+            blockers: body.blockers as CrewArchiveBlocker[],
+          });
           return;
         }
       }
@@ -428,26 +430,6 @@ export function CrewEditor({
             : 'An agent is a named profile with its own persona and scope.'}
         </DialogDescription>
         {error && <Notice>{error}</Notice>}
-        {blockers.length > 0 && (
-          <ul className="crew-blockers" aria-label="Before archiving">
-            {blockers.map((blocker) => (
-              <li key={`${blocker.kind}:${blocker.id}`}>
-                <span>{blocker.fix}</span>
-                <a
-                  href={blocker.href}
-                  onClick={(event) => {
-                    const section = document.getElementById(blocker.href.split('#')[1] ?? '');
-                    if (!section) return;
-                    event.preventDefault();
-                    section.scrollIntoView({ block: 'start' });
-                  }}
-                >
-                  {blocker.kind === 'schedule' ? 'Go to Schedules' : 'Fix it'}
-                </a>
-              </li>
-            ))}
-          </ul>
-        )}
         <form
           className="crew-form"
           onSubmit={(event) => {
@@ -545,11 +527,34 @@ export function CrewEditor({
               names={names}
               archived={Boolean(editing.archivedAt)}
               onChanged={async () => {
-                setBlockers([]);
+                setRefusal(null);
                 setError('');
                 await onSchedulesChanged();
               }}
             />
+          )}
+          {refusal && (
+            <div className="crew-refusal" role="alert">
+              <p>{refusal.error}</p>
+              <ul className="crew-blockers" aria-label="Before archiving">
+                {refusal.blockers.map((blocker) => (
+                  <li key={`${blocker.kind}:${blocker.id}`}>
+                    <span>{blocker.fix}</span>
+                    <a
+                      href={blocker.href}
+                      onClick={(event) => {
+                        const section = document.getElementById(blocker.href.split('#')[1] ?? '');
+                        if (!section) return;
+                        event.preventDefault();
+                        section.scrollIntoView({ block: 'start' });
+                      }}
+                    >
+                      {blocker.kind === 'schedule' ? 'Go to Schedules' : 'Fix it'}
+                    </a>
+                  </li>
+                ))}
+              </ul>
+            </div>
           )}
           <div className="crew-panel-actions">
             <Button type="submit" disabled={busy || over || !name.trim()}>
