@@ -229,6 +229,7 @@ function rebaseSession(source: SessionManager, next: SessionManager) {
     .getEntries()
     .findLast((entry) => entry.type === 'custom' && entry.customType === restartType);
   if (restart?.type === 'custom') next.appendCustomEntry(restartType, restart.data);
+  if (carriedMemory(source)) next.appendCustomEntry(memoryType, true);
   return next;
 }
 

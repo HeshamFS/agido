@@ -7341,6 +7341,69 @@ test('a session that carried memory keeps oversized summaries and replies out of
     });
 });
 
+test('a rebased session keeps the record that it carried memory', async (t) => {
+  for (const marked of [false, true])
+    await t.test(marked ? 'marked' : 'unmarked', async (t) => {
+      const window = 16_384;
+      const { url, close } = await contextRecoveryServer(0, 1, -1, false, window);
+      t.after(close);
+      const access = smallContextAccess('compatible', 'fixture-context', window);
+      access.read = async () => ({ type: 'endpoint', url, key: 'fixture-key' });
+      access.definition.spec = { ...access.definition.spec, baseUrl: url };
+      const directory = await mkdtemp(join(tmpdir(), 'nod-pi-memory-rebase-'));
+      t.after(() => rm(directory, { recursive: true, force: true }));
+      const sessionId = randomUUID();
+      const saved = join(directory, sessionId);
+      await mkdir(saved);
+      const manager = openLocalSession(saved);
+      manager.appendMessage({
+        role: 'user',
+        content: 'Earlier synthetic request. ' + 'z'.repeat(9 * 1024 * 1024),
+        timestamp: 1,
+      });
+      manager.appendMessage(fauxAssistantMessage('Earlier work finished.'));
+      if (marked) manager.appendCustomEntry('nod-memory', true);
+      const kept = manager.appendMessage(fauxAssistantMessage('Kept synthetic reply.'));
+      manager.appendCompaction(
+        'Synthetic recalled summary fact. ' + 'x'.repeat(90_000),
+        kept,
+        23_000,
+      );
+      const written: string[] = [];
+      const agent = createPiAgent({
+        provider: 'compatible',
+        sessionRoot: directory,
+        resolve: async () => access,
+      });
+      t.after(() => agent.dispose());
+      const session = await agent.open({
+        ...fakeExecution(sessionId),
+        restricted: true,
+        systemPrompt: 'Answer the current request.',
+        workspace: {
+          path: '/workspace/sandbox-fixture',
+          instructions: 'Fixture',
+          exec: async (_script: string, options?: WorkspaceExecOptions) => {
+            if (options?.input)
+              written.push(Buffer.from(String(options.input), 'base64').toString());
+            return { exitCode: 0 };
+          },
+        },
+        tools: [],
+        runTool: async (_name, _params, run) => run(),
+        shouldStop: () => false,
+        onEvent: () => {},
+      });
+      await session.prompt('Reply OK.', []);
+      await session.dispose();
+      assert.equal((await readdir(saved)).filter((name) => name.endsWith('.jsonl')).length, 2);
+      assert.equal(
+        written.some((text) => text.includes('Synthetic recalled summary fact.')),
+        !marked,
+      );
+    });
+});
+
 test('repeated parallel batches compact without repeating completed tools', async (t) => {
   const window = 131_072;
   const count = 16;
