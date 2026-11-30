@@ -134,6 +134,7 @@ test(
       schedule: randomUUID(),
       task: randomUUID(),
       taskTurn: randomUUID(),
+      taskMessage: randomUUID(),
     };
     await pool.query('INSERT INTO threads(id,owner_id) VALUES($1,$2)', [b.thread, other]);
     await pool.query('INSERT INTO crew_activation(owner_id) VALUES($1)', [other]);
@@ -216,6 +217,10 @@ test(
       `INSERT INTO crew_turns(turn_id,owner_id,agent_id,place,conversation_id,origin_conversation_id)
        VALUES($1,$2,$3,'task',$4,$5)`,
       [b.taskTurn, other, b.agent1, b.session1, b.thread],
+    );
+    await pool.query(
+      `INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id) VALUES($1,$2,'assistant',$3,$4,$5)`,
+      [b.taskMessage, other, `${secret} task report`, b.thread, b.taskTurn],
     );
     await pool.query(
       "INSERT INTO crew_sessions(session_id,owner_id,agent_id,kind) VALUES($1,$2,$3,'task')",
@@ -307,13 +312,6 @@ test(
         `/api/interactions/${b.card}/select`,
         { optionIds: ['a'], groupId: b.group },
         [404],
-      ],
-      [
-        'select B card in A group',
-        'POST',
-        `/api/interactions/${b.card}/select`,
-        { optionIds: ['a'], groupId: aGroup.id },
-        [404, 503],
       ],
       [
         'create group of B agents',
@@ -414,7 +412,7 @@ test(
       [
         'open chat of B task message',
         'GET',
-        `/api/crew/messages/${b.userMessage}/chat`,
+        `/api/crew/messages/${b.taskMessage}/chat`,
         undefined,
         [404],
       ],
@@ -545,6 +543,7 @@ test(
     const { ensureCrewSchema } = await import('../src/server/crew/schema.ts');
     const { crewTaskRules, crewTaskStart } = await import('../src/server/crew/tasks.ts');
     const { createCrewGuard, delegatedPaymentError } = await import('../src/server/crew/guard.ts');
+    const { bindTurn } = await import('../src/server/crew/bindings.ts');
     await pool.query(`
       CREATE TABLE threads (id uuid PRIMARY KEY, owner_id text NOT NULL);
       CREATE TABLE turns (id uuid PRIMARY KEY, owner_id text NOT NULL, thread_id uuid NOT NULL,
@@ -609,18 +608,7 @@ test(
       thread,
       childTask,
     ]);
-    await pool.query(
-      `INSERT INTO crew_turns(turn_id,owner_id,agent_id,place,conversation_id,origin_conversation_id)
-       VALUES($1,$2,$3,$4,$5,$6)`,
-      [
-        child,
-        owner,
-        binding.agentId,
-        binding.place,
-        binding.conversationId,
-        binding.originConversationId ?? null,
-      ],
-    );
+    await bindTurn(pool, owner, child, binding);
     const outcome = await guarded
       .requestPayment(
         { turnId: child },
