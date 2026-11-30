@@ -157,10 +157,69 @@ export interface CrewArchiveRefusal {
   blockers: CrewArchiveBlocker[];
 }
 
+export const groupMemberLimits = { min: 2, max: 6 } as const;
+
+const groupMembers = z
+  .array(z.uuid())
+  .min(
+    groupMemberLimits.min,
+    `A group has ${groupMemberLimits.min} to ${groupMemberLimits.max} members.`,
+  )
+  .max(
+    groupMemberLimits.max,
+    `A group has ${groupMemberLimits.min} to ${groupMemberLimits.max} members.`,
+  )
+  .refine((members) => new Set(members.map((id) => id.toLowerCase())).size === members.length, {
+    message: 'Name each member once.',
+  })
+  .transform((members) => members.map((id) => id.toLowerCase()));
+
+export const groupLeadError = 'The lead must be one of the members.';
+
+export const createGroupSchema = z
+  .strictObject({
+    name: fields.name,
+    members: groupMembers,
+    lead: z
+      .uuid()
+      .transform((id) => id.toLowerCase())
+      .optional(),
+  })
+  .refine((group) => group.lead === undefined || group.members.includes(group.lead), {
+    message: groupLeadError,
+    path: ['lead'],
+  });
+
+export const updateGroupSchema = z
+  .strictObject({
+    name: fields.name.optional(),
+    members: groupMembers.optional(),
+    lead: z
+      .uuid()
+      .transform((id) => id.toLowerCase())
+      .optional(),
+  })
+  .refine((group) => Object.keys(group).length > 0, { message: 'Send a name, members or a lead.' })
+  .refine(
+    (group) =>
+      group.lead === undefined || group.members === undefined || group.members.includes(group.lead),
+    { message: groupLeadError, path: ['lead'] },
+  );
+
+export interface CrewGroup {
+  id: string;
+  name: string;
+  members: string[];
+  leadAgentId: string;
+  sessionId: string;
+  createdAt: string;
+}
+
 export interface CrewResponse {
   primary: CrewAgent | null;
   agents: CrewAgent[];
   archived: CrewAgent[];
+  groups: CrewGroup[];
   primaryStatus: CrewStatus;
   status: Record<string, CrewStatus>;
   untied: { spentUsd: number; planUsd: number };

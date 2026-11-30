@@ -8,6 +8,7 @@ import type { CrewTemplate } from '../../../shared/crew/templates';
 import { CrewAvatar, CrewCard, PrimaryPlaceholder } from '../../components/crew/crew-card';
 import { CostLine } from '../../components/crew/crew-status';
 import { CrewEditor, type EditorTarget } from '../../components/crew/crew-editor';
+import { GroupEditor, GroupsLine, type GroupTarget } from '../../components/crew/crew-groups';
 import { PageTitle } from '../../components/page-title';
 import {
   Button,
@@ -29,6 +30,7 @@ export function Crew({ primaryUnread = 0 }: { primaryUnread?: number }) {
   const options = usePageData<CrewOptionsResponse>('/api/crew/options');
   const models = useModels();
   const [editor, setEditor] = useState<EditorTarget | null>(null);
+  const [groupEditor, setGroupEditor] = useState<GroupTarget | null>(null);
   const [choosing, setChoosing] = useState(false);
   const [failure, setFailure] = useState('');
   const [busy, setBusy] = useState(false);
@@ -45,13 +47,24 @@ export function Crew({ primaryUnread = 0 }: { primaryUnread?: number }) {
     [data],
   );
   useEffect(() => {
-    const wanted = /^#schedules-(.+)$/.exec(window.location.hash)?.[1];
-    if (!wanted || !data || editor) return;
-    const agent = [...data.agents, ...data.archived].find((item) => item.id === wanted);
-    if (!agent) return;
+    if (!data || editor || groupEditor) return;
+    const schedulesOf = /^#schedules-(.+)$/.exec(window.location.hash)?.[1];
+    const groupId = /^#group-(.+)$/.exec(window.location.hash)?.[1];
+    const agent = [...data.agents, ...data.archived].find((item) => item.id === schedulesOf);
+    const group = data.groups.find((item) => item.id === groupId);
+    if (!agent && !group) return;
     window.history.replaceState(null, '', window.location.pathname + window.location.search);
-    setEditor({ kind: 'edit', agent });
+    if (agent) setEditor({ kind: 'edit', agent });
+    if (group) setGroupEditor({ kind: 'edit', group });
   }, [data]);
+
+  function openGroup(groupId: string) {
+    const group = data?.groups.find((item) => item.id === groupId);
+    if (!group) return false;
+    setEditor(null);
+    setGroupEditor({ kind: 'edit', group });
+    return true;
+  }
   const orchestrator = templates.data?.templates.find((item) => item.id === 'orchestrator') ?? null;
   const starters = (templates.data?.templates ?? []).filter((item) => item.id !== 'orchestrator');
 
@@ -130,6 +143,13 @@ export function Crew({ primaryUnread = 0 }: { primaryUnread?: number }) {
               />
             ))}
           </div>
+          <GroupsLine
+            groups={data.groups}
+            names={names}
+            canCreate={data.agents.length >= 2}
+            onNew={() => setGroupEditor({ kind: 'create' })}
+            onEdit={(group) => setGroupEditor({ kind: 'edit', group })}
+          />
           {data.quiesced.length > 0 && (
             <section className="crew-notes" aria-label="Paused by a rollback">
               <h2 className="crew-section-title">Paused by a rollback</h2>
@@ -223,6 +243,19 @@ export function Crew({ primaryUnread = 0 }: { primaryUnread?: number }) {
           onClose={() => setEditor(null)}
           onSaved={saved}
           onSchedulesChanged={() => crew.refresh()}
+          onOpenGroup={openGroup}
+        />
+      )}
+      {groupEditor && (
+        <GroupEditor
+          key={groupEditor.kind === 'edit' ? groupEditor.group.id : 'new'}
+          target={groupEditor}
+          agents={data?.agents ?? []}
+          onClose={() => setGroupEditor(null)}
+          onSaved={() => {
+            setGroupEditor(null);
+            void crew.refresh();
+          }}
         />
       )}
     </div>

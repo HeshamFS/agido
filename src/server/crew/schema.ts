@@ -89,6 +89,23 @@ export async function ensureCrewSchema(pool: Pool) {
       owner_id text NOT NULL,
       at timestamptz NOT NULL DEFAULT now()
     );
+    CREATE TABLE IF NOT EXISTS crew_groups (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      owner_id text NOT NULL,
+      name text NOT NULL CHECK (char_length(name) BETWEEN 1 AND 40),
+      session_id uuid NOT NULL UNIQUE,
+      members uuid[] NOT NULL,
+      lead_agent_id uuid NOT NULL,
+      seen_at timestamptz,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      archived_at timestamptz,
+      CHECK (cardinality(members) BETWEEN 1 AND 6),
+      CHECK (archived_at IS NOT NULL OR cardinality(members) >= 2),
+      CHECK (archived_at IS NOT NULL OR lead_agent_id = ANY(members))
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS crew_groups_active_name
+      ON crew_groups(owner_id, lower(name)) WHERE archived_at IS NULL;
+    CREATE INDEX IF NOT EXISTS crew_groups_members ON crew_groups USING gin(members);
   `);
 }
 

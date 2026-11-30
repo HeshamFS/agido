@@ -177,6 +177,10 @@ export interface StopResult {
   browsers: string[];
 }
 
+export type CancelTurns = (turnIds: string[]) => Promise<string[]>;
+
+export type AgentControls = ReturnType<typeof createAgentControls>;
+
 export interface AgentControlDependencies {
   pool: Pool;
   ownerId: string;
@@ -233,6 +237,28 @@ export function createAgentControls(dependencies: AgentControlDependencies) {
     return { ids: [...new Set(stopped.ids)], browsers: [...new Set(stopped.browsers)] };
   }
 
+  function canceller(client: PoolClient, threadId: string, stopped: StopResult): CancelTurns {
+    return async (turnIds) => {
+      if (!turnIds.length) return [];
+      const result = await dependencies.cancelTurns(client, threadId, turnIds);
+      stopped.ids.push(...result.ids);
+      stopped.browsers.push(...result.browsers);
+      return result.ids;
+    };
+  }
+
+  async function cancelling<T>(
+    action: (client: PoolClient, threadId: string, cancel: CancelTurns) => Promise<T>,
+  ) {
+    const stopped: StopResult = { ids: [], browsers: [] };
+    const value = await dependencies.cancellationTransaction(async (client) => {
+      const thread = await dependencies.lockThread(client);
+      return action(client, thread.id, canceller(client, thread.id, stopped));
+    }, pool);
+    if (stopped.ids.length) await dependencies.afterStop(stopped);
+    return value;
+  }
+
   async function controlled<T>(
     id: string,
     action: (
@@ -284,19 +310,25 @@ export function createAgentControls(dependencies: AgentControlDependencies) {
 
   async function archive<T>(
     id: string,
-    mark: (client: PoolClient, agent: ChatRow) => Promise<T>,
+    mark: (client: PoolClient, agent: ChatRow, cancel: CancelTurns) => Promise<T>,
     blocked?: (client: PoolClient, agent: ChatRow) => Promise<void>,
   ) {
     const { value } = await controlled(id, async (client, agent, threadId) => {
-      if (agent.archived_at) return { value: await mark(client, agent) };
-      if (!agent.is_primary) await blocked?.(client, agent);
-      const stopped = agent.is_primary ? undefined : await stopWork(client, agent.id, threadId);
-      return { value: await mark(client, agent), stopped };
+      const stopped: StopResult = { ids: [], browsers: [] };
+      const cancel = canceller(client, threadId, stopped);
+      if (agent.archived_at) return { value: await mark(client, agent, cancel), stopped };
+      if (!agent.is_primary) {
+        await blocked?.(client, agent);
+        const own = await stopWork(client, agent.id, threadId);
+        stopped.ids.push(...own.ids);
+        stopped.browsers.push(...own.browsers);
+      }
+      return { value: await mark(client, agent, cancel), stopped };
     });
     return value;
   }
 
-  return { stop, reset, archive };
+  return { stop, reset, archive, cancelling };
 }
 
 export async function agentNamedText(

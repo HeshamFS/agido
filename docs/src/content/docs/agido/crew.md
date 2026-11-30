@@ -1,6 +1,6 @@
 ---
 title: Crew
-description: What an agent is in Agido, the starter templates, the primary agent, scopes, agent chats, delegation, Stop and Start fresh, schedules that run as an agent, and how to archive and restore agents.
+description: What an agent is in Agido, the starter templates, the primary agent, scopes, agent chats, delegation, Stop and Start fresh, schedules that run as an agent, groups, and how to archive and restore agents.
 editUrl: false
 sidebar:
   order: 3
@@ -153,9 +153,20 @@ If a run cannot start as its agent, for example because the agent was archived b
 
 If you roll Agido back to a version without the crew, the rollback script turns off every schedule that is on and runs as an agent other than the primary. When you are back on this version, the Crew page lists them under **Paused by a rollback**. A schedule leaves the list for good when you move it, turn it on again on the Schedule page, or delete it.
 
+## Groups
+
+A group is a chat with you and 2 to 6 of your agents, such as "Applications" with Job Hunter and Writer. Groups are listed under the agent cards on the Crew page, for example **Groups: # Applications (Job Hunter, Writer)**. The group chat itself comes in a later version.
+
+- **Make a group**: choose **New** on the groups line, give the group a name, tick its members and pick its lead. A name has 1 to 40 characters, and two active groups cannot share a name, ignoring capital letters. Members are your active agents other than the primary agent, each once.
+- **The lead** answers a group message that mentions no one. It is the first member you tick unless you pick another, and it is always a member.
+- **Change a group**: choose the group on the groups line to rename it, change its members or pick a new lead. To take the lead out of the group, pick a new lead from the remaining members in the same change. A member you take out stops its work in that group at once; its own chat is not touched.
+- **Archive a group**: **Archive group** in the group's settings stops every reply of the group that is queued, running or waiting, expires its waiting approvals and removes the group from the Crew page. Its chat stays readable but takes no new messages. An archived group cannot be changed or restored.
+
 ## Archive and restore
 
-**Archive** in an agent's editor is refused while the agent has a schedule (see [Schedules](#schedules)). Otherwise it first stops all of its work, as Stop does, then removes it from the active list and shows it under **Archived**. An archived agent's chat stays readable but takes no new messages, and nothing can start work for it. An archived agent's name can be used again. **Restore** brings it back, unless another active agent now has its name.
+**Archive** in an agent's editor is refused while the agent has a schedule (see [Schedules](#schedules)) or leads an active group. The refusal lists each step, for example "Move 'Monday job search' to another agent and choose a new lead for 'Applications' first.", with a link to the schedules or to the group's settings. Leading an archived group never blocks.
+
+Otherwise archive first stops all of the agent's work, as Stop does, including its replies in groups, and takes it out of every group it is in. A group left with fewer than 2 members is archived too, which stops its other members' work in that group. Then the agent leaves the active list and shows under **Archived**. An archived agent's chat stays readable but takes no new messages, and nothing can start work for it. An archived agent's name can be used again. **Restore** brings it back, unless another active agent now has its name.
 
 ## Roll back to a version without crew
 

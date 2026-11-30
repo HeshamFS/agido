@@ -300,6 +300,7 @@ export function CrewEditor({
   onClose,
   onSaved,
   onSchedulesChanged,
+  onOpenGroup,
 }: {
   target: EditorTarget;
   options: CrewOptionsResponse | null;
@@ -308,6 +309,7 @@ export function CrewEditor({
   onClose(): void;
   onSaved(): void;
   onSchedulesChanged(): Promise<unknown>;
+  onOpenGroup?(groupId: string): boolean;
 }) {
   const [refusal, setRefusal] = useState<CrewArchiveRefusal | null>(null);
   const editing = target.kind === 'edit' ? target.agent : null;
@@ -547,13 +549,17 @@ export function CrewEditor({
                     <a
                       href={blocker.href}
                       onClick={(event) => {
+                        if (blocker.kind === 'group') {
+                          if (onOpenGroup?.(blocker.id)) event.preventDefault();
+                          return;
+                        }
                         const section = document.getElementById(blocker.href.split('#')[1] ?? '');
                         if (!section) return;
                         event.preventDefault();
                         section.scrollIntoView({ block: 'start' });
                       }}
                     >
-                      {blocker.kind === 'schedule' ? 'Go to Schedules' : 'Fix it'}
+                      {blocker.kind === 'schedule' ? 'Go to Schedules' : 'Open group settings'}
                     </a>
                   </li>
                 ))}

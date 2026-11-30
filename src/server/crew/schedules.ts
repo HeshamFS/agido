@@ -349,10 +349,20 @@ export async function retireQuiesced(client: Query, ownerId: string, scheduleId:
 export class ArchiveBlocked extends Error {
   readonly statusCode = 409;
   constructor(readonly blockers: CrewArchiveBlocker[]) {
-    const titles = blockers.map((blocker) => `'${blocker.title}'`);
-    const listed =
-      titles.length > 1 ? `${titles.slice(0, -1).join(', ')} and ${titles.at(-1)}` : titles[0];
-    super(`Move ${listed} to another agent first.`);
+    const listed = (kind: CrewArchiveBlocker['kind']) => {
+      const titles = blockers
+        .filter((blocker) => blocker.kind === kind)
+        .map((blocker) => `'${blocker.title}'`);
+      return titles.length > 1
+        ? `${titles.slice(0, -1).join(', ')} and ${titles.at(-1)}`
+        : titles[0];
+    };
+    const steps = [
+      listed('schedule') && `move ${listed('schedule')} to another agent`,
+      listed('group') && `choose a new lead for ${listed('group')}`,
+    ].filter(Boolean);
+    const sentence = `${steps.join(' and ')} first.`;
+    super(sentence.charAt(0).toUpperCase() + sentence.slice(1));
   }
 }
 
@@ -377,11 +387,6 @@ export async function scheduleBlockers(
     fix: `Move '${row.title}' to another agent first.`,
     href: schedulesHref(agentId),
   }));
-}
-
-export async function assertNoBlockers(client: Query, ownerId: string, agentId: string) {
-  const blockers = await scheduleBlockers(client, ownerId, agentId);
-  if (blockers.length) throw new ArchiveBlocked(blockers);
 }
 
 export async function readSchedules(pool: Pool, ownerId: string) {
