@@ -17,6 +17,7 @@ interface VerificationInput {
   replyToMessageId?: string;
   verificationRequestId?: string;
   intakeRequestIds?: string[];
+  seenRequestIds?: string[];
   ordinaryUnlessWaiting?: boolean;
   receiptOnly?: boolean;
   attachmentIds?: string[];
@@ -34,6 +35,12 @@ export const texts = {
 const unavailableMessage =
   'This payment request is no longer available. Continue the task to request a new one.';
 const securityCodeOnly = 'Send just the card’s security code.';
+const arrivedMessage =
+  'A payment request arrived while you were recording. Nod did not use this code: reply to that request and record the code again.';
+const moreThanOneMessage =
+  'More than one payment needs a security code. Reply to the payment request you want to complete.';
+const eligibleSql = `r.owner_id=$1 AND u.owner_id=$1 AND r.status='pending'
+  AND (u.status IN ('queued','running','waiting') OR COALESCE(u.finished_at,u.created_at)>now()-interval '10 minutes')`;
 const elsewhereMessage =
   'A payment in another chat is waiting for its security code. Nod did not use this code: answer it in that chat.';
 
@@ -160,13 +167,26 @@ export async function createChatVerification(
         return;
       }
       if (
+        !previous &&
+        input.seenRequestIds &&
+        !input.replyToMessageId &&
+        !input.verificationRequestId &&
+        (
+          await client.query(
+            `SELECT 1 FROM ${codeRequests} r JOIN turns u ON u.id=r.turn_id
+             WHERE ${eligibleSql} AND r.thread_id=$2 AND NOT r.id=ANY($3::text[]) LIMIT 1`,
+            [options.ownerId, thread.id, input.seenRequestIds],
+          )
+        ).rowCount
+      )
+        throw conflict(arrivedMessage);
+      if (
         input.ordinaryUnlessWaiting &&
         !previous &&
         !(
           await client.query(
             `SELECT 1 FROM ${codeRequests} r JOIN turns u ON u.id=r.turn_id
-             WHERE r.owner_id=$1 AND u.owner_id=$1 AND r.thread_id=$2 AND r.status='pending'
-               AND ${waitingTurnSql('u', 'credentials')} LIMIT 1`,
+             WHERE ${eligibleSql} AND r.thread_id=$2 LIMIT 1`,
             [options.ownerId, thread.id],
           )
         ).rowCount
@@ -249,9 +269,7 @@ export async function createChatVerification(
           await client.query<{ channel: string; elsewhere: boolean }>(
             `SELECT u.channel,NOT ${boundToSql('u.owner_id', 'u.id', 'u.thread_id', '$6::uuid')} AS elsewhere
              FROM ${codeRequests} r JOIN turns u ON u.id=r.turn_id
-             WHERE r.owner_id=$1 AND u.owner_id=$1 AND r.thread_id=$3 AND r.status='pending'
-               AND (u.status IN ('queued','running','waiting')
-                 OR COALESCE(u.finished_at,u.created_at)>now()-interval '10 minutes')
+             WHERE ${eligibleSql} AND r.thread_id=$3
                AND (r.turn_id=$5::uuid OR NOT ${supersededSql(
                  'u',
                  `newer.created_at>u.created_at AND newer.created_at<now()-interval '10 minutes'`,
@@ -281,12 +299,24 @@ export async function createChatVerification(
         await input.persistOrdinary?.(client);
         return;
       }
-      if (requests.rowCount !== 1)
-        throw conflict(
-          'More than one payment needs a security code. Reply to the payment request you want to complete.',
-        );
+      if (requests.rowCount !== 1) throw conflict(moreThanOneMessage);
       const request = requests.rows[0]!;
       if (!request.bound) throw conflict(elsewhereMessage);
+      if (
+        !turnId &&
+        requestId &&
+        (
+          await client.query(
+            `SELECT 1 FROM ${codeRequests} r JOIN turns u ON u.id=r.turn_id
+             WHERE r.owner_id=$1 AND u.owner_id=$1 AND r.thread_id=$2 AND r.id<>$3
+               AND r.status='pending' AND u.channel='web' AND ${waitingTurnSql('u', 'credentials')}
+               AND ${visibleInSql('u.owner_id', 'u.id', 'u.thread_id', '$4::uuid')}
+               AND NOT ${boundToSql('u.owner_id', 'u.id', 'u.thread_id', '$4::uuid')} LIMIT 1`,
+            [options.ownerId, thread.id, request.id, conversation],
+          )
+        ).rowCount
+      )
+        throw conflict(moreThanOneMessage);
       if (input.intakeRequestIds?.length && !input.intakeRequestIds.includes(request.id))
         throw conflict(unavailableMessage);
       if (incompatible || !code) throw conflict(securityCodeOnly);
@@ -379,5 +409,13 @@ export async function createChatVerification(
     return response;
   }
 
-  return { pending, accept, bindQuestion };
+  async function eligible(threadId: string) {
+    const { rows } = await pool.query<{ id: string }>(
+      `SELECT r.id FROM ${codeRequests} r JOIN turns u ON u.id=r.turn_id WHERE ${eligibleSql} AND r.thread_id=$2`,
+      [options.ownerId, threadId],
+    );
+    return rows.map((row) => row.id);
+  }
+
+  return { pending, accept, bindQuestion, eligible };
 }

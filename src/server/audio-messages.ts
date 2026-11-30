@@ -132,6 +132,7 @@ export function registerAudioMessages(app: FastifyInstance, dependencies: AppDep
         .parse(rawMessage);
       active.set(controller, input.threadId);
       const waitingBefore = (await dependencies.verification?.pending('web', input.threadId)) ?? [];
+      const seenBefore = (await dependencies.verification?.eligible(input.threadId)) ?? [];
       signal.throwIfAborted();
       if (input.text.trim().toLowerCase() === '/clear')
         throw invalid('Send /clear as a text message without a recording.');
@@ -241,6 +242,7 @@ export function registerAudioMessages(app: FastifyInstance, dependencies: AppDep
         ...input,
         verificationRequestId,
         intakeRequestIds,
+        ...(verificationRequestId || input.replyToMessageId ? {} : { seenRequestIds: seenBefore }),
         ordinaryUnlessWaiting:
           codeLike && !verificationRequestId && !input.replyToMessageId && !intakeRequestIds.length,
         channel: 'web',

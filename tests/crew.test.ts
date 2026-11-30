@@ -7399,6 +7399,8 @@ async function delegationCases(
     };
     const elsewhere =
       'A payment in another chat is waiting for its security code. Nod did not use this code: answer it in that chat.';
+    const arrived =
+      'A payment request arrived while you were recording. Nod did not use this code: reply to that request and record the code again.';
 
     await t.test(
       'a code spoken or typed in the main chat never reaches a delegated payment',
@@ -7542,7 +7544,7 @@ async function delegationCases(
         };
         const spokenDuring = await during;
         assert.equal(spokenDuring.statusCode, 409, spokenDuring.body);
-        assert.equal(spokenDuring.json().error ?? spokenDuring.json().message, elsewhere);
+        assert.equal(spokenDuring.json().error ?? spokenDuring.json().message, arrived);
         await unused('a code spoken while the request started waiting after transcription');
         spoken = 'Synthetic dictated note about the Leiden visit';
         const dictated = await voice();
@@ -7626,6 +7628,11 @@ async function delegationCases(
       );
       assert.equal(await submissions(primary.id), 0);
       await unused('a bare spoken code with a primary payment waiting too');
+      const selected = await send('123', undefined, { verificationRequestId: primary.id });
+      assert.equal(selected.statusCode, 409, selected.body);
+      assert.match(selected.json().error ?? selected.json().message, /More than one payment/);
+      assert.equal(await submissions(primary.id), 0);
+      await unused('a code sent with the main chat request id but no reply');
       const ambiguous = await send('123');
       assert.equal(ambiguous.statusCode, 409, ambiguous.body);
       assert.match(ambiguous.json().error ?? ambiguous.json().message, /More than one payment/);
@@ -7695,6 +7702,78 @@ async function delegationCases(
         await settle(child.session_id);
       },
     );
+    await t.test('a code spoken while a payment request appears is refused', async () => {
+      const threadId = (await thread.activeThread()).id;
+      const { done, seedRequest, fills } = payment;
+      const jobChat = (await sessionOf(jobHunter))!;
+      const before = fills();
+      const codeMessages = async () =>
+        (
+          await pool.query(
+            "SELECT count(*)::int AS n FROM messages WHERE thread_id=$1 AND role='user' AND text LIKE '%123%'",
+            [threadId],
+          )
+        ).rows[0].n as number;
+      const messagesBefore = await codeMessages();
+      for (const [label, seed] of [
+        [
+          'a delegated payment whose turn has not parked yet',
+          async () => {
+            const seeded = await seedRequest(
+              done.child!.session_id,
+              jobHunter,
+              jobChat,
+              threadId,
+              'Synthetic running fee: enter the card security code.',
+            );
+            await pool.query("UPDATE turns SET status='running',waiting_reason=NULL WHERE id=$1", [
+              seeded.turn,
+            ]);
+            return seeded;
+          },
+        ],
+        [
+          'a main chat payment that starts waiting',
+          () =>
+            seedRequest(
+              randomUUID(),
+              null,
+              threadId,
+              null,
+              'Synthetic new invoice: enter the card security code.',
+            ),
+        ],
+      ] as const) {
+        let release!: () => void;
+        transcribing = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        spoken = '123';
+        const heard = transcriptions;
+        const recording = voice();
+        await until(
+          async () => transcriptions,
+          (count) => count > heard,
+          label,
+        );
+        const seeded = await seed();
+        release();
+        transcribing = undefined;
+        const response = await recording;
+        assert.equal(response.statusCode, 409, `${label}: ${response.body}`);
+        assert.equal(response.json().error ?? response.json().message, arrived, label);
+        assert.equal(fills(), before, label);
+        assert.equal(await codeMessages(), messagesBefore, label);
+        assert.equal(
+          (await pool.query('SELECT status FROM vault_payments WHERE id=$1', [seeded.id])).rows[0]
+            .status,
+          'pending',
+          label,
+        );
+        await pool.query("UPDATE vault_payments SET status='cancelled' WHERE id=$1", [seeded.id]);
+        await pool.query("UPDATE turns SET status='cancelled' WHERE id=$1", [seeded.turn]);
+      }
+    });
     await t.test('a forwarded update runs as the delegated agent under its scope', async () => {
       const threadId = (await thread.activeThread()).id;
       const done = await delegate('Synthetic cover letter brief', 'Writer', keepOpen);
