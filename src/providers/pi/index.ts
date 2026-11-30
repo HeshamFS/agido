@@ -39,7 +39,13 @@ import {
 import { createPiModelRuntime } from './models.ts';
 import { createTurnFallback, modelKey } from './fallback.ts';
 import { modelContext } from './context.ts';
-import { createContextOutput, toolOutputReference } from './context-output.ts';
+import {
+  createContextOutput,
+  memoryBearing,
+  memoryTools,
+  ownerCarriesMemory,
+  toolOutputReference,
+} from './context-output.ts';
 import { audioContext, audioEntries, audioMessage, readsNativeAudio } from './audio.ts';
 import { modelFailure, piModelTrace, recordPiModelCall } from './traces.ts';
 import type { ModelTraces } from '../../ports/traces.ts';
@@ -326,6 +332,9 @@ function stableRequestCache(
 }
 
 const ownerContextType = 'nod-owner-context';
+const memoryType = 'nod-memory';
+const requestNotStarted =
+  'The model request waited too long to start while this agent’s scope could change, so it was not sent.';
 
 function isOwnerContext(message: { role: string }) {
   return (
@@ -606,7 +615,12 @@ export function createPiAgent(options: {
       );
       if (budget.compact && input.compactInstructions)
         input = { ...input, ...input.compactInstructions };
-      const output = createContextOutput(input.workspace, input.ownerContext?.split('\n', 1)[0]);
+      let carried = false;
+      const output = createContextOutput(
+        input.workspace,
+        input.ownerContext?.split('\n', 1)[0],
+        () => carried,
+      );
       let toolCallCount = 1;
       let contextUsed = 0;
       const boundedOutput = async (
@@ -660,6 +674,22 @@ export function createPiAgent(options: {
       dropFailedInput(manager);
       closeInterruptedCalls(manager);
       const prior = manager.buildSessionContext().messages;
+      const carry = () => {
+        if (carried) return;
+        carried = true;
+        manager.appendCustomEntry(memoryType, true);
+      };
+      carried = manager
+        .getEntries()
+        .some((entry) =>
+          entry.type === 'custom'
+            ? entry.customType === memoryType
+            : entry.type === 'message'
+              ? memoryBearing(entry.message)
+              : entry.type === 'custom_message' &&
+                memoryBearing({ role: 'custom', content: entry.content }),
+        );
+      if (input.memory || ownerCarriesMemory(input.ownerContext ?? '')) carry();
       const last = prior.findLast((message) => message.role === 'assistant');
       const cachedAt = Math.max(
         last?.timestamp ?? 0,
@@ -737,7 +767,7 @@ export function createPiAgent(options: {
         );
       if (input.newRequest && cold) startRequest(manager);
       const sandboxTools = (
-        input.restricted ? [] : createSandbox(input.workspace, input.timeZone)
+        input.restricted ? [] : createSandbox(input.workspace, input.timeZone, () => !carried)
       ).filter((tool) => input.allowTool?.(tool.name) !== false);
       const compactTools = [
         ...sandboxTools.map((tool) => tool.name),
@@ -806,6 +836,7 @@ export function createPiAgent(options: {
             : { exposure: 'direct' as const }),
           executionMode: tool.parallel ? 'parallel' : 'sequential',
           execute: async (id, args, signal) => {
+            if (memoryTools.has(tool.name)) carry();
             const started = early.get(id);
             early.delete(id);
             const active = activation?.getActiveTools() ?? [];
@@ -1081,6 +1112,7 @@ export function createPiAgent(options: {
                               : registered.definition.execute(id, args, signal, onUpdate, context),
                           input.workspace,
                           signal,
+                          () => !carried,
                         ),
                       signal,
                       id.includes('/'),
@@ -1197,6 +1229,18 @@ export function createPiAgent(options: {
         throw new Error('The agent service has stopped.');
       }
 
+      const requestStarted = input.requestStarted;
+      if (requestStarted) {
+        const stream = session.agent.streamFunction;
+        let started = false;
+        session.agent.streamFunction = (...args: Parameters<typeof stream>) => {
+          if (!started) {
+            started = true;
+            if (!requestStarted()) throw new Error(requestNotStarted);
+          }
+          return stream(...args);
+        };
+      }
       const prepare = session.agent.prepareRequest;
       session.agent.prepareRequest = async (request, signal) => {
         for (const { sourceEntry, messages } of manager.buildSessionProjection().entries) {

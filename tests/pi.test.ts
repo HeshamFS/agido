@@ -1,3 +1,4 @@
+// Modified by Hesham Salama: see MODIFICATIONS.md
 import { lightestEffort, type ModelSelection } from '../src/shared/models.ts';
 import type { Context, UserMessage } from '@earendil-works/pi-ai';
 import { ModelAuthError, type ModelAccess } from '../src/ports/models.ts';
@@ -6866,6 +6867,95 @@ test('a provider-reported mid-turn context overflow compacts without repeating t
     });
 });
 
+test('compaction recovery keeps a memory-free saved context and shortens one that carried memory', async (t) => {
+  const { untrustedBlock } = await import('../src/shared/untrusted.ts');
+  const owner = (notes: string) =>
+    `Owner fixture context\n${untrustedBlock('saved memory', notes)}`;
+  for (const [label, memory, request, ownerContext] of [
+    ['without memory', false, 'Synthetic earlier request.', owner('(empty)')],
+    [
+      'with a memory brief',
+      true,
+      'Request data (JSON):\n{"memoryForThisRequest":"Synthetic recalled fact"}',
+      owner('(empty)'),
+    ],
+    [
+      'with memory in the owner context',
+      true,
+      'Synthetic earlier request.',
+      owner('preferences/tea: Synthetic oolong'),
+    ],
+  ] as const)
+    await t.test(label, async (t) => {
+      const { bodies, summary, url, close } = await contextRecoveryServer(7, 1, 8, true);
+      t.after(close);
+      const access = smallContextAccess('compatible', 'fixture-context', 131_072);
+      access.read = async () => ({ type: 'endpoint', url, key: 'fixture-key' });
+      access.definition.spec = { ...access.definition.spec, baseUrl: url };
+      const directory = await mkdtemp(join(tmpdir(), 'nod-pi-recovery-memory-'));
+      t.after(() => rm(directory, { recursive: true, force: true }));
+      const sessionId = randomUUID();
+      await mkdir(join(directory, sessionId));
+      const manager = openLocalSession(join(directory, sessionId));
+      manager.appendMessage({
+        role: 'user',
+        content: request,
+        timestamp: 1,
+      });
+      const kept = manager.appendMessage(fauxAssistantMessage('Earlier work finished.'));
+      manager.appendCompaction('Synthetic earlier summary marker', kept, 1000);
+      const written: string[] = [];
+      const agent = createPiAgent({
+        provider: 'compatible',
+        sessionRoot: directory,
+        resolve: async () => access,
+      });
+      t.after(() => agent.dispose());
+      const session = await agent.open({
+        ...fakeExecution(sessionId),
+        restricted: true,
+        ownerContext,
+        systemPrompt: 'Synthetic fixture instructions.',
+        workspace: {
+          path: '/workspace/sandbox-fixture',
+          instructions: 'Fixture',
+          exec: async (_script: string, options?: WorkspaceExecOptions) => {
+            if (options?.input)
+              written.push(Buffer.from(String(options.input), 'base64').toString());
+            return { exitCode: 0 };
+          },
+        },
+        runTool: async (_name, _params, run) => run(),
+        tools: [
+          {
+            name: 'inspect_fixture',
+            description: 'Inspect the synthetic fixture.',
+            parameters: Type.Object({}),
+            execute: async () => ({
+              content: [
+                { type: 'text', text: 'Synthetic tool result: ' + 'filler '.repeat(4_615) },
+              ],
+            }),
+          },
+        ],
+        shouldStop: () => false,
+        onEvent: () => {},
+      });
+      await session.prompt('Inspect the synthetic fixture.', []);
+      await session.dispose();
+      assert.ok(bodies.some(summary));
+      const answer = JSON.stringify(bodies.findLast((body) => !summary(body))!.messages);
+      const saved = written.some((text) => text.includes('Synthetic earlier summary marker'));
+      if (memory) {
+        assert.equal(saved, false);
+        assert.ok(answer.includes('not kept in the workspace'));
+      } else {
+        assert.equal(saved, true);
+        assert.ok(answer.includes('workspaceFile'));
+      }
+    });
+});
+
 test('oversized owner input stays complete in the workspace and permits later turns', async (t) => {
   for (const [window, bytes] of [
     [16_384, 45_000],
@@ -7187,6 +7277,68 @@ test('an oversized saved summary becomes a bounded projection', async (t) => {
   assert.ok(
     (await readFile(join(workspace.path, file).replace(prefix, root), 'utf8')).includes(summary),
   );
+});
+
+test('a session that carried memory keeps oversized summaries and replies out of the workspace', async (t) => {
+  const { untrustedBlock } = await import('../src/shared/untrusted.ts');
+  for (const memory of [false, true])
+    await t.test(memory ? 'with memory' : 'without memory', async (t) => {
+      const window = 16_384;
+      const { bodies, url, close } = await contextRecoveryServer(0, 1, -1, false, window);
+      t.after(close);
+      const access = smallContextAccess('compatible', 'fixture-context', window);
+      access.read = async () => ({ type: 'endpoint', url, key: 'fixture-key' });
+      access.definition.spec = { ...access.definition.spec, baseUrl: url };
+      const directory = await mkdtemp(join(tmpdir(), 'nod-pi-memory-summary-'));
+      t.after(() => rm(directory, { recursive: true, force: true }));
+      const sessionId = randomUUID();
+      const saved = join(directory, sessionId);
+      await mkdir(saved);
+      const manager = openLocalSession(saved);
+      manager.appendMessage({ role: 'user', content: 'Earlier synthetic request.', timestamp: 1 });
+      const answer = manager.appendMessage(fauxAssistantMessage('Earlier work finished.'));
+      manager.appendCompaction('Earlier synthetic details. ' + 'x'.repeat(90_000), answer, 23_000);
+      manager.appendMessage({ role: 'user', content: 'Another synthetic request.', timestamp: 2 });
+      manager.appendMessage(fauxAssistantMessage('Long synthetic reply. ' + 'y'.repeat(90_000)));
+      const written: string[] = [];
+      const agent = createPiAgent({
+        provider: 'compatible',
+        sessionRoot: directory,
+        resolve: async () => access,
+      });
+      t.after(() => agent.dispose());
+      const session = await agent.open({
+        ...fakeExecution(sessionId),
+        restricted: true,
+        systemPrompt: 'Answer the current request.',
+        ownerContext: `Owner fixture context\n${untrustedBlock('saved memory', memory ? 'preferences/tea: Synthetic oolong' : '(empty)')}`,
+        workspace: {
+          path: '/workspace/sandbox-fixture',
+          instructions: 'Fixture',
+          exec: async (_script: string, options?: WorkspaceExecOptions) => {
+            if (options?.input)
+              written.push(Buffer.from(String(options.input), 'base64').toString());
+            return { exitCode: 0 };
+          },
+        },
+        tools: [],
+        runTool: async (_name, _params, run) => run(),
+        shouldStop: () => false,
+        onEvent: () => {},
+      });
+      await session.prompt('Reply OK.', []);
+      await session.dispose();
+      assert.ok(bodies.length > 0);
+      const projected = JSON.stringify(openLocalSession(saved).buildSessionProjection().messages);
+      assert.ok(projected.length < 8000);
+      for (const marker of ['Earlier synthetic details.', 'Long synthetic reply.'])
+        assert.equal(
+          written.some((text) => text.includes(marker)),
+          !memory,
+          marker,
+        );
+      assert.equal(projected.includes('not kept in the workspace'), memory);
+    });
 });
 
 test('repeated parallel batches compact without repeating completed tools', async (t) => {

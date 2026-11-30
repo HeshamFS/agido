@@ -280,6 +280,81 @@ export function createCrewGuard(pool: Pool, ownerId: string, readers: CrewGuardR
     };
   }
 
+  async function memoryHolder(turnId: string): Promise<string | boolean> {
+    const row = (
+      await pool.query<{ agent_id: string | null; bound: boolean; activated: boolean }>(
+        `SELECT ct.agent_id,ct.turn_id IS NOT NULL AS bound,
+           EXISTS (SELECT 1 FROM crew_activation WHERE owner_id=$1) AS activated
+         FROM (SELECT 1) one
+         LEFT JOIN crew_turns ct ON ct.owner_id=$1 AND ct.turn_id=$2`,
+        [ownerId, turnId],
+      )
+    ).rows[0]!;
+    return row.bound ? (row.agent_id ?? true) : !row.activated;
+  }
+
+  async function memoryDecision(agentId: string) {
+    const row = (
+      await pool.query<{ is_primary: boolean; scope: unknown; updated_at: Date }>(
+        'SELECT is_primary,scope,updated_at FROM crew_agents WHERE owner_id=$1 AND id=$2 AND archived_at IS NULL',
+        [ownerId, agentId],
+      )
+    ).rows[0];
+    return {
+      allowed: Boolean(row && (row.is_primary || groupAllowed(readScope(row.scope), 'memory'))),
+      primary: Boolean(row?.is_primary),
+      revision: row?.updated_at.toISOString(),
+    };
+  }
+
+  const memoryUnread = (error: unknown) => {
+    logFailure('crew_memory_feed_unread', error);
+    return false;
+  };
+
+  function memoryGate(turnId: string, unread: boolean) {
+    const state = { unread };
+    const failed = (error: unknown) => {
+      state.unread = true;
+      return memoryUnread(error);
+    };
+    const decide = (allowed: boolean, revision: string | undefined) =>
+      allowed && !state.unread
+        ? { allowed: true }
+        : {
+            allowed: false,
+            contextRestart: `memory-off:${state.unread ? `unread:${turnId}` : (revision ?? turnId)}`,
+          };
+    return (): ReturnType<NonNullable<RuntimeContext['admitMemory']>> =>
+      new Promise((admit) => {
+        let release!: () => void;
+        const released = new Promise<void>((done) => (release = done));
+        const hold = async (decision: ReturnType<typeof decide>, mutable: boolean) => {
+          const held = mutable && decision.allowed;
+          admit({ ...decision, held, release });
+          if (held) await released;
+        };
+        (async () => {
+          const holder = await memoryHolder(turnId).catch(failed);
+          if (typeof holder === 'boolean') return hold(decide(holder, undefined), false);
+          return sharedScope(
+            holder,
+            async () => {
+              const current = await memoryDecision(holder).catch((error: unknown) => ({
+                allowed: failed(error),
+                primary: false,
+                revision: undefined,
+              }));
+              return hold(decide(current.allowed, current.revision), !current.primary);
+            },
+            true,
+          );
+        })().catch((error: unknown) =>
+          admit({ ...decide(failed(error), undefined), held: false, release }),
+        );
+      });
+  }
+
   const apps = async () => (await readers.apps?.()) ?? [];
   const core = () => readers.coreSkills?.() ?? [];
 
@@ -679,24 +754,36 @@ export function createCrewGuard(pool: Pool, ownerId: string, readers: CrewGuardR
       const kept = items.filter((item) => listed(agent.scope.skills, item.name));
       return kept.length ? kept : undefined;
     },
-    context(
+    async brief<T>(context: Pick<RuntimeContext, 'admitMemory'>, prepare: () => Promise<T>) {
+      const admission = await context.admitMemory?.();
+      try {
+        return !admission || admission.allowed ? await prepare() : undefined;
+      } finally {
+        admission?.release();
+      }
+    },
+    async context(
       agent: RuntimeAgent | undefined,
       context: Pick<
         RuntimeContext,
         'turnId' | 'connectedApps' | 'mcpServers' | 'learnedSkills' | 'publish' | 'createAudio'
       > &
         Partial<Pick<RuntimeContext, 'reply'>>,
-    ): Partial<RuntimeContext> {
-      if (agent?.place === 'note') return noteContext(agent, context.reply);
-      if (!agent || agent.primary) return {};
-      const { scope } = agent;
+    ): Promise<Partial<RuntimeContext>> {
       const turnId = context.turnId;
+      const memory: Partial<RuntimeContext> = {
+        admitMemory: memoryGate(turnId, Boolean(agent?.unread)),
+      };
+      if (agent?.place === 'note') return { ...memory, ...noteContext(agent, context.reply) };
+      if (!agent || agent.primary) return memory;
+      const { scope } = agent;
       const { publish, createAudio } = context;
       const current = async () => {
         const now = await acting(turnId);
         return now ? { ...agent, ...now, primary: false } : agent;
       };
       return {
+        ...memory,
         connectedApps: groupAllowed(scope, 'apps')
           ? context.connectedApps?.filter((app) => listed(scope.apps, app.slug))
           : [],

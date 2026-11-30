@@ -64,6 +64,31 @@ import type { ExecutionScope, WorkspaceCommandRecord } from '../shared/execution
 import type { MemoryBrief } from '../ports/memory-recall.ts';
 import { delimit } from './untrusted.ts';
 
+const admissionTimeout = 60_000;
+const admitMemory = (context: RuntimeContext) =>
+  context.admitMemory?.() ?? Promise.resolve({ allowed: true, release() {} });
+const noMemory = () => ({ memory: '', relatedConversation: [], memoryBrief: undefined });
+const carriesMemory = (
+  context: Pick<RuntimeContext, 'memory' | 'memoryBrief' | 'relatedConversation'>,
+) => Boolean(context.memory?.trim() || context.memoryBrief || context.relatedConversation?.length);
+function requestAdmission(admission: { allowed: boolean; held?: boolean; release(): void }) {
+  if (!admission.allowed || !admission.held) {
+    admission.release();
+    return () => true;
+  }
+  let expired = false;
+  const timer = setTimeout(() => {
+    expired = true;
+    admission.release();
+  }, admissionTimeout);
+  timer.unref?.();
+  return () => {
+    clearTimeout(timer);
+    admission.release();
+    return !expired;
+  };
+}
+
 const imageBytes = (5 * 1024 * 1024 * 3) / 4;
 function toolProgress() {
   const failures = new Map<string, { count: number; error: string }>();
@@ -835,6 +860,7 @@ export function createAgentRuntime(dependencies: {
       void pending.finally(() => activeToolCalls.delete(pending)).catch(() => {});
       return pending;
     };
+    let memoryAdmission: Awaited<ReturnType<typeof admitMemory>> | undefined;
     try {
       signal.throwIfAborted();
       const screenSources = () =>
@@ -1257,6 +1283,11 @@ export function createAgentRuntime(dependencies: {
         childTimer.unref?.();
         await context.emit('agent_start', title, { execution: source });
         let child: AgentSession | undefined;
+        const helperAdmission = await admitMemory(context);
+        const helperContext = helperAdmission.allowed
+          ? childContext
+          : { ...childContext, ...noMemory() };
+        const helperStarted = requestAdmission(helperAdmission);
         try {
           child = await agent.open({
             ...source,
@@ -1266,11 +1297,13 @@ export function createAgentRuntime(dependencies: {
             ...(context.modelChosen ? {} : { lighterEffort: true }),
             automatic: Boolean(context.automatic),
             ephemeral: true,
+            requestStarted: helperStarted,
+            memory: carriesMemory(helperContext),
             systemPrompt: childSystem(false),
-            ownerContext: ownerContext(childContext),
+            ownerContext: ownerContext(helperContext),
             compactInstructions: {
               systemPrompt: childSystem(true),
-              ownerContext: compactOwnerContext(childContext),
+              ownerContext: compactOwnerContext(helperContext),
             },
             allowTool: (name) => !toolRefusal(childAgent, name),
             tools: bind(
@@ -1362,6 +1395,7 @@ export function createAgentRuntime(dependencies: {
           assertActive();
           completed = true;
         } finally {
+          helperAdmission.release();
           clearTimeout(childTimer);
           if (child) children.delete(child);
           await Promise.resolve()
@@ -1477,6 +1511,16 @@ export function createAgentRuntime(dependencies: {
         return files.length ? { files, fallback } : undefined;
       };
       await context.emit('agent_start', 'Main agent', { execution });
+      memoryAdmission = await admitMemory(context);
+      if (!memoryAdmission.allowed) {
+        Object.assign(
+          context,
+          noMemory(),
+          memoryAdmission.contextRestart ? { contextRestart: memoryAdmission.contextRestart } : {},
+        );
+        compactInstructions.ownerContext = compactOwnerContext(context);
+      }
+      const requestStarted = requestAdmission(memoryAdmission);
       const opening = agent.open({
         ...execution,
         ...(context.model ? { model: context.model } : {}),
@@ -1487,6 +1531,8 @@ export function createAgentRuntime(dependencies: {
         contextRestart: context.contextRestart,
         ...(context.proactivity ? { restricted: true } : {}),
         newRequest: !context.resumed,
+        requestStarted,
+        memory: carriesMemory(context),
         ...(context.scheduleCache ? { scheduleCache: context.scheduleCache } : {}),
         ...(sessionId === threadId && !context.proactivity && dependencies.keepWarm
           ? { keepWarm: () => dependencies.keepWarm!(threadId) }
@@ -1779,6 +1825,7 @@ export function createAgentRuntime(dependencies: {
         ...(handoffBrowserId ? { handoffBrowserId } : {}),
       };
     } finally {
+      memoryAdmission?.release();
       stopped = true;
       completeStream();
       signal.removeEventListener('abort', abort);

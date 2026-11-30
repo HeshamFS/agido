@@ -531,6 +531,166 @@ test('Pi registers only the workspace and web tools the agent may use', async ()
   assert.equal(scoped.includes('nod_tool_search'), all.includes('nod_tool_search'));
 });
 
+test('a session that carried memory writes nothing to the workspace', async (t) => {
+  const { createPiAgent } = await import('../src/providers/pi/index.ts');
+  const { createAgentSession } = await import('@earendil-works/pi-coding-agent');
+  const { createAssistantMessageEventStream } = await import('@earendil-works/pi-ai');
+  const { fauxAssistantMessage } = await import('@earendil-works/pi-ai/providers/faux');
+  const lines = (marker: string) =>
+    Array.from({ length: 8000 }, (_, index) => `${marker} ${index}: synthetic line.`).join('\n');
+  type Call = { type: 'toolCall'; id: string; name: string; arguments: Record<string, unknown> };
+  const call = (id: string, name: string, args: Record<string, unknown>): Call => ({
+    type: 'toolCall',
+    id,
+    name,
+    arguments: args,
+  });
+  const apps = call('app', 'apps', { action: 'CALENDAR_LIST_EVENTS', args: {} });
+  const recall = call('recall', 'memory', {
+    action: 'history_search',
+    args: { query: 'synthetic' },
+  });
+  const failedRecall = call('script', 'codemode', {
+    code: 'try { await tools.memory({action:"history_search",args:{query:"synthetic"}}); } catch (error) { text(String(error)); } text(Array.from({length: 8000}, (_, index) => "Synthetic script marker " + index).join(" "));',
+  });
+  const turn = async (steps: Call[][], manage: () => Promise<unknown>) => {
+    const directory = await mkdtemp(join(tmpdir(), 'crew-spill-'));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    const written: string[] = [];
+    let round = 0;
+    const runtime = createAgentRuntime({
+      agent: createPiAgent({
+        provider: 'openai',
+        apiKey: 'fixture-key',
+        sessionRoot: join(directory, 'sessions'),
+        configRoot: join(directory, 'config'),
+        createSession: async (options) => {
+          const result = await createAgentSession(options);
+          result.session.agent.streamFunction = () => {
+            const step = steps[round++];
+            const message = fauxAssistantMessage(
+              (step ?? 'Done.') as Parameters<typeof fauxAssistantMessage>[0],
+              {
+                stopReason: step ? 'toolUse' : 'stop',
+              },
+            );
+            const stream = createAssistantMessageEventStream();
+            stream.push({ type: 'start', partial: message });
+            stream.push({ type: 'done', reason: step ? 'toolUse' : 'stop', message });
+            return stream;
+          };
+          return result;
+        },
+      }),
+      computer: fakeComputer(),
+      workspace: fakeWorkspace({
+        open: () => ({
+          path: '/fixture/workspace',
+          instructions: 'Fixture workspace only.',
+          exec: async (_command, options) => {
+            if (options?.input)
+              written.push(Buffer.from(String(options.input), 'base64').toString());
+            return { exitCode: 0 };
+          },
+        }),
+      }),
+    });
+    t.after(() => runtime.dispose());
+    const result = await runtime.runTurn({
+      threadId: 'test-' + randomUUID(),
+      sessionId: 'test-' + randomUUID(),
+      turnId: randomUUID(),
+      prompt: 'Synthetic spill check',
+      history: [],
+      workspacePath: directory,
+      signal: new AbortController().signal,
+      attachments: [],
+      emit: async () => {},
+      reply: async () => {},
+      delta: () => {},
+      publish: async () => {
+        throw new Error('Not used');
+      },
+      requestCredential: async () => ({ handoff: true }),
+      integration: async () => ({ text: lines('Synthetic calendar marker') }),
+      manage,
+    });
+    assert.equal(result.status, 'succeeded');
+    return written.join('\n');
+  };
+  const history = async () => ({ messages: [{ text: lines('Synthetic recall marker') }] });
+  assert.ok((await turn([[apps]], history)).includes('Synthetic calendar marker 7999'));
+  assert.equal(await turn([[recall], [apps]], history), '');
+  assert.equal(
+    await turn([[failedRecall], [apps]], async () => {
+      throw new Error('Synthetic history failure.');
+    }),
+    '',
+  );
+});
+
+test('only an admission that holds a changeable scope has a send deadline', async (t) => {
+  const outcome = async (held: boolean) => {
+    const directory = await mkdtemp(join(tmpdir(), 'crew-deadline-'));
+    let started: boolean | undefined;
+    const runtime = createAgentRuntime({
+      agent: {
+        open: async (options) => ({
+          resumed: false,
+          prompt: async () => {
+            t.mock.timers.tick(61_000);
+            started = options.requestStarted?.();
+            if (started === false) throw new Error('Synthetic request was not sent.');
+            options.onEvent({ type: 'final', text: 'Synthetic answer.' });
+          },
+          abort() {},
+          dispose() {},
+        }),
+        dispose() {},
+      },
+      computer: fakeComputer(),
+      workspace: fakeWorkspace(),
+    });
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    try {
+      const status = await runtime
+        .runTurn({
+          threadId: 'test-' + randomUUID(),
+          sessionId: 'test-' + randomUUID(),
+          turnId: randomUUID(),
+          prompt: 'Synthetic slow request',
+          history: [],
+          workspacePath: directory,
+          signal: new AbortController().signal,
+          attachments: [],
+          emit: async () => {},
+          reply: async () => {},
+          delta: () => {},
+          publish: async () => {
+            throw new Error('Not used');
+          },
+          requestCredential: async () => ({ handoff: true }),
+          integration: async () => ({}),
+          manage: async () => ({}),
+          admitMemory: async () => ({ allowed: true, held, release() {} }),
+        })
+        .then(
+          (result) => result.status,
+          () => 'thrown',
+        );
+      return { status, started };
+    } finally {
+      t.mock.timers.reset();
+      await runtime.dispose();
+      await rm(directory, { recursive: true, force: true });
+    }
+  };
+  assert.deepEqual(await outcome(false), { status: 'succeeded', started: true });
+  const changeable = await outcome(true);
+  assert.equal(changeable.started, false);
+  assert.notEqual(changeable.status, 'succeeded');
+});
+
 test(
   'crew agents are created, edited, archived and kept per owner',
   { skip: !process.env.TEST_DATABASE_URL, timeout: 600_000 },
@@ -3411,6 +3571,10 @@ async function agentChatCases(
     model?: string;
     place?: string;
     aborted: boolean;
+    resumed: boolean;
+    restart?: string;
+    helper: boolean;
+    memory?: boolean;
   };
   type Behaviour = (entry: Opened, emit: (event: AgentEvent) => void) => Promise<string | void>;
   const opened: Opened[] = [];
@@ -3431,14 +3595,24 @@ async function agentChatCases(
   const held: Behaviour = async (entry) => {
     await gate(entry.turnId).promise;
   };
+  const curations: string[] = [];
+  const piSessions = new Map<string, { opened: boolean; markers: Set<string> }>();
+  const dispatchPauses = new Map<string, { helper: boolean; run(): Promise<void> }>();
   const application = await createApplication(
     {
       models,
       agent: {
         async open(options) {
           let current: Opened | undefined;
+          const piSession = options.ephemeral ? undefined : piSessions.get(options.sessionId);
+          const restart = options.contextRestart;
+          const resumed = Boolean(
+            piSession?.opened && (!restart || piSession.markers.has(restart)),
+          );
+          if (piSession && !resumed) piSession.markers = new Set(restart ? [restart] : []);
+          if (piSession) piSession.opened = true;
           return {
-            resumed: false,
+            resumed,
             abort() {
               if (current) current.aborted = true;
               gate(options.turnId).release();
@@ -3452,6 +3626,14 @@ async function agentChatCases(
                   [options.turnId, ownerId],
                 )
               ).rows[0];
+              const paused = [...dispatchPauses].find(
+                ([key, pause]) =>
+                  String(row?.prompt ?? '').includes(key) &&
+                  pause.helper === Boolean(options.ephemeral),
+              );
+              if (paused) await paused[1].run();
+              if (options.requestStarted && !options.requestStarted())
+                throw new Error('Synthetic model request was not admitted.');
               current = {
                 turnId: options.turnId,
                 sessionId: options.sessionId,
@@ -3464,6 +3646,10 @@ async function agentChatCases(
                 model: options.model?.modelId,
                 place: row?.place ?? undefined,
                 aborted: false,
+                resumed,
+                restart,
+                helper: Boolean(options.ephemeral),
+                memory: options.memory,
               };
               opened.push(current);
               const marker = [...behaviours.keys()].find((key) => current!.prompt.includes(key));
@@ -3490,7 +3676,14 @@ async function agentChatCases(
       }),
       workspace: fakeWorkspace({ readArtifact: async () => Buffer.from('Synthetic report.') }),
       integrations: integrationProvider,
-      memoryCurator: { id: 'fixture', configured: true, curate: async () => ({}) },
+      memoryCurator: {
+        id: 'fixture',
+        configured: true,
+        curate: async (request) => {
+          curations.push(request.task);
+          return {};
+        },
+      },
       speech: {
         id: 'fixture',
         configured: false,
@@ -6031,6 +6224,535 @@ async function agentChatCases(
     await finished(allowed.json().turnId);
     assert.equal(await count(), before + 1, await answer(allowed.json().turnId));
   });
+
+  await t.test('memory reaches an agent only through its Memory group', async (memory) => {
+    const threadId = (await thread.activeThread()).id;
+    const saved = await request('POST', '/api/memory/notes', {
+      area: 'preferences',
+      text: 'Prefers synthetic birdwatching at dawn.',
+    });
+    assert.equal(saved.statusCode, 200, saved.body);
+    const recaller = await create({
+      name: 'Recaller',
+      role: 'Remembers things',
+      scope: { apps: [], tools: ['memory'], skills: [], mcp: [] },
+    });
+    await narrow(writer, allScope as unknown as Record<string, unknown>);
+    await narrow(inbox, { apps: [], tools: ['memory', 'apps'], skills: [], mcp: [] });
+    const words = new Map<string | undefined, string>([
+      [undefined, 'heron'],
+      [inbox, 'osprey'],
+      [writer, 'kestrel'],
+      [recaller, 'plover'],
+    ]);
+    for (const [agentId, word] of words) {
+      const seed = await send(`Synthetic ${word} sighting archive`, agentId);
+      assert.equal(seed.statusCode, 200, seed.body);
+      assert.equal((await finished(seed.json().turnId)).status, 'succeeded');
+    }
+    const restarted = (
+      await pool.query('SELECT chat_restarted_at FROM threads WHERE id=$1', [threadId])
+    ).rows[0].chat_restarted_at as Date | null;
+    await pool.query('UPDATE threads SET chat_restarted_at=clock_timestamp() WHERE id=$1', [
+      threadId,
+    ]);
+    memory.after(async () => {
+      await pool.query('UPDATE threads SET chat_restarted_at=$2 WHERE id=$1', [
+        threadId,
+        restarted,
+      ]);
+      await application.app.inject({
+        method: 'DELETE',
+        url: `/api/memory/notes/${saved.json().path}`,
+        headers,
+      });
+    });
+    await narrow(inbox, { apps: [], tools: ['apps'], skills: [], mcp: [] });
+    const recalls = () => curations.filter((task) => task === 'recall').length;
+    const marker = 'Request data (JSON):\n';
+    const requestOf = async (turnId: string) => {
+      const entry = await running(turnId);
+      const at = entry.text.indexOf(marker);
+      assert.ok(at >= 0, entry.text);
+      const data = entry.text.slice(at + marker.length);
+      return JSON.parse(data.slice(0, data.lastIndexOf('}') + 1)) as Record<string, unknown>;
+    };
+    const feeds = async (turnId: string, since: number) => {
+      const entry = await running(turnId);
+      const parsed = await requestOf(turnId);
+      return {
+        note: `${entry.system}\n${entry.owner}\n${entry.text}`.includes('birdwatching at dawn'),
+        brief: 'memoryForThisRequest' in parsed,
+        related: JSON.stringify(parsed.relatedConversation ?? []).includes('sighting archive'),
+        curated: recalls() > since,
+      };
+    };
+    const unfed = { note: false, brief: false, related: false, curated: false };
+    const chat = async (agentId: string | undefined, label: string) => {
+      const since = recalls();
+      const sent = await send(`Synthetic ${words.get(agentId)} birdwatching question`, agentId);
+      assert.equal(sent.statusCode, 200, sent.body);
+      assert.equal((await finished(sent.json().turnId, label)).status, 'succeeded');
+      return feeds(sent.json().turnId, since);
+    };
+    const { transaction } = await import('../src/server/transaction.ts');
+    const seeded = async (
+      agentId: string,
+      place: string,
+      word: string,
+      source = 'user',
+      background = false,
+    ) => {
+      const id = randomUUID();
+      const session = randomUUID();
+      const prompt = `Synthetic ${word} birdwatching ${place}`;
+      return transaction(async (client) => {
+        const bind = (turnId: string) =>
+          client.query(
+            'INSERT INTO crew_turns(turn_id,owner_id,agent_id,place,conversation_id) VALUES($1,$2,$3,$4,$5)',
+            [turnId, ownerId, agentId, place, session],
+          );
+        if (!background) {
+          const earlier = randomUUID();
+          await client.query(
+            `INSERT INTO turns(id,owner_id,thread_id,session_id,source,prompt,status,channel,background,created_at)
+           VALUES($1,$2,$3,$4,'user',$5,'succeeded','web',false,now())`,
+            [earlier, ownerId, threadId, session, `Synthetic ${word} sighting archive`],
+          );
+          await bind(earlier);
+          await client.query(
+            `INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id,created_at)
+           VALUES($1,$2,'user',$3,$4,$5,now())`,
+            [randomUUID(), ownerId, `Synthetic ${word} sighting archive`, threadId, earlier],
+          );
+          await client.query(
+            `INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id,created_at)
+           SELECT gen_random_uuid(),$1,'assistant','Synthetic filler '||n,$2,$3,
+             now()+n*interval '1 second'
+           FROM generate_series(1,30) n`,
+            [ownerId, threadId, earlier],
+          );
+        }
+        await client.query(
+          `INSERT INTO turns(id,owner_id,thread_id,session_id,source,prompt,status,channel,background)
+         VALUES($1,$2,$3,$4,$5,$6,'queued','web',$7)`,
+          [id, ownerId, threadId, session, source, prompt, background],
+        );
+        if (source === 'schedule')
+          await client.query(
+            `INSERT INTO schedule_runs(id,owner_id,schedule_id,schedule_revision,job_id,title,turn_id,scheduled_for,time_zone,authority)
+           VALUES($1,$2,$3,0,$4,'Synthetic birdwatching run',$5,now(),'UTC',
+             jsonb_build_object('messages',jsonb_build_array(jsonb_build_object('id',null,'at',now(),'text',$6::text))))`,
+            [randomUUID(), ownerId, randomUUID(), randomUUID(), id, prompt],
+          );
+        await bind(id);
+        const message = randomUUID();
+        await client.query(
+          `INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id) VALUES($1,$2,'user',$3,$4,$5)`,
+          [message, ownerId, prompt, threadId, id],
+        );
+        await client.query('UPDATE turns SET message_id=$2 WHERE id=$1', [id, message]);
+        return id;
+      }, pool);
+    };
+    const drained = async (turnId: string) => {
+      const since = recalls();
+      await transaction((client) => thread.wakeThreadAt(client, new Date()), pool);
+      assert.deepEqual(await finished(turnId), { status: 'succeeded', error: null });
+      return feeds(turnId, since);
+    };
+    const withoutMemory = { apps: 'all', tools: ['web', 'workspace'], skills: 'all', mcp: 'all' };
+    const faulty = async <T>(prefix: string, run: () => Promise<T>, only?: number) => {
+      const query = pool.query;
+      let seen = 0;
+      pool.query = function (this: typeof pool, ...input: unknown[]) {
+        if (
+          typeof input[0] === 'string' &&
+          input[0].startsWith(prefix) &&
+          (only === undefined || ++seen === only)
+        )
+          return Promise.reject(new Error('Synthetic crew read failure.'));
+        return (query as (...args: unknown[]) => unknown).apply(this, input);
+      } as typeof pool.query;
+      try {
+        return await run();
+      } finally {
+        pool.query = query;
+      }
+    };
+    const pause = (marker: string, helper: boolean) => {
+      const recorded = application.runtime.runTurn;
+      const reached = deferred<void>();
+      const release = deferred<void>();
+      application.runtime.runTurn = async (context) => {
+        if (context.prompt.includes(marker)) {
+          const emit = context.emit.bind(context) as (...args: unknown[]) => Promise<void>;
+          context.emit = (async (type: string, summary: string, ...rest: unknown[]) => {
+            if (type === 'agent_start' && (summary === 'Main agent') !== helper) {
+              reached.resolve();
+              await release.promise;
+            }
+            return emit(type, summary, ...rest);
+          }) as typeof context.emit;
+        }
+        return recorded(context);
+      };
+      return {
+        reached: reached.promise,
+        release() {
+          release.resolve();
+          application.runtime.runTurn = recorded;
+        },
+      };
+    };
+
+    await memory.test('an agent without the Memory group gets no memory in its chat', async () => {
+      assert.deepEqual(await chat(inbox, 'the Inbox chat'), unfed);
+    });
+
+    await memory.test('the session is told whether memory went with the request', async () => {
+      for (const [agentId, carried] of [
+        [inbox, false],
+        [writer, true],
+      ] as const) {
+        const sent = await send(`Synthetic ${words.get(agentId)} provenance question`, agentId);
+        assert.equal(sent.statusCode, 200, sent.body);
+        assert.equal((await finished(sent.json().turnId)).status, 'succeeded');
+        assert.equal((await running(sent.json().turnId)).memory, carried);
+      }
+    });
+
+    await memory.test('the primary and agents with the Memory group get memory', async () => {
+      const fed = { note: true, brief: true, related: true, curated: true };
+      assert.deepEqual(await chat(undefined, 'the main chat'), fed);
+      assert.deepEqual(await chat(writer, 'the Writer chat'), fed);
+      assert.deepEqual(await chat(recaller, 'the Recaller chat'), fed);
+    });
+
+    await memory.test('no place of an agent without the Memory group gets memory', async () => {
+      const fed = { note: true, brief: true, related: true, curated: true };
+      await narrow(inbox, { apps: [], tools: ['memory', 'apps'], skills: [], mcp: [] });
+      assert.deepEqual(await drained(await seeded(inbox, 'note', 'grebe')), fed);
+      assert.deepEqual(await drained(await seeded(inbox, 'group', 'avocet')), fed);
+      assert.deepEqual(await drained(await seeded(inbox, 'schedule', 'stilt', 'schedule', true)), {
+        note: true,
+        brief: false,
+        related: false,
+        curated: false,
+      });
+      await narrow(inbox, { apps: [], tools: ['apps'], skills: [], mcp: [] });
+      const since = recalls();
+      const started = await startTask(inbox, 'Synthetic osprey birdwatching task');
+      assert.deepEqual(await feeds(started.child.id, since), unfed);
+      assert.deepEqual(await feeds(started.chatTurn, since), unfed);
+      assert.deepEqual(await drained(await seeded(inbox, 'note', 'dunlin')), unfed);
+      assert.deepEqual(await drained(await seeded(inbox, 'group', 'curlew')), unfed);
+      assert.deepEqual(
+        await drained(await seeded(inbox, 'schedule', 'stint', 'schedule', true)),
+        unfed,
+      );
+    });
+
+    await memory.test('a scope narrowed before preparation stops the memory feed', async () => {
+      const recorded = application.runtime.runTurn;
+      const reached = deferred<void>();
+      const release = deferred<void>();
+      application.runtime.runTurn = async (context) => {
+        if (context.prompt.includes('Synthetic kestrel narrowed')) {
+          reached.resolve();
+          await release.promise;
+        }
+        return recorded(context);
+      };
+      try {
+        const since = recalls();
+        const sent = await send('Synthetic kestrel narrowed birdwatching question', writer);
+        assert.equal(sent.statusCode, 200, sent.body);
+        await reached.promise;
+        await narrow(writer, withoutMemory);
+        release.resolve();
+        assert.equal((await finished(sent.json().turnId)).status, 'succeeded');
+        assert.deepEqual(await feeds(sent.json().turnId, since), unfed);
+      } finally {
+        application.runtime.runTurn = recorded;
+        release.resolve();
+        await narrow(writer, allScope as unknown as Record<string, unknown>);
+      }
+    });
+
+    await memory.test('memory removed before the first model request is not sent', async () => {
+      const main = pause('Synthetic kestrel admitted', false);
+      try {
+        const sent = await send('Synthetic kestrel admitted birdwatching question', writer);
+        assert.equal(sent.statusCode, 200, sent.body);
+        await main.reached;
+        await narrow(writer, withoutMemory);
+        main.release();
+        assert.equal((await finished(sent.json().turnId)).status, 'succeeded');
+        const { note, brief, related } = await feeds(sent.json().turnId, 0);
+        assert.deepEqual({ note, brief, related }, { note: false, brief: false, related: false });
+      } finally {
+        main.release();
+        await narrow(writer, allScope as unknown as Record<string, unknown>);
+      }
+      let delegated: { text: string; error?: string; missing?: true } | undefined;
+      behaviours.set('Synthetic kestrel helper', async (entry) => {
+        if (!entry.helper)
+          delegated = await tool(entry, 'delegate', {
+            title: 'Synthetic kestrel lookup',
+            instruction: 'List nothing.',
+          });
+      });
+      const helper = pause('Synthetic kestrel helper', true);
+      try {
+        const sent = await send('Synthetic kestrel helper birdwatching question', writer);
+        assert.equal(sent.statusCode, 200, sent.body);
+        await helper.reached;
+        await narrow(writer, { ...withoutMemory, tools: ['web', 'workspace', 'helpers'] });
+        helper.release();
+        assert.equal((await finished(sent.json().turnId)).status, 'succeeded');
+        const parent = await running(sent.json().turnId);
+        const child = opened.findLast((entry) => entry.helper);
+        assert.ok(parent.owner.includes('birdwatching at dawn'));
+        assert.ok(child, JSON.stringify(delegated));
+        assert.ok(!child.owner.includes('birdwatching at dawn'), child.owner);
+      } finally {
+        helper.release();
+        await narrow(writer, allScope as unknown as Record<string, unknown>);
+      }
+    });
+
+    await memory.test('a chat that loses Memory continues in a fresh session', async () => {
+      const session = (await sessionOf(recaller))!;
+      piSessions.set(session, { opened: false, markers: new Set() });
+      const ask = async (text: string) => {
+        const since = recalls();
+        const sent = await send(text, recaller);
+        assert.equal(sent.statusCode, 200, sent.body);
+        assert.equal((await finished(sent.json().turnId)).status, 'succeeded');
+        return {
+          entry: await running(sent.json().turnId),
+          request: await requestOf(sent.json().turnId),
+          feeds: await feeds(sent.json().turnId, since),
+        };
+      };
+      try {
+        await ask('Synthetic plover session one');
+        const second = await ask('Synthetic plover session two');
+        assert.equal(second.entry.resumed, true);
+        assert.equal(second.feeds.note, true);
+        await narrow(recaller, { apps: [], tools: ['web'], skills: [], mcp: [] });
+        const third = await ask('Synthetic plover session three');
+        assert.equal(third.entry.resumed, false);
+        assert.match(third.entry.restart ?? '', /^memory-off:/);
+        assert.deepEqual(third.feeds, unfed);
+        assert.ok(
+          JSON.stringify(third.request.recentConversation).includes('Synthetic plover session two'),
+        );
+        const fourth = await ask('Synthetic plover session four');
+        assert.equal(fourth.entry.resumed, true);
+        assert.equal(fourth.entry.restart, third.entry.restart);
+        assert.deepEqual(fourth.feeds, unfed);
+      } finally {
+        piSessions.delete(session);
+        await narrow(recaller, { apps: [], tools: ['memory'], skills: [], mcp: [] });
+      }
+    });
+
+    await memory.test('a failed or missing agent lookup gives no memory', async () => {
+      assert.deepEqual(
+        await faulty('SELECT ct.agent_id,ct.turn_id IS NOT NULL AS bound', () =>
+          chat(recaller, 'the Recaller chat with a failed read'),
+        ),
+        unfed,
+      );
+      assert.deepEqual(await drained(await seeded(randomUUID(), 'chat', 'heron')), unfed);
+    });
+
+    await memory.test('an unreadable agent profile runs without memory or apps', async () => {
+      const since = recalls();
+      const sent = await faulty('SELECT ct.agent_id AS bound,a.id', async () => {
+        const sent = await send('Synthetic kestrel unread birdwatching question', writer);
+        assert.equal(sent.statusCode, 200, sent.body);
+        assert.equal((await finished(sent.json().turnId)).status, 'succeeded');
+        return sent;
+      });
+      const entry = await running(sent.json().turnId);
+      const names = entry.tools.map((item) => item.name);
+      for (const name of [
+        'memory',
+        'apps',
+        'manage_apps',
+        'nod',
+        'computer',
+        'browser',
+        'delegate',
+      ])
+        assert.ok(!names.includes(name), name);
+      assert.deepEqual(await feeds(sent.json().turnId, since), unfed);
+    });
+    await memory.test('a roster that cannot be read runs without memory or apps', async () => {
+      const since = recalls();
+      const sent = await faulty(
+        'SELECT name,role FROM crew_agents WHERE owner_id=$1 AND archived_at IS NULL',
+        async () => {
+          const sent = await send('Synthetic kestrel roster birdwatching question', writer);
+          assert.equal(sent.statusCode, 200, sent.body);
+          assert.equal((await finished(sent.json().turnId)).status, 'succeeded');
+          return sent;
+        },
+      );
+      const names = (await running(sent.json().turnId)).tools.map((item) => item.name);
+      for (const name of ['memory', 'apps', 'manage_apps', 'nod', 'computer', 'browser'])
+        assert.ok(!names.includes(name), name);
+      assert.deepEqual(await feeds(sent.json().turnId, since), unfed);
+    });
+
+    await memory.test('one failed Memory read denies memory for the rest of the turn', async () => {
+      const holderRead = 'SELECT ct.agent_id,ct.turn_id IS NOT NULL AS bound';
+      const session = (await sessionOf(recaller))!;
+      piSessions.set(session, { opened: false, markers: new Set() });
+      try {
+        assert.deepEqual(await chat(recaller, 'the Recaller chat'), {
+          note: true,
+          brief: true,
+          related: true,
+          curated: true,
+        });
+        for (const only of [1, 2]) {
+          const since = recalls();
+          const sent = await faulty(
+            holderRead,
+            async () => {
+              const sent = await send(`Synthetic plover failure ${only} question`, recaller);
+              assert.equal(sent.statusCode, 200, sent.body);
+              assert.equal((await finished(sent.json().turnId)).status, 'succeeded');
+              return sent;
+            },
+            only,
+          );
+          const entry = await running(sent.json().turnId);
+          const { curated, ...sent2 } = await feeds(sent.json().turnId, since);
+          assert.deepEqual(sent2, { note: false, brief: false, related: false }, `read ${only}`);
+          assert.equal(curated, only === 2, `read ${only}`);
+          assert.equal(entry.resumed, false, `read ${only}`);
+          assert.match(entry.restart ?? '', /^memory-off:unread:/, `read ${only}`);
+        }
+      } finally {
+        piSessions.delete(session);
+      }
+    });
+
+    await memory.test('Memory granted before preparation feeds that turn', async () => {
+      await narrow(writer, withoutMemory);
+      const recorded = application.runtime.runTurn;
+      const reached = deferred<void>();
+      const release = deferred<void>();
+      application.runtime.runTurn = async (context) => {
+        if (context.prompt.includes('Synthetic kestrel granted')) {
+          reached.resolve();
+          await release.promise;
+        }
+        return recorded(context);
+      };
+      try {
+        const since = recalls();
+        const sent = await send('Synthetic kestrel granted birdwatching question', writer);
+        assert.equal(sent.statusCode, 200, sent.body);
+        await reached.promise;
+        await narrow(writer, allScope as unknown as Record<string, unknown>);
+        release.resolve();
+        assert.equal((await finished(sent.json().turnId)).status, 'succeeded');
+        assert.deepEqual(await feeds(sent.json().turnId, since), {
+          note: true,
+          brief: true,
+          related: true,
+          curated: true,
+        });
+      } finally {
+        application.runtime.runTurn = recorded;
+        release.resolve();
+        await narrow(writer, allScope as unknown as Record<string, unknown>);
+      }
+    });
+
+    await memory.test('a scope edit waits until an admitted request is sent', async () => {
+      const edited = async (marker: string, helper: boolean, scope: Record<string, unknown>) => {
+        const reached = deferred<void>();
+        const release = deferred<void>();
+        dispatchPauses.set(marker, {
+          helper,
+          run: async () => {
+            reached.resolve();
+            await release.promise;
+          },
+        });
+        try {
+          const sent = await send(`${marker} birdwatching question`, writer);
+          assert.equal(sent.statusCode, 200, sent.body);
+          await reached.promise;
+          await delay(1500);
+          let saved = false;
+          const saving = narrow(writer, scope).then(() => {
+            saved = true;
+          });
+          await delay(1500);
+          const savedBeforeSend = saved;
+          release.resolve();
+          await saving;
+          assert.equal((await finished(sent.json().turnId)).status, 'succeeded');
+          return { savedBeforeSend, turnId: sent.json().turnId as string };
+        } finally {
+          dispatchPauses.delete(marker);
+          release.resolve();
+          await narrow(writer, allScope as unknown as Record<string, unknown>);
+        }
+      };
+      const main = await edited('Synthetic kestrel dispatch', false, withoutMemory);
+      assert.equal(main.savedBeforeSend, false);
+      assert.ok((await running(main.turnId)).owner.includes('birdwatching at dawn'));
+      behaviours.set('Synthetic kestrel helper dispatch', async (entry) => {
+        if (!entry.helper)
+          await tool(entry, 'delegate', {
+            title: 'Synthetic kestrel lookup',
+            instruction: 'List nothing.',
+          });
+      });
+      const helper = await edited('Synthetic kestrel helper dispatch', true, {
+        ...withoutMemory,
+        tools: ['web', 'workspace', 'helpers'],
+      });
+      assert.equal(helper.savedBeforeSend, false);
+      const child = opened.findLast((entry) => entry.helper && entry.turnId === helper.turnId);
+      assert.ok(child);
+      assert.ok(child.owner.includes('birdwatching at dawn'));
+    });
+    await memory.test('only an agent whose scope can change holds its request', async () => {
+      const recorded = application.runtime.runTurn;
+      const held = new Map<string, boolean | undefined>();
+      application.runtime.runTurn = async (context) => {
+        if (context.prompt.includes('Synthetic deadline')) {
+          const admission = await context.admitMemory!();
+          held.set(context.prompt.includes('primary') ? 'primary' : 'agent', admission.held);
+          admission.release();
+        }
+        return recorded(context);
+      };
+      try {
+        for (const [text, agentId] of [
+          ['Synthetic deadline primary question', undefined],
+          ['Synthetic deadline agent question', writer],
+        ] as const) {
+          const sent = await send(text, agentId);
+          assert.equal(sent.statusCode, 200, sent.body);
+          assert.equal((await finished(sent.json().turnId)).status, 'succeeded');
+        }
+      } finally {
+        application.runtime.runTurn = recorded;
+      }
+      assert.deepEqual(Object.fromEntries(held), { primary: false, agent: true });
+    });
+  });
   return close;
 }
 
@@ -6293,7 +7015,7 @@ async function scopeCases(t: TestContext, db: typeof import('../src/server/db.ts
       scope,
       roster: [],
     });
-    const scoped = guard.context(
+    const scoped = await guard.context(
       profile(courier, 'Courier', {
         apps: ['gmail'],
         tools: ['apps', 'memory'],
@@ -6318,18 +7040,23 @@ async function scopeCases(t: TestContext, db: typeof import('../src/server/db.ts
       scoped.learnedSkills!.map((skill) => skill.name),
       ['synthetic-sorting'],
     );
-    const allowed = guard.context(
+    const allowed = await guard.context(
       profile(rover, 'Rover', { apps: [], tools: ['workspace'], skills: [], mcp: [] }),
       callbacks(roverTurn.turnId),
     );
     await allowed.publish!('synthetic-note.txt');
     await allowed.createAudio!('Synthetic audio');
     assert.equal(made, 2);
-    assert.deepEqual(guard.context(undefined, callbacks(generalistTurn.turnId)), {});
     assert.deepEqual(
-      guard.context(
-        profile(rover, 'Rover', { apps: 'all', tools: ['workspace'], skills: [], mcp: [] }),
-        callbacks(roverTurn.turnId),
+      Object.keys(await guard.context(undefined, callbacks(generalistTurn.turnId))),
+      ['admitMemory'],
+    );
+    assert.deepEqual(
+      (
+        await guard.context(
+          profile(rover, 'Rover', { apps: 'all', tools: ['workspace'], skills: [], mcp: [] }),
+          callbacks(roverTurn.turnId),
+        )
       ).connectedApps,
       [],
     );
@@ -6615,18 +7342,20 @@ async function scopeCases(t: TestContext, db: typeof import('../src/server/db.ts
     );
     assert.equal(await guard.overlays(courierTurn, [{ name: 'synthetic-travel' }]), undefined);
     await assert.rejects(
-      guard.context(
-        {
-          id: archivist,
-          name: 'Archivist',
-          role: '',
-          persona: '',
-          primary: false,
-          place: 'chat',
-          scope: allScope,
-          roster: [],
-        },
-        { turnId: archivedTurn.turnId, publish: async () => ({}) as never },
+      (
+        await guard.context(
+          {
+            id: archivist,
+            name: 'Archivist',
+            role: '',
+            persona: '',
+            primary: false,
+            place: 'chat',
+            scope: allScope,
+            roster: [],
+          },
+          { turnId: archivedTurn.turnId, publish: async () => ({}) as never },
+        )
       ).withScope!('send_message', {}, async () => 'Synthetic run'),
       /Archivist is archived/,
     );
@@ -6687,7 +7416,7 @@ async function scopeCases(t: TestContext, db: typeof import('../src/server/db.ts
         operation,
       );
     assert.deepEqual(calls, []);
-    const scoped = guard.context(
+    const scoped = await guard.context(
       {
         id: broken,
         name: 'Broken',
@@ -6983,7 +7712,7 @@ async function scopeCases(t: TestContext, db: typeof import('../src/server/db.ts
       mcp: [],
     });
     const runnerTurn = await turn(runner);
-    const scoped = guard.context(
+    const scoped = await guard.context(
       {
         id: runner,
         name: 'Runner',

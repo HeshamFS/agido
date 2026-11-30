@@ -10,6 +10,7 @@ export interface RuntimeAgent {
   place: CrewPlace;
   scope: CrewScope;
   archived?: boolean;
+  unread?: boolean;
   roster: Array<{ name: string; role: string }>;
   group?: { name: string; lead: string; members: Array<{ name: string; role: string }> };
 }
