@@ -183,7 +183,7 @@ A group is a chat with you and 2 to 6 of your agents, such as "Applications" wit
 
 In a group chat you address a member with `@` and its name, such as "@Writer tighten the second paragraph" or "@Job Hunter is the Leiden post still open?". Capital letters do not matter, and a name with a space is written as it is.
 
-- **Who answers**: the first member you mention answers. "@Writer and @Job Hunter, check the second paragraph" goes to Writer; Job Hunter joins only if Writer sends it a note. A message that mentions no member goes to the lead, also when it mentions an agent that is not in the group.
+- **Who answers**: the first member you mention answers. "@Writer and @Job Hunter, check the second paragraph" goes to Writer; Job Hunter joins only if Writer sends it a note. A message that mentions no member goes to the lead, also when it mentions an agent that is not in the group. A mention always names the agent with the longest matching name, so "@Job Hunter" never reaches a member called Job.
 - **Replies and choices**: a reply to a member's message without a mention goes to that member, or to the lead when that agent is no longer in the group. Choosing an option on a member's question card answers that member, and only while it is still in the group. When a member asks you something, your next message to that member answers it; a message to another member leaves the question open.
 - **Order**: messages are answered one at a time, in the order you wrote them. The member is fixed when you send the message, and work for one member never takes in a message you wrote to another.
 - **No approvals in a group**: anything that would need your approval is refused with "This needs your approval: ask in Writer's own chat.", and no approval card appears. Sign-in and payments are refused the same way, and a member cannot start tasks or use your computer or local files in a group. This keeps every approval in the chat of the agent that asks for it, where a "yes" counts only for that agent.
@@ -194,6 +194,8 @@ In a group chat you address a member with `@` and its name, such as "@Writer tig
 - **Attention**: a group shows the count of replies you have not read, cleared by opening it. A member answering in a group shows **Working**, and the cost counts for that member.
 - `/clear` works only in the main chat. In a group it is refused and clears nothing.
 - A group's answers show only in the group, also while they stream, and never in the members' own chats.
+- When a member asks you a question in a group, it stays open until you answer that member: messages to other members neither close its choice card nor clear its **Needs you**.
+- History search and the memory an agent recalls on its own read only the conversation the agent is working in: its own chat, the group, or for a delegated task also the chat that handed it over. Only the primary agent in the main chat searches every conversation.
 
 ## Archive and restore
 

@@ -81,11 +81,10 @@ async function groupMembers(client: Query, ownerId: string, sessionId: string) {
   if (!group)
     throw crewFailure(409, 'This group is archived or no longer exists, so nothing was sent.');
   const { rows } = await client.query<{ id: string; name: string }>(
-    `SELECT id,name FROM crew_agents WHERE owner_id=$1 AND id=ANY($2::uuid[]) AND archived_at IS NULL
-     ORDER BY id`,
-    [ownerId, group.members],
+    'SELECT id,name FROM crew_agents WHERE owner_id=$1 AND archived_at IS NULL ORDER BY id',
+    [ownerId],
   );
-  return { lead: group.lead, members: rows };
+  return { lead: group.lead, members: group.members, agents: rows };
 }
 
 export async function groupMessageBinding(
@@ -95,7 +94,7 @@ export async function groupMessageBinding(
   text: string,
   replyToMessageId: string | undefined,
 ): Promise<TurnBinding> {
-  const { lead, members } = await groupMembers(client, ownerId, sessionId);
+  const { lead, members, agents } = await groupMembers(client, ownerId, sessionId);
   const replied = replyToMessageId
     ? (
         await client.query<{ agent_id: string | null }>(
@@ -107,7 +106,7 @@ export async function groupMessageBinding(
       ).rows[0]?.agent_id
     : undefined;
   return {
-    agentId: groupAddressee(text, members, lead, replied),
+    agentId: groupAddressee(text, agents, members, lead, replied),
     place: 'group',
     conversationId: sessionId,
   };
@@ -129,7 +128,9 @@ export async function groupCardBinding(
     )
   ).rows[0]?.agent_id;
   if (!agentId) throw crewFailure(404, groupCardError);
-  return { agentId, place: 'group', conversationId: sessionId };
+  const binding: TurnBinding = { agentId, place: 'group', conversationId: sessionId };
+  await admitAgent(client, ownerId, binding);
+  return binding;
 }
 
 interface ChatRow {
@@ -466,6 +467,16 @@ export async function reactionWakes(
   messageId: string,
   source: { conversationId?: string; agentId?: string },
 ) {
+  if (!source.agentId && source.conversationId) {
+    const group = (
+      await client.query<{ name: string; archived: boolean }>(
+        `SELECT name,archived_at IS NOT NULL AS archived FROM crew_groups
+         WHERE owner_id=$1 AND session_id=$2 FOR SHARE`,
+        [ownerId, source.conversationId],
+      )
+    ).rows[0];
+    if (group?.archived) throw crewFailure(409, archivedGroupError(group.name));
+  }
   if (!source.agentId)
     return Boolean(
       (

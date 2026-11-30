@@ -947,8 +947,11 @@ export async function submitUserMessage(
     if (options.clientMessageId) {
       const previous = (
         await client.query(
-          'SELECT id,owner_id,role,text,display_text,audio_caption,thread_id,turn_id,attachments,reply_to_message_id,reply_quote,question_answer,card_choice,approval_answer,(SELECT a.id FROM approvals a WHERE a.execution_turn_id=messages.turn_id AND a.owner_id=messages.owner_id LIMIT 1) AS approval_id FROM messages WHERE id=$1',
-          [options.clientMessageId],
+          `SELECT id,owner_id,role,text,display_text,audio_caption,thread_id,turn_id,attachments,reply_to_message_id,reply_quote,question_answer,card_choice,approval_answer,(SELECT a.id FROM approvals a WHERE a.execution_turn_id=messages.turn_id AND a.owner_id=messages.owner_id LIMIT 1) AS approval_id,${visibleInSql('messages.owner_id', 'messages.turn_id', 'messages.thread_id', '$2::uuid')} AS visible FROM messages WHERE id=$1`,
+          [
+            options.clientMessageId,
+            options.binding?.conversationId ?? options.conversationId ?? thread.id,
+          ],
         )
       ).rows[0];
       if (previous) {
@@ -956,6 +959,7 @@ export async function submitUserMessage(
           previous.owner_id !== ownerId ||
           previous.role !== 'user' ||
           previous.thread_id !== thread.id ||
+          !previous.visible ||
           previous.text !== text ||
           previous.display_text !== (options.displayText ?? null) ||
           previous.audio_caption !== (options.audioCaption ?? null) ||
@@ -1254,8 +1258,8 @@ export async function cancelTurns(
     scope.background ?? false,
     scope.turnIds ?? null,
   ];
-  const candidates = await client.query<{ id: string; live: boolean }>(
-    `SELECT u.id,u.status<>'waiting' OR NOT ${laterSupersedingTurnSql} AS live FROM turns u
+  const candidates = await client.query<{ id: string; live: boolean; owned: boolean }>(
+    `SELECT u.id,u.status<>'waiting' OR NOT ${laterSupersedingTurnSql} AS live,u.status<>'queued' AS owned FROM turns u
      WHERE u.thread_id=$1 AND u.owner_id=$2 AND ($3::uuid IS NULL OR u.session_id=$3) AND (NOT $4 OR u.session_id<>$1) AND ($5::uuid[] IS NULL OR u.id=ANY($5::uuid[])) AND u.status IN ('queued','running','waiting')`,
     values,
   );
@@ -1295,14 +1299,32 @@ export async function cancelTurns(
       for (const _task of tasks)
         capture?.({ event: 'task_finished', properties: { status: 'cancelled', actor } });
     });
+  const sessions = [
+    ...new Set(
+      current.rows
+        .filter(
+          (row) =>
+            !scope.turnIds || candidates.rows.some(({ id, owned }) => id === row.id && owned),
+        )
+        .map((row) => row.session_id as string)
+        .filter((id) => id !== threadId),
+    ),
+  ];
+  const surviving = scope.turnIds
+    ? new Set(
+        (
+          await client.query<{ session_id: string }>(
+            `SELECT DISTINCT session_id FROM turns
+             WHERE owner_id=$1 AND session_id=ANY($2::uuid[]) AND status IN ('running','waiting')`,
+            [ownerId, sessions],
+          )
+        ).rows.map((row) => row.session_id),
+      )
+    : new Set<string>();
   return {
     tasks,
     ids: current.rows.map((row) => row.id as string),
-    browsers: [
-      ...new Set(
-        current.rows.map((row) => row.session_id as string).filter((id) => id !== threadId),
-      ),
-    ],
+    browsers: sessions.filter((id) => !surviving.has(id)),
   };
 }
 
@@ -3289,7 +3311,7 @@ ${withheld}`;
     }
     await current(async (client) => {
       if (result.status === 'succeeded') {
-        await cardInteractions.fulfillSession(client, turn.session_id);
+        await cardInteractions.fulfillSession(client, turn.session_id, turnId);
         return finishTurn(client, turnId, 'succeeded');
       }
       const waiting = await finishTurn(client, turnId, 'waiting', {

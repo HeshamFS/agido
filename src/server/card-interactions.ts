@@ -1,4 +1,6 @@
+// Modified by Hesham Salama: see MODIFICATIONS.md
 import { randomUUID } from 'node:crypto';
+import { otherGroupMemberSql } from './crew/bindings.ts';
 import type { Pool, PoolClient } from 'pg';
 import { z } from 'zod';
 
@@ -126,18 +128,24 @@ export function createCardInteractions(pool: Pool, ownerId: string) {
     status: 'superseded' | 'cancelled' = 'superseded',
   ) {
     await client.query(
-      `UPDATE card_interactions SET status=$4,updated_at=now()
-       WHERE owner_id=$1 AND session_id=$2 AND status='open'
-         AND ($3::uuid IS NULL OR turn_id IS DISTINCT FROM $3)`,
+      `UPDATE card_interactions ci SET status=$4,updated_at=now()
+       WHERE ci.owner_id=$1 AND ci.session_id=$2 AND ci.status='open'
+         AND ($3::uuid IS NULL OR (ci.turn_id IS DISTINCT FROM $3
+           AND NOT ${otherGroupMemberSql('ci.owner_id', 'ci.turn_id', '$3::uuid')}))`,
       [ownerId, sessionId, exceptTurnId ?? null, status],
     );
   }
 
-  async function fulfillSession(client: Pick<PoolClient, 'query'>, sessionId: string) {
+  async function fulfillSession(
+    client: Pick<PoolClient, 'query'>,
+    sessionId: string,
+    turnId?: string,
+  ) {
     await client.query(
-      `UPDATE card_interactions SET status='fulfilled',updated_at=now()
-       WHERE owner_id=$1 AND session_id=$2 AND status='selected'`,
-      [ownerId, sessionId],
+      `UPDATE card_interactions ci SET status='fulfilled',updated_at=now()
+       WHERE ci.owner_id=$1 AND ci.session_id=$2 AND ci.status='selected'
+         AND ($3::uuid IS NULL OR NOT ${otherGroupMemberSql('ci.owner_id', 'ci.turn_id', '$3::uuid')})`,
+      [ownerId, sessionId, turnId ?? null],
     );
   }
 

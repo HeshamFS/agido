@@ -101,26 +101,32 @@ test('recalled messages are dropped when the turn has no source message', async 
 });
 
 test('the first mentioned member answers, otherwise the replied member or the lead', () => {
-  const members = [
+  const agents = [
     { id: 'writer', name: 'Writer' },
     { id: 'hunter', name: 'Job Hunter' },
     { id: 'job', name: 'Job' },
+    { id: 'inbox', name: 'Inbox' },
+    { id: 'sigma', name: 'ΟΣ' },
   ];
-  const cases: Array<[string, string | null, string]> = [
-    ['@Writer tighten the second paragraph', null, 'writer'],
-    ['@Job Hunter is the Leiden post still open?', null, 'hunter'],
-    ['@job hunter, lower case', null, 'hunter'],
-    ['@Job, the short name', null, 'job'],
-    ['@writer and @Job Hunter, check the second paragraph', null, 'writer'],
-    ['@Inbox sort the mail, then @Job Hunter look', null, 'hunter'],
-    ["What's next?", null, 'lead'],
-    ['@Inbox sort the landlord mail', null, 'lead'],
-    ['mail me at someone@Writer.example', null, 'lead'],
-    ['@Writers is no member', null, 'lead'],
-    ['no mention in this reply', 'writer', 'writer'],
-    ['no mention in this reply', 'inbox', 'lead'],
-    ['@Job Hunter wins over the reply', 'writer', 'hunter'],
+  const cases: Array<[string, string[], string | null, string]> = [
+    ['@Writer tighten the second paragraph', ['writer', 'hunter'], null, 'writer'],
+    ['@Job Hunter is the Leiden post still open?', ['writer', 'hunter'], null, 'hunter'],
+    ['@job hunter, lower case', ['writer', 'hunter'], null, 'hunter'],
+    ['@Job, the short name', ['writer', 'job'], null, 'job'],
+    ['@Job Hunter check the posting', ['writer', 'job'], null, 'lead'],
+    ['@Job Hunter look, then @Writer read', ['writer', 'job'], null, 'writer'],
+    ['@writer and @Job Hunter, check the second paragraph', ['writer', 'hunter'], null, 'writer'],
+    ['@Inbox sort the mail, then @Job Hunter look', ['writer', 'hunter'], null, 'hunter'],
+    ["What's next?", ['writer', 'hunter'], null, 'lead'],
+    ['@Inbox sort the landlord mail', ['writer', 'hunter'], null, 'lead'],
+    ['mail me at someone@Writer.example', ['writer', 'hunter'], null, 'lead'],
+    ['@Writers is no member', ['writer', 'hunter'], null, 'lead'],
+    ['@οσ please', ['writer', 'sigma'], null, 'sigma'],
+    ['@ΟΣ please', ['writer', 'sigma'], null, 'sigma'],
+    ['no mention in this reply', ['writer', 'hunter'], 'writer', 'writer'],
+    ['no mention in this reply', ['writer', 'hunter'], 'inbox', 'lead'],
+    ['@Job Hunter wins over the reply', ['writer', 'hunter'], 'writer', 'hunter'],
   ];
-  for (const [text, replied, expected] of cases)
-    assert.equal(groupAddressee(text, members, 'lead', replied), expected, text);
+  for (const [text, members, replied, expected] of cases)
+    assert.equal(groupAddressee(text, agents, members, 'lead', replied), expected, text);
 });

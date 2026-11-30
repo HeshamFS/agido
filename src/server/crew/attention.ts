@@ -5,6 +5,7 @@ import {
   type CrewAgent,
 } from '../../shared/crew/contract.ts';
 import { laterSupersedingTurnSql, waitingTurnSql } from '../turn-chain.ts';
+import { otherGroupMemberSql, withMemberSupersession } from './bindings.ts';
 import {
   archivedError,
   archivedGroupError,
@@ -30,13 +31,24 @@ export function attentionState(
   return unread > 0 ? 'unread' : 'idle';
 }
 
+const memberWaitingSql = (() => {
+  const waiting = waitingTurnSql('u');
+  const newer = 'newer.started_at>=u.started_at';
+  if (!waiting.includes(newer))
+    throw new Error('The waiting-turn predicate changed, so the crew member rule cannot apply.');
+  return waiting.replace(
+    newer,
+    `(${newer} AND NOT ${otherGroupMemberSql('u.owner_id', 'newer.id', 'u.id')})`,
+  );
+})();
+
 export async function readAttention(pool: Pool, ownerId: string) {
   const [flags, unread, groupUnread] = await Promise.all([
     pool.query<{ agent_id: string | null; needs: boolean; working: boolean }>(
       `SELECT ct.agent_id,
-         COALESCE(bool_or((${waitingTurnSql('u')}) AND CASE u.waiting_reason
+         COALESCE(bool_or((${memberWaitingSql}) AND CASE u.waiting_reason
            WHEN 'approval' THEN EXISTS (SELECT 1 FROM approvals p WHERE p.owner_id=u.owner_id AND p.turn_id=u.id AND p.status='pending')
-           WHEN 'question' THEN NOT ${laterSupersedingTurnSql}
+           WHEN 'question' THEN NOT ${withMemberSupersession(laterSupersedingTurnSql, laterSupersedingTurnSql)}
            ELSE true END),false) AS needs,
          COALESCE(bool_or(u.status IN ('queued','running')),false) AS working
        FROM turns u

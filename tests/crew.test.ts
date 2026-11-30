@@ -2779,6 +2779,63 @@ async function turnBindingCases(
     assert.equal(left.error, unboundTurnError);
   });
 
+  await t.test('the worker opens no group turn its member or group cannot take', async () => {
+    const { groupMemberError, groupMemberRequiredError, archivedGroupError, missingGroupError } =
+      await import('../src/server/crew/admission.ts');
+    const threadId = (await thread.activeThread()).id;
+    const open = await session(null, 'group');
+    const closed = await session(null, 'group');
+    const former = await session(null, 'group');
+    await pool.query('UPDATE crew_groups SET archived_at=now() WHERE session_id=$1', [closed]);
+    await pool.query('UPDATE crew_groups SET members=$2::uuid[] WHERE session_id=$1', [
+      former,
+      [writer, inbox],
+    ]);
+    const groupName = async (sessionId: string) =>
+      (await pool.query('SELECT name FROM crew_groups WHERE session_id=$1', [sessionId])).rows[0]
+        .name as string;
+    const queued = (
+      prompt: string,
+      sessionId: string,
+      agent: string | null,
+      conversation = sessionId,
+    ) =>
+      seedTurn(threadId, {
+        session: sessionId,
+        status: 'queued',
+        prompt,
+        created: new Date(),
+        bound: { agent, place: 'group', conversation },
+      });
+    const cases: Array<[string, string]> = [
+      [await queued('Synthetic group turn with no member', open, null), groupMemberRequiredError],
+      [
+        await queued('Synthetic group turn of a former member', former, jobHunter),
+        groupMemberError('Job Hunter', await groupName(former)),
+      ],
+      [
+        await queued('Synthetic group turn in a closed group', closed, writer),
+        archivedGroupError(await groupName(closed)),
+      ],
+      [
+        await queued('Synthetic group turn outside its group', randomUUID(), writer, open),
+        missingGroupError,
+      ],
+    ];
+    const wake = await thread.submitUserMessage('Synthetic wake for group admission');
+    await ran('Synthetic wake for group admission', wake.turnId);
+    for (const [turnId, reason] of cases) {
+      const left = await until(
+        () => statusOf(turnId),
+        (row) => row.status !== 'queued' && row.status !== 'running',
+        reason,
+      );
+      assert.equal(left.status, 'failed', reason);
+      assert.equal(left.error, `${reason} This work was stopped. Nothing was sent or changed.`);
+      assert.deepEqual(reached(turnId), [], reason);
+    }
+  });
+
   await thread.stopThreadWorkers();
 
   await t.test('after activation a turn without a crew record never reaches Pi', async () => {
@@ -5782,7 +5839,15 @@ async function agentChatCases(
   await t.test('the wired trust check refuses an approval in a group turn', async () => {
     const { approvalPlaceError } = await import('../src/server/crew/guard.ts');
     const threadId = (await thread.activeThread()).id;
-    const session = randomUUID();
+    const room = await request('POST', '/api/crew/groups', {
+      name: 'Wired Trust Room',
+      members: [writer, await create({ name: 'Wired Partner' })],
+    });
+    assert.equal(room.statusCode, 201, room.body);
+    const { id: roomId, sessionId: session } = room.json().group as {
+      id: string;
+      sessionId: string;
+    };
     const queued = randomUUID();
     await pool.query(
       `INSERT INTO turns(id,owner_id,thread_id,session_id,source,prompt,status,channel)
@@ -5813,6 +5878,7 @@ async function agentChatCases(
         .rows[0].n,
       0,
     );
+    assert.equal((await request('POST', `/api/crew/groups/${roomId}/archive`)).statusCode, 200);
   });
 
   await t.test('the wired wake-check evaluator reads nothing once the scope narrows', async () => {
@@ -8958,6 +9024,7 @@ async function noteCases(
       };
     },
   };
+  const clearedBrowsers: string[] = [];
   const reviews: Array<Record<string, unknown>> = [];
   let confirmations = 0;
   let repeats = 0;
@@ -9059,6 +9126,9 @@ async function noteCases(
         dispose() {},
       },
       computer: fakeComputer({
+        clear: async (id) => {
+          clearedBrowsers.push(id);
+        },
         act: async () => {
           computerCalls.push('act');
           return { text: 'Fixture page', url: 'https://example.com' };
@@ -11274,10 +11344,12 @@ async function noteCases(
       const hold = await holdIn('Job Hunter', 'Grp stop hold');
       const queued = await said('@Writer Grp stopped writer');
       assert.equal((await statusOf(queued.turnId)).status, 'queued');
+      const clearedBefore = clearedBrowsers.length;
       const stopped = await request('POST', `/api/crew/agents/${writer}/stop`);
       assert.equal(stopped.statusCode, 200, stopped.body);
       assert.equal((await statusOf(queued.turnId)).status, 'cancelled');
       assert.equal((await statusOf(hold.turnId)).status, 'running');
+      assert.ok(!clearedBrowsers.slice(clearedBefore).includes(room), 'the group browser stays');
       assert.equal((await releaseHeld(hold.turnId)).status, 'succeeded');
       assert.ok(!opened.some((entry) => entry.turnId === queued.turnId));
     });
@@ -11307,8 +11379,13 @@ async function noteCases(
       for (const id of [foreignGroup, randomUUID(), 'not-a-group'])
         assert.equal((await request('POST', `/api/crew/groups/${id}/stop`)).statusCode, 404, id);
       assert.equal((await statusOf(hold.turnId)).status, 'running');
+      const clearedBefore = clearedBrowsers.length;
       const stopped = await request('POST', `/api/crew/groups/${group.id}/stop`);
       assert.equal(stopped.statusCode, 200, stopped.body);
+      assert.ok(
+        clearedBrowsers.slice(clearedBefore).includes(room),
+        'the group browser is cleared',
+      );
       assert.equal((await finished(hold.turnId)).status, 'cancelled');
       assert.equal((await statusOf(queued.turnId)).status, 'cancelled');
       assert.equal((await statusOf(waiting)).status, 'cancelled');
@@ -11318,6 +11395,244 @@ async function noteCases(
       );
       assert.equal((await statusOf(own)).status, 'running');
       assert.equal((await releaseHeld(own)).status, 'succeeded');
+    });
+
+    await groupTest('history search and recall stay in the acting conversation', async () => {
+      await finished(await ask('Grp lyrebird quillwritersecret in Writer’s own chat', writer));
+      await finished(await ask('Grp cassowary quillhuntersecret in Job Hunter’s chat', jobHunter));
+      const grouped = await said('@Writer Grp zebrafinch quillgroupsecret in the group');
+      await finished(grouped.turnId);
+      const searched: Record<string, Result> = {};
+      behaviours.set('Grp recall probe', async (entry) => {
+        searched[entry.turnId] = await tool(entry, 'memory', {
+          action: 'history_search',
+          args: { query: entry.prompt.split('probe ')[1]! },
+        });
+      });
+      const probe = async (turnId: string) => {
+        await finished(turnId);
+        const search = searched[turnId];
+        assert.ok(search && !search.error, JSON.stringify(search));
+        return `${search.text}${JSON.stringify(contexts.get(turnId)!.memoryBrief ?? null)}`;
+      };
+      const fromWriter = async (word: string) =>
+        probe(await ask(`Grp recall probe ${word}`, writer));
+      const fromGroup = async (word: string) =>
+        probe((await said(`@Writer Grp recall probe ${word}`)).turnId);
+      const fromMain = async (word: string) => probe(await ask(`Grp recall probe ${word}`));
+      assert.ok(
+        !(await fromWriter('cassowary')).includes('quillhuntersecret'),
+        'Job Hunter’s own chat reached Writer’s own chat',
+      );
+      assert.ok(
+        !(await fromWriter('zebrafinch')).includes('quillgroupsecret'),
+        'the group reached Writer’s own chat',
+      );
+      assert.ok((await fromWriter('lyrebird')).includes('quillwritersecret'));
+      assert.ok(
+        !(await fromGroup('lyrebird')).includes('quillwritersecret'),
+        'Writer’s own chat reached the group',
+      );
+      assert.ok(!(await fromGroup('cassowary')).includes('quillhuntersecret'));
+      assert.ok((await fromGroup('zebrafinch')).includes('quillgroupsecret'));
+      const everything = await fromMain('zebrafinch lyrebird cassowary');
+      for (const secret of ['quillgroupsecret', 'quillwritersecret', 'quillhuntersecret'])
+        assert.ok(everything.includes(secret), secret);
+      const unknown = JSON.stringify(
+        await application.personal.manage(
+          'history_search',
+          { query: 'zebrafinch' },
+          { sourceMessageId: null, turnId: randomUUID() },
+        ),
+      );
+      assert.ok(!unknown.includes('quillgroupsecret'), unknown);
+    });
+
+    await groupTest('another member never closes or fulfills a member’s card', async () => {
+      behaviours.set('Grp month question', async (entry) => {
+        if (entry.place === 'group')
+          await tool(entry, 'ask_user', {
+            question: 'Synthetic question: which month?',
+            choices: [{ label: 'Grp held May' }, { label: 'Grp held June' }],
+          });
+      });
+      const cardOf = async (turnId: string) =>
+        (
+          await pool.query('SELECT id,status,options FROM card_interactions WHERE turn_id=$1', [
+            turnId,
+          ])
+        ).rows[0] as { id: string; status: string; options: Array<{ id: string }> };
+      const attention = async () =>
+        (await request('GET', '/api/crew')).json().status[writer].attention as string;
+      const asked = await said('@Writer Grp month question');
+      assert.equal((await settledTurn(asked.turnId)).status, 'waiting');
+      assert.equal(await attention(), 'needs_you');
+      await finished((await said('@Job Hunter Grp unrelated postings')).turnId);
+      assert.equal((await cardOf(asked.turnId)).status, 'open');
+      assert.equal(await attention(), 'needs_you');
+      const hold = await holdIn('Job Hunter', 'Grp card hold');
+      assert.equal(await attention(), 'needs_you');
+      behaviours.set('Grp held May', held);
+      const card = await cardOf(asked.turnId);
+      const picked = await request('POST', `/api/interactions/${card.id}/select`, {
+        optionIds: [card.options[0]!.id],
+        groupId: group.id,
+      });
+      assert.equal(picked.statusCode, 200, picked.body);
+      const [continuation] = await childrenOf(asked.turnId);
+      assert.ok(continuation);
+      heldTurns.add(continuation);
+      assert.equal((await releaseHeld(hold.turnId)).status, 'succeeded');
+      await running(continuation);
+      assert.equal((await cardOf(asked.turnId)).status, 'selected');
+      assert.equal((await releaseHeld(continuation)).status, 'succeeded');
+      assert.equal((await cardOf(asked.turnId)).status, 'fulfilled');
+    });
+
+    await groupTest('a removed member’s card choice is refused, also as a retry', async () => {
+      behaviours.set('Grp week question', async (entry) => {
+        if (entry.place === 'group')
+          await tool(entry, 'ask_user', {
+            question: 'Synthetic question: which week?',
+            choices: [{ label: 'Grp week one' }, { label: 'Grp week two' }],
+          });
+      });
+      const asked = await said('@Writer Grp week question');
+      assert.equal((await settledTurn(asked.turnId)).status, 'waiting');
+      const card = (
+        await pool.query('SELECT id,options FROM card_interactions WHERE turn_id=$1', [
+          asked.turnId,
+        ])
+      ).rows[0] as { id: string; options: Array<{ id: string }> };
+      behaviours.set('Grp week one', held);
+      const choose = () =>
+        request('POST', `/api/interactions/${card.id}/select`, {
+          optionIds: [card.options[0]!.id],
+          groupId: group.id,
+        });
+      const first = await choose();
+      assert.equal(first.statusCode, 200, first.body);
+      const [continuation] = await childrenOf(asked.turnId);
+      assert.ok(continuation);
+      heldTurns.add(continuation);
+      await running(continuation);
+      const members = (
+        await pool.query('SELECT members::text[] AS members FROM crew_groups WHERE id=$1', [
+          group.id,
+        ])
+      ).rows[0].members as string[];
+      await groupMembers(members.filter((member) => member !== writer));
+      try {
+        const retried = await choose();
+        assert.equal(retried.statusCode, 409, retried.body);
+        assert.equal((await childrenOf(asked.turnId)).length, 1);
+        assert.equal((await finished(continuation)).status, 'cancelled');
+      } finally {
+        await groupMembers(members);
+      }
+    });
+
+    await groupTest(
+      'a group reaction waiting on the thread is refused once it closed',
+      async () => {
+        const made = await request('POST', '/api/crew/groups', {
+          name: 'Grp Late Room',
+          members: [writer, inboxAgent],
+        });
+        assert.equal(made.statusCode, 201, made.body);
+        const late = made.json().group as { id: string };
+        const posted = await send('@Writer Grp late room message', undefined, { groupId: late.id });
+        assert.equal(posted.statusCode, 200, posted.body);
+        await finished(posted.json().turnId);
+        const target = await lastReply(posted.json().turnId);
+        const blocker = await pool.connect();
+        let reacting: Promise<Reply> | undefined;
+        try {
+          await blocker.query('BEGIN');
+          await lockKey(blocker, `thread:${ownerId}`);
+          reacting = request('POST', `/api/messages/${target}/reaction`, {
+            reaction: '👍',
+            groupId: late.id,
+          });
+          await until(
+            async () =>
+              (
+                await pool.query(
+                  `SELECT count(*)::int AS n FROM pg_stat_activity
+                 WHERE datname=current_database() AND wait_event_type='Lock' AND query ILIKE '%nod_locks%'`,
+                )
+              ).rows[0].n as number,
+            (waiting) => waiting >= 1,
+            'the reaction waiting on the thread',
+          );
+          await blocker.query('UPDATE crew_groups SET archived_at=now() WHERE id=$1', [late.id]);
+          await blocker.query('COMMIT');
+        } catch (error) {
+          await blocker.query('ROLLBACK');
+          throw error;
+        } finally {
+          blocker.release();
+        }
+        const reacted = await reacting!;
+        assert.equal(reacted.statusCode, 409, reacted.body);
+        assert.equal(
+          (await pool.query('SELECT reaction FROM messages WHERE id=$1', [target])).rows[0]
+            .reaction,
+          null,
+        );
+      },
+    );
+
+    await groupTest('a message id from another chat is never a group retry', async () => {
+      const id = randomUUID();
+      const own = await request('POST', '/api/messages', {
+        clientMessageId: id,
+        text: 'Grp same words',
+        agentId: writer,
+      });
+      assert.equal(own.statusCode, 200, own.body);
+      await finished(own.json().turnId);
+      const reused = await request('POST', '/api/messages', {
+        clientMessageId: id,
+        text: 'Grp same words',
+        groupId: group.id,
+      });
+      assert.equal(reused.statusCode, 409, reused.body);
+      const retry = randomUUID();
+      const sent = await request('POST', '/api/messages', {
+        clientMessageId: retry,
+        text: '@Writer Grp retried words',
+        groupId: group.id,
+      });
+      assert.equal(sent.statusCode, 200, sent.body);
+      const again = await request('POST', '/api/messages', {
+        clientMessageId: retry,
+        text: '@Writer Grp retried words',
+        groupId: group.id,
+      });
+      assert.equal(again.statusCode, 200, again.body);
+      assert.equal(again.json().turnId, sent.json().turnId);
+      assert.deepEqual(await boundTo(sent.json().turnId), inGroup(writer));
+      await finished(sent.json().turnId);
+    });
+
+    await groupTest('a mention of a longer non-member name is plain text', async () => {
+      const job = await create({ name: 'Job', role: 'Synthetic short name' });
+      const made = await request('POST', '/api/crew/groups', {
+        name: 'Grp Name Room',
+        members: [writer, job],
+        lead: writer,
+      });
+      assert.equal(made.statusCode, 201, made.body);
+      const named = made.json().group as { id: string; sessionId: string };
+      const sent = await send('@Job Hunter check the posting', undefined, { groupId: named.id });
+      assert.equal(sent.statusCode, 200, sent.body);
+      assert.equal((await boundTo(sent.json().turnId)).agent_id, writer);
+      await finished(sent.json().turnId);
+      const short = await send('@Job check the posting', undefined, { groupId: named.id });
+      assert.equal((await boundTo(short.json().turnId)).agent_id, job);
+      await finished(short.json().turnId);
+      assert.equal((await request('POST', `/api/crew/groups/${named.id}/archive`)).statusCode, 200);
     });
 
     await groupTest('a message waiting on a group change is refused once it closed', async () => {

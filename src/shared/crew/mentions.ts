@@ -1,39 +1,45 @@
-export interface MentionMember {
+export interface MentionAgent {
   id: string;
   name: string;
 }
 
-const wordCharacter = /[\p{L}\p{N}_]/u;
+const wordCharacter = /[\p{L}\p{N}\p{M}_]/u;
 
-export function mentionedMember<T extends MentionMember>(
+const fold = (value: string) => value.normalize('NFC').toLowerCase().replaceAll('ς', 'σ');
+
+export function mentionedMember<T extends MentionAgent>(
   text: string,
-  members: readonly T[],
+  agents: readonly T[],
+  members: ReadonlySet<string>,
 ): T | undefined {
-  const lower = text.toLowerCase();
-  const names = members
-    .map((member) => ({ member, name: member.name.trim().toLowerCase() }))
+  const folded = fold(text);
+  const names = agents
+    .map((agent) => ({ agent, name: fold(agent.name.trim()) }))
     .filter((entry) => entry.name.length > 0)
     .sort((left, right) => right.name.length - left.name.length);
-  for (let at = lower.indexOf('@'); at >= 0; at = lower.indexOf('@', at + 1)) {
-    if (at > 0 && wordCharacter.test(lower[at - 1]!)) continue;
+  for (let at = folded.indexOf('@'); at >= 0; at = folded.indexOf('@', at + 1)) {
+    const before = folded.slice(0, at).match(/.$/su)?.[0];
+    if (before !== undefined && wordCharacter.test(before)) continue;
     const found = names.find(({ name }) => {
-      if (!lower.startsWith(name, at + 1)) return false;
-      const next = lower.slice(at + 1 + name.length).match(/^./su)?.[0];
+      if (!folded.startsWith(name, at + 1)) return false;
+      const next = folded.slice(at + 1 + name.length).match(/^./su)?.[0];
       return next === undefined || !wordCharacter.test(next);
     });
-    if (found) return found.member;
+    if (found && members.has(found.agent.id)) return found.agent;
   }
   return undefined;
 }
 
-export function groupAddressee<T extends MentionMember>(
+export function groupAddressee<T extends MentionAgent>(
   text: string,
-  members: readonly T[],
+  agents: readonly T[],
+  members: readonly string[],
   lead: string,
   replied?: string | null,
 ) {
-  const mentioned = mentionedMember(text, members);
+  const memberSet = new Set(members);
+  const mentioned = mentionedMember(text, agents, memberSet);
   if (mentioned) return mentioned.id;
-  if (replied && members.some((member) => member.id === replied)) return replied;
+  if (replied && memberSet.has(replied)) return replied;
   return lead;
 }
