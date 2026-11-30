@@ -172,7 +172,7 @@ If you roll Agido back to a version without the crew, the rollback script turns 
 
 ## Groups
 
-A group is a chat with you and 2 to 6 of your agents, such as "Applications" with Job Hunter and Writer. Groups are listed under the agent cards on the Crew page, for example **Groups: # Applications (Job Hunter, Writer)**. The group chat page comes in a later version; how a group chat answers is described in [Group chat](#group-chat).
+A group is a chat with you and 2 to 6 of your agents, such as "Applications" with Job Hunter and Writer. Groups are listed under the agent cards on the Crew page, for example **Groups: # Applications (Job Hunter, Writer)**. Open a group from **Groups** under the agents in the sidebar; how a group chat answers is described in [Group chat](#group-chat).
 
 - **Make a group**: choose **New** on the groups line, give the group a name, tick its members and pick its lead. A name has 1 to 40 characters, and two active groups cannot share a name, ignoring capital letters. Members are your active agents other than the primary agent, each once.
 - **The lead** answers a group message that mentions no one. It is the first member you tick unless you pick another, and it is always a member.
@@ -180,6 +180,8 @@ A group is a chat with you and 2 to 6 of your agents, such as "Applications" wit
 - **Archive a group**: **Archive group** in the group's settings stops every reply of the group that is queued, running or waiting, expires its waiting approvals and removes the group from the Crew page. Its chat stays readable but takes no new messages. An archived group cannot be changed or restored.
 
 ## Group chat
+
+Open a group from **Groups** in the sidebar, which shows its unread count. The group's header lists its members as chips, and each answer shows under its agent's name and avatar. Type `@` and a name by hand; there is no name picker. The chat has no voice notes, no Start fresh and no `/clear`.
 
 In a group chat you address a member with `@` and its name, such as "@Writer tighten the second paragraph" or "@Job Hunter is the Leiden post still open?". Capital letters do not matter, and a name with a space is written as it is.
 
@@ -189,7 +191,7 @@ In a group chat you address a member with `@` and its name, such as "@Writer tig
 - **No approvals in a group**: anything that would need your approval is refused with "This needs your approval: ask in Writer's own chat.", and no approval card appears. Sign-in and payments are refused the same way, and a member cannot start tasks or use your computer or local files in a group. This keeps every approval in the chat of the agent that asks for it, where a "yes" counts only for that agent.
 - **Words to one member**: what you write to one member never lets another member act, even in the same group. "@Writer yes, send it" does not let Job Hunter send anything. A "yes" or a security code typed in a group never answers a card or a payment waiting in an agent's own chat.
 - **Notes**: a member can pass work to another agent with a note. A note from a group starts its own exchange of at most 4 notes, carries no permission, and is answered in the receiving agent's own chat.
-- **Stop**: **Stop** in the group stops every reply of the group that is queued, running or waiting and expires their approvals; the members' work in their own chats keeps running. **Stop** on an agent also stops its replies in groups, and the other members keep working.
+- **Stop**: **Stop** in the group's header or next to the message box stops every reply of the group that is queued, running or waiting and expires their approvals; the members' work in their own chats keeps running. **Stop** on an agent also stops its replies in groups, and the other members keep working.
 - **Reactions**: a reaction on a message in a group is saved and starts no reply.
 - **Attention**: a group shows the count of replies you have not read, cleared by opening it. A member answering in a group shows **Working**, and the cost counts for that member.
 - `/clear` works only in the main chat. In a group it is refused and clears nothing.
