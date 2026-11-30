@@ -17,12 +17,19 @@ import type { ModelSelection } from '../../shared/models.ts';
 type Query = Pick<PoolClient, 'query'>;
 
 export type ScheduleAgent =
-  | { kind: 'primary' }
-  | { kind: 'agent'; agentId: string; conversationId: string; model: ModelSelection | null }
+  | { kind: 'primary'; model: ModelSelection | null; token: string }
+  | {
+      kind: 'agent';
+      agentId: string;
+      conversationId: string;
+      model: ModelSelection | null;
+      token: string;
+    }
   | { kind: 'refused'; reason: 'archived' | 'missing'; name?: string };
 
 export type ScheduleAdmission =
-  { refused: false; binding: TurnBinding; model: ModelSelection | null } | { refused: true };
+  | { refused: false; binding: TurnBinding; model: ModelSelection | null; token: string }
+  | { refused: true };
 
 export const missingScheduleError = 'This schedule does not exist.';
 
@@ -38,16 +45,31 @@ async function schedulesReady(client: Query) {
   );
 }
 
-const assignmentSql = 'SELECT agent_id FROM crew_schedules WHERE owner_id=$1 AND schedule_id=$2';
+const assignmentSql =
+  'SELECT agent_id,updated_at FROM crew_schedules WHERE owner_id=$1 AND schedule_id=$2';
+
+async function primaryModel(client: Query, ownerId: string) {
+  return (
+    (
+      await client.query<{ model: ModelSelection | null }>(
+        'SELECT model FROM crew_agents WHERE owner_id=$1 AND is_primary AND archived_at IS NULL',
+        [ownerId],
+      )
+    ).rows[0]?.model ?? null
+  );
+}
 
 async function scheduleAgent(
   client: Query,
   ownerId: string,
   scheduleId: string,
 ): Promise<ScheduleAgent> {
-  const assigned = (await client.query<{ agent_id: string }>(assignmentSql, [ownerId, scheduleId]))
-    .rows[0];
-  if (!assigned) return { kind: 'primary' };
+  const assigned = (
+    await client.query<{ agent_id: string; updated_at: Date }>(assignmentSql, [ownerId, scheduleId])
+  ).rows[0];
+  if (!assigned)
+    return { kind: 'primary', model: await primaryModel(client, ownerId), token: 'primary' };
+  const token = `${assigned.agent_id}:${assigned.updated_at.toISOString()}`;
   const agent = (
     await client.query<{
       name: string;
@@ -61,13 +83,14 @@ async function scheduleAgent(
   ).rows[0];
   if (!agent) return { kind: 'refused', reason: 'missing' };
   if (agent.archived_at) return { kind: 'refused', reason: 'archived', name: agent.name };
-  if (agent.is_primary) return { kind: 'primary' };
+  if (agent.is_primary) return { kind: 'primary', model: agent.model, token };
   const chat = await ensureChatSession(client, ownerId, assigned.agent_id);
   return {
     kind: 'agent',
     agentId: assigned.agent_id,
     conversationId: chat.session_id!,
     model: agent.model,
+    token,
   };
 }
 
@@ -94,25 +117,6 @@ export async function scheduleBinding(
   return bindingOf(found, threadId);
 }
 
-export async function scheduleRunAdmissible(client: Query, ownerId: string, scheduleId: string) {
-  try {
-    const assigned = (
-      await client.query<{ agent_id: string }>(assignmentSql, [ownerId, scheduleId])
-    ).rows[0];
-    if (!assigned) return true;
-    return Boolean(
-      (
-        await client.query(
-          'SELECT 1 FROM crew_agents WHERE owner_id=$1 AND id=$2 AND archived_at IS NULL',
-          [ownerId, assigned.agent_id],
-        )
-      ).rowCount,
-    );
-  } catch {
-    return false;
-  }
-}
-
 const lookupCode = (error: unknown) => {
   const code = (error as { code?: unknown }).code;
   return typeof code === 'string' && /^[0-9A-Z]{5}$/.test(code) ? code : 'lookup_failed';
@@ -123,6 +127,7 @@ export async function scheduleAdmission(
   ownerId: string,
   scheduleId: string,
   lockThread: () => Promise<{ id: string }>,
+  record = true,
 ): Promise<ScheduleAdmission> {
   await client.query('SAVEPOINT crew_schedule_run');
   let found: ScheduleAgent;
@@ -130,14 +135,10 @@ export async function scheduleAdmission(
   try {
     threadId = (await lockThread()).id;
     found = await scheduleAgent(client, ownerId, scheduleId);
-    if (found.kind !== 'refused')
-      await client.query(
-        'UPDATE crew_schedules SET blocked_reason=NULL WHERE owner_id=$1 AND schedule_id=$2 AND blocked_reason IS NOT NULL',
-        [ownerId, scheduleId],
-      );
     await client.query('RELEASE SAVEPOINT crew_schedule_run');
   } catch (error) {
     await client.query('ROLLBACK TO SAVEPOINT crew_schedule_run');
+    if (!record) return { refused: true };
     await client.query('SAVEPOINT crew_schedule_mark');
     try {
       await client.query(
@@ -155,15 +156,36 @@ export async function scheduleAdmission(
     return { refused: true };
   }
   if (found.kind === 'refused') {
-    logFailure('crew_schedule_run_blocked', { name: 'CrewScheduleRunBlocked', code: found.reason });
+    if (record)
+      logFailure('crew_schedule_run_blocked', {
+        name: 'CrewScheduleRunBlocked',
+        code: found.reason,
+      });
     return { refused: true };
   }
   return {
     refused: false,
     binding: bindingOf(found, threadId),
-    model: found.kind === 'agent' ? found.model : null,
+    model: found.model,
+    token: found.token,
   };
 }
+
+export const sameAdmission = (earlier: ScheduleAdmission | undefined, current: ScheduleAdmission) =>
+  Boolean(earlier && !earlier.refused && !current.refused && earlier.token === current.token);
+
+export async function scheduleRunStarting(client: Query, ownerId: string, scheduleId: string) {
+  await client.query(
+    'UPDATE crew_schedules SET blocked_reason=NULL WHERE owner_id=$1 AND schedule_id=$2 AND blocked_reason IS NOT NULL',
+    [ownerId, scheduleId],
+  );
+}
+
+export const observationPeerSql = (run: string, turn: string) =>
+  `(SELECT ct.agent_id FROM crew_turns ct WHERE ct.owner_id=${run}.owner_id AND ct.turn_id=${run}.turn_id)
+     IS NOT DISTINCT FROM (SELECT ct.agent_id FROM crew_turns ct WHERE ct.owner_id=${run}.owner_id AND ct.turn_id=${turn})
+   AND NOT EXISTS (SELECT 1 FROM crew_turns ct JOIN crew_agents a ON a.owner_id=ct.owner_id AND a.id=ct.agent_id
+     WHERE ct.owner_id=${run}.owner_id AND ct.turn_id=${turn} AND NOT a.is_primary AND ${run}.observed_at<a.updated_at)`;
 
 export async function retireQuiesced(client: Query, ownerId: string, scheduleId: string) {
   await client.query('DELETE FROM crew_quiesced WHERE owner_id=$1 AND schedule_id=$2', [

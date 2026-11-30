@@ -56,6 +56,8 @@ const primaryOnlyActions: Array<[(action: string) => boolean, string]> = [
 export const unknownActionError = (name: string) =>
   `${name} cannot run this action: it is not one an agent can use in this version. Nothing was run or changed.`;
 
+export const scheduleObservationAction = 'schedule_record_observation';
+
 export function primaryOnlyGroup(action: string) {
   return primaryOnlyActions.find(([matches]) => matches(action))?.[1];
 }
@@ -317,6 +319,8 @@ export function createCrewGuard(pool: Pool, ownerId: string, readers: CrewGuardR
   }
 
   function manageCheck(agent: Acting, action: string, args: Record<string, unknown>) {
+    if (action === scheduleObservationAction && agent.place === 'schedule')
+      return agent.archived ? archivedRefusal(agent.name, action) : undefined;
     if (!agentActions.has(action)) {
       const group = primaryOnlyGroup(action);
       if (group)

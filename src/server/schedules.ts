@@ -1,6 +1,13 @@
 // Modified by Hesham Salama: see MODIFICATIONS.md
 import { afterCommit, transaction as inTransaction } from './transaction.ts';
-import { retireQuiesced, scheduleAdmission, scheduleRunAdmissible } from './crew/schedules.ts';
+import {
+  observationPeerSql,
+  retireQuiesced,
+  sameAdmission,
+  scheduleAdmission,
+  scheduleRunStarting,
+} from './crew/schedules.ts';
+import { scheduleRunModel } from './crew/runtime.ts';
 import type { TurnBinding } from './crew/bindings.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
@@ -500,33 +507,44 @@ export function createSchedules(dependencies: ScheduleDependencies) {
     return { ok: true };
   }
 
-  async function cancelWaitingRun(id: string) {
-    const capture = snapshotAnalytics(dependencies.analytics);
-    const cancelled = await cancellationTransaction(async (client) => {
-      const thread = await lockThread(client, ownerId);
-      const run = await activeRun(client, id);
-      const session =
-        run?.status === 'waiting'
-          ? (
-              await client.query<{ sessionId: string }>(
-                `SELECT r.turn_id AS "sessionId" FROM schedule_runs r
-                 JOIN turns u ON u.session_id=r.turn_id AND u.owner_id=r.owner_id
-                 WHERE r.owner_id=$1 AND r.schedule_id=$2 AND u.id=$3 AND u.thread_id=$4`,
-                [ownerId, id, run.turnId, thread.id],
-              )
-            ).rows[0]?.sessionId
-          : undefined;
-      if (!session) return { ids: [], browsers: [] };
-      await client.query(
-        `UPDATE approvals a SET status='expired' FROM turns u
-         WHERE u.id=a.turn_id AND u.owner_id=a.owner_id AND a.owner_id=$1 AND u.session_id=$2 AND a.status='pending'`,
-        [ownerId, session],
-      );
-      return cancelTurns(client, thread.id, { sessionId: session }, capture, 'agent');
-    }, pool);
+  async function supersedeWaiting(
+    client: PoolClient,
+    id: string,
+    capture: ReturnType<typeof snapshotAnalytics>,
+  ) {
+    const thread = await lockThread(client, ownerId);
+    const run = await activeRun(client, id);
+    const session =
+      run?.status === 'waiting'
+        ? (
+            await client.query<{ sessionId: string }>(
+              `SELECT r.turn_id AS "sessionId" FROM schedule_runs r
+               JOIN turns u ON u.session_id=r.turn_id AND u.owner_id=r.owner_id
+               WHERE r.owner_id=$1 AND r.schedule_id=$2 AND u.id=$3 AND u.thread_id=$4`,
+              [ownerId, id, run.turnId, thread.id],
+            )
+          ).rows[0]?.sessionId
+        : undefined;
+    if (!session) return { ids: [], browsers: [] };
+    await client.query(
+      `UPDATE approvals a SET status='expired' FROM turns u
+       WHERE u.id=a.turn_id AND u.owner_id=a.owner_id AND a.owner_id=$1 AND u.session_id=$2 AND a.status='pending'`,
+      [ownerId, session],
+    );
+    return cancelTurns(client, thread.id, { sessionId: session }, capture, 'agent');
+  }
+
+  async function afterSupersede(cancelled: { ids: string[]; browsers: string[] }) {
     abortTurns(cancelled.ids);
     await Promise.allSettled(cancelled.browsers.map((id) => dependencies.clearBrowser?.(id)));
     if (cancelled.ids.length) refresh();
+  }
+
+  async function cancelWaitingRun(id: string) {
+    const capture = snapshotAnalytics(dependencies.analytics);
+    await afterSupersede(
+      await cancellationTransaction((client) => supersedeWaiting(client, id, capture), pool),
+    );
   }
 
   async function dispatch(job: Job<ScheduleJob>) {
@@ -537,15 +555,25 @@ export function createSchedules(dependencies: ScheduleDependencies) {
         [job.data.scheduleId, ownerId, job.id, job.data.revision, job.data.scheduledFor],
       )
     ).rows[0];
+    const watching =
+      watched?.kind === 'recurring' && watched.watch?.length
+        ? await transaction((client) =>
+            scheduleAdmission(
+              client,
+              ownerId,
+              job.data.scheduleId,
+              () => lockThread(client, ownerId),
+              false,
+            ),
+          )
+        : undefined;
     const marker =
-      watched?.kind === 'recurring' &&
-      watched.watch?.length &&
-      (await scheduleRunAdmissible(pool, ownerId, job.data.scheduleId))
-        ? await dependencies.watchState?.(watched.watch).catch(() => null)
+      watching && !watching.refused
+        ? await dependencies.watchState?.(watched!.watch!).catch(() => null)
         : null;
     job.signal.throwIfAborted();
-    if (watched?.kind === 'recurring') await cancelWaitingRun(job.data.scheduleId);
-    job.signal.throwIfAborted();
+    const capture = snapshotAnalytics(dependencies.analytics);
+    let superseded: { ids: string[]; browsers: string[] } = { ids: [], browsers: [] };
     const accepted = await transaction(async (client) => {
       const row = (
         await client.query<ScheduleRow>(
@@ -561,6 +589,11 @@ export function createSchedules(dependencies: ScheduleDependencies) {
       )
         return false;
       job.signal.throwIfAborted();
+      const admitted = await scheduleAdmission(client, ownerId, row.id, () =>
+        lockThread(client, ownerId),
+      );
+      if (row.kind === 'recurring' && !admitted.refused)
+        superseded = await supersedeWaiting(client, row.id, capture);
       const busy = await activeRun(client, row.id);
       if (row.kind === 'once' && busy) {
         await enqueue(client, row, new Date(now().getTime() + 60_000));
@@ -580,12 +613,11 @@ export function createSchedules(dependencies: ScheduleDependencies) {
           nextOccurrence(row, new Date(Math.max(now().getTime(), row.nextRun!.getTime()))),
         );
       }
-      if (busy) return true;
-      const admitted = await scheduleAdmission(client, ownerId, row.id, () =>
-        lockThread(client, ownerId),
-      );
-      if (admitted.refused) return true;
-      if (row.kind === 'recurring' && dependencies.modelPaused?.(row.model ?? admitted.model)) {
+      if (busy || admitted.refused) return true;
+      if (
+        row.kind === 'recurring' &&
+        dependencies.modelPaused?.(scheduleRunModel(row.model, admitted.model))
+      ) {
         await client.query(
           `UPDATE schedules SET skipped=(CASE WHEN jsonb_array_length(skipped)>=$4 THEN skipped-0 ELSE skipped END)
              ||jsonb_build_array(jsonb_build_object('at',$3::text,'reason','paused'))
@@ -594,7 +626,8 @@ export function createSchedules(dependencies: ScheduleDependencies) {
         );
         return true;
       }
-      const unchanged = marker ? `${row.revision}:${marker}` : null;
+      const unchanged =
+        marker && sameAdmission(watching, admitted) ? `${row.revision}:${marker}` : null;
       if (unchanged) {
         if (
           row.watchMarker === unchanged &&
@@ -616,6 +649,7 @@ export function createSchedules(dependencies: ScheduleDependencies) {
       const due = row.kind === 'once' ? row.runAt! : row.nextRun!;
       const started = now();
       const missed = missedFires(row, due, started);
+      await scheduleRunStarting(client, ownerId, row.id);
       await startRun(
         client,
         row,
@@ -628,6 +662,7 @@ export function createSchedules(dependencies: ScheduleDependencies) {
       job.signal.throwIfAborted();
       return true;
     });
+    await afterSupersede(superseded);
     if (accepted) refresh();
   }
 
@@ -809,10 +844,11 @@ export function createSchedules(dependencies: ScheduleDependencies) {
       if (row.observation) throw invalid('This run already has a saved observation.');
       const previous = (
         await client.query<{ observation: ScheduleObservation }>(
-          `SELECT observation FROM schedule_runs
-           WHERE owner_id=$1 AND schedule_id=$2 AND observation->>'status'='verified'
-           ORDER BY observed_at DESC,id DESC LIMIT 1`,
-          [ownerId, row.scheduleId],
+          `SELECT observation FROM schedule_runs p
+           WHERE p.owner_id=$1 AND p.schedule_id=$2 AND p.observation->>'status'='verified'
+             AND ${observationPeerSql('p', '$3::uuid')}
+           ORDER BY p.observed_at DESC,p.id DESC LIMIT 1`,
+          [ownerId, row.scheduleId, turnId],
         )
       ).rows[0]?.observation;
       const prior = [previous, row.baselineObservation]

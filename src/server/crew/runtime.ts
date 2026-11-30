@@ -17,11 +17,19 @@ interface AgentRow {
   place: CrewPlace | null;
 }
 
+export const scheduleRunModel = (
+  own: ModelSelection | null | undefined,
+  agent: ModelSelection | null | undefined,
+) => own ?? agent ?? null;
+
 export function withAgentModel<
   T extends { kind: string; task?: ModelSelection | null; schedule?: ModelSelection | null },
 >(origin: T, model: ModelSelection | null | undefined): T {
-  if (!model || origin.task || (origin.kind === 'schedule' && origin.schedule)) return origin;
-  return { ...origin, task: model };
+  if (origin.task) return origin;
+  const chosen =
+    origin.kind === 'schedule' ? scheduleRunModel(origin.schedule, model) : (model ?? null);
+  if (!chosen || chosen === origin.schedule) return origin;
+  return { ...origin, task: chosen };
 }
 
 export function createCrewRuntime(pool: Pool, ownerId: string) {

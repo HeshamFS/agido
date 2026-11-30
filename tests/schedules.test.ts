@@ -3830,8 +3830,16 @@ async function crewScheduleCases(
       assert.ok(entry.system.includes('Synthetic hunter persona'));
       const names = entry.tools.map((item) => item.name);
       assert.ok(names.includes('apps'));
-      for (const name of ['browser', 'sign_in', 'pay', 'nod', 'computer'])
+      for (const name of ['browser', 'sign_in', 'pay', 'computer'])
         assert.ok(!names.includes(name), name);
+      assert.deepEqual(
+        (
+          entry.tools.find((item) => item.name === 'nod')!.parameters as {
+            properties: { action: { const?: string } };
+          }
+        ).properties.action.const,
+        'schedule_record_observation',
+      );
       assert.equal(entry.model, agentModel);
       assert.ok(
         (await chatTexts(jobHunter)).some((message) => message.text === 'Synthetic Monday report.'),
@@ -4529,7 +4537,7 @@ async function crewScheduleCases(
     return entry;
   };
   const assignmentLookup = intercept(
-    'SELECT agent_id FROM crew_schedules WHERE owner_id=$1 AND schedule_id=$2',
+    'SELECT agent_id,updated_at FROM crew_schedules WHERE owner_id=$1 AND schedule_id=$2',
   );
 
   await t.test('a fire and the agent’s Start fresh interleave without a deadlock', async () => {
@@ -4596,6 +4604,13 @@ async function crewScheduleCases(
       (
         (await view()).schedules[jobHunter].assigned as Array<{ id: string; blocked?: string }>
       ).find((item) => item.id === looked.id)?.blocked;
+    assert.equal(await blocked(), 'lookup_failed');
+    const pausing = t.mock.method(models, 'paused', () => true);
+    try {
+      assert.equal(await fire(looked.id), undefined);
+    } finally {
+      pausing.mock.restore();
+    }
     assert.equal(await blocked(), 'lookup_failed');
     const recovered = (await fire(looked.id))!;
     assert.ok(recovered);
@@ -4677,6 +4692,169 @@ async function crewScheduleCases(
     } finally {
       polling.mock.restore();
     }
+  });
+
+  await t.test('a primary run’s pause check uses the primary agent’s model', async () => {
+    const primaryChoice = await request('PATCH', `/api/crew/agents/${primary}`, {
+      model: choice(agentModel),
+    });
+    assert.equal(primaryChoice.statusCode, 200, primaryChoice.body);
+    const pausing = t.mock.method(
+      models,
+      'paused',
+      (origin: { schedule?: { modelId?: string } | null }) =>
+        (origin.schedule?.modelId ?? mainModel) === mainModel,
+    );
+    try {
+      const unassigned = await schedule('Synthetic primary model search');
+      behaviours.set('Synthetic primary model search', async () => 'Synthetic primary report.');
+      const run = (await fire(unassigned.id))!;
+      assert.ok(run, 'the primary agent’s healthy model runs');
+      await settled(run);
+      assert.equal((await bindingOf(run))?.agent_id, null);
+      assert.equal((await started(run)).model, agentModel);
+      await request('DELETE', `/api/schedules/${unassigned.id}`);
+    } finally {
+      pausing.mock.restore();
+      await request('PATCH', `/api/crew/agents/${primary}`, { model: null });
+    }
+  });
+
+  await t.test('a refused fire leaves the earlier run and its card alone', async () => {
+    const waiting = await schedule('Synthetic superseded search');
+    await assigned(waiting.id, jobHunter);
+    behaviours.set(
+      'Synthetic superseded search',
+      sendsOutreach('Synthetic superseded application'),
+    );
+    review = () => ({ run: false, terms: [] });
+    const first = (await fire(waiting.id))!;
+    assert.equal((await settled(first)).status, 'waiting');
+    const [card] = await approvalsOf(first);
+    assert.equal(card?.status, 'pending');
+    const before = await jobOf(waiting.id);
+    assignmentLookup.replace = 'SELECT 1/0';
+    assert.equal(await fire(waiting.id), undefined);
+    const after = await jobOf(waiting.id);
+    assert.ok(after.job_id && after.job_id !== before.job_id);
+    assert.equal((await statusOf(first)).status, 'waiting');
+    assert.equal((await approvalsOf(first))[0]!.status, 'pending');
+    behaviours.set('Synthetic superseded search', async () => 'Synthetic replacing report.');
+    const second = (await fire(waiting.id))!;
+    assert.ok(second, 'an admitted fire replaces the waiting run');
+    assert.equal((await statusOf(first)).status, 'cancelled');
+    assert.equal((await approvalsOf(first))[0]!.status, 'expired');
+    await settled(second);
+    await request('DELETE', `/api/schedules/${waiting.id}`);
+  });
+
+  await t.test(
+    'a watch polls only under its admitted agent and a move invalidates it',
+    async () => {
+      const markers: string[] = [];
+      let duringPoll: (() => Promise<void>) | undefined;
+      const polling = t.mock.method(application.integrations, 'watchState', async () => {
+        const step = duringPoll;
+        duringPoll = undefined;
+        await step?.();
+        return markers.shift() ?? 'synthetic-same-marker';
+      });
+      try {
+        const watched = await schedule('Synthetic admitted watch');
+        await pool.query('UPDATE schedules SET watch=$2::jsonb WHERE id=$1', [
+          watched.id,
+          JSON.stringify([gmail]),
+        ]);
+        await assigned(watched.id, jobHunter);
+        behaviours.set('Synthetic admitted watch', async () => 'Synthetic watch report.');
+        const first = (await fire(watched.id))!;
+        assert.ok(first);
+        await settled(first);
+        assert.equal(await fire(watched.id), undefined, 'an unchanged watch skips the fire');
+        assignmentLookup.replace = 'SELECT 1/0';
+        const calls = polling.mock.callCount();
+        const unpolled = (await fire(watched.id))!;
+        assert.equal(polling.mock.callCount(), calls, 'a failed admission polls nothing');
+        assert.ok(unpolled, 'the locked fire admits again and runs without a marker');
+        await settled(unpolled);
+        duringPoll = async () => {
+          await assigned(watched.id, fundingScout);
+        };
+        const moved = (await fire(watched.id))!;
+        assert.ok(moved, 'a move during the poll invalidates the unchanged marker');
+        assert.equal((await bindingOf(moved))?.agent_id, fundingScout);
+        await settled(moved);
+        await request('DELETE', `/api/schedules/${watched.id}`);
+      } finally {
+        polling.mock.restore();
+      }
+    },
+  );
+
+  await t.test('an agent’s run records its own observation and sees only its own', async () => {
+    const observed = await schedule('Synthetic observed search');
+    await assigned(observed.id, jobHunter);
+    const recorded = new Map<string, { text: string; error?: string; missing?: true }>();
+    let value = 'Synthetic first value';
+    behaviours.set('Synthetic observed search', async (entry) => {
+      recorded.set(
+        entry.turnId,
+        await tool(entry, 'nod', {
+          action: 'schedule_record_observation',
+          args: {
+            status: 'verified',
+            sourceUrl: 'https://example.com/jobs',
+            value,
+            summary: 'Synthetic summary.',
+          },
+        }),
+      );
+      recorded.set(
+        `${entry.turnId}:create`,
+        await tool(entry, 'nod', {
+          action: 'schedule_create',
+          args: { title: 'Synthetic forbidden', prompt: 'Synthetic.', timeZone: 'UTC' },
+        }),
+      );
+    });
+    const first = (await fire(observed.id))!;
+    await settled(first);
+    assert.ok(!recorded.get(first)?.error, recorded.get(first)?.error);
+    assert.ok(recorded.get(`${first}:create`)?.error);
+    assert.equal(
+      (
+        await pool.query(
+          "SELECT count(*)::int AS n FROM schedules WHERE title='Synthetic forbidden'",
+        )
+      ).rows[0].n,
+      0,
+    );
+    const saved = async (turnId: string) =>
+      (
+        await pool.query(
+          "SELECT observation->>'value' AS value FROM schedule_runs WHERE turn_id=$1",
+          [turnId],
+        )
+      ).rows[0]?.value as string | undefined;
+    assert.equal(await saved(first), 'Synthetic first value');
+    value = 'Synthetic second value';
+    const second = (await fire(observed.id))!;
+    await settled(second);
+    assert.equal(await saved(second), 'Synthetic second value');
+    assert.ok(recorded.get(second)!.text.includes('Synthetic first value'));
+    await assigned(observed.id, fundingScout);
+    value = 'Synthetic scout value';
+    const scout = (await fire(observed.id))!;
+    await settled(scout);
+    assert.equal(await saved(scout), 'Synthetic scout value');
+    assert.ok(!recorded.get(scout)!.text.includes('Synthetic second value'));
+    behaviours.set('Synthetic hunter chat observation', async (entry) => {
+      recorded.set(entry.turnId, await tool(entry, 'nod', { action: 'schedule_list', args: {} }));
+    });
+    const chat = await send('Synthetic hunter chat observation', jobHunter);
+    await settled(chat.json().turnId);
+    assert.equal(recorded.get(chat.json().turnId)?.missing, true);
+    await request('DELETE', `/api/schedules/${observed.id}`);
   });
 
   await t.test('Needs your input opens the chat of the agent whose run asked', async () => {
