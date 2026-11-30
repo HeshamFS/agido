@@ -49,8 +49,7 @@ This repository is a modified version of [Nod](https://github.com/n8n-io/nod) by
 - `src/web/pages/payment.tsx`: the payment form sends the chat it was opened from when it reads and submits a request.
 - `src/web/components/private-entry.tsx`: passes the chat's agent to the payment form.
 - `src/web/components/sidebar.tsx`: lists the crew's agents under Chat and hands the main chat's unread count to that list.
-- `src/web/hooks/use-app-state.ts`: reads one agent's chat state and drops live text from other conversations; live text keeps the agent a delegated turn belongs to.
-- `src/web/lib/streams.ts`: a live stream keeps the agent its event named.
+- `src/web/hooks/use-app-state.ts`: reads one agent's chat state and drops live text from other conversations.
 
 ## Removed
 

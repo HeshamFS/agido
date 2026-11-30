@@ -1,6 +1,6 @@
 // Modified by Hesham Salama: see MODIFICATIONS.md
 import { useCallback, useEffect, useReducer, useRef, useState } from 'react';
-import type { Activity, AppState, MessageAgent } from '../../shared/contracts';
+import type { Activity, AppState } from '../../shared/contracts';
 import { visibleIn } from '../../shared/crew/visibility';
 import { agentPath, conversationStream, eventConversations } from '../lib/crew-chat';
 import { api, errorMessage, post } from '../lib/api';
@@ -178,7 +178,6 @@ export function useAppState(accountId?: string, agentId?: string) {
             done?: boolean;
             items?: Activity[];
             conversations?: string[];
-            agent?: MessageAgent;
           };
           if (data.type === 'activity' && Array.isArray(data.items)) {
             const activity = data.items;
@@ -221,7 +220,6 @@ export function useAppState(accountId?: string, agentId?: string) {
               turnId: data.turnId,
               text: typeof data.text === 'string' ? data.text : '',
               ...(typeof data.streamId === 'string' ? { streamId: data.streamId } : {}),
-              ...(data.agent ? { agent: data.agent } : {}),
               done: data.done === true,
             });
           }
@@ -254,19 +252,5 @@ export function useAppState(accountId?: string, agentId?: string) {
   const streams = Object.fromEntries(
     Object.entries(streamState.active).map(([id, stream]) => [id, stream.text]),
   );
-  const streamAgents = Object.fromEntries(
-    Object.entries(streamState.active).flatMap(([id, stream]) =>
-      stream.agent ? [[id, stream.agent]] : [],
-    ),
-  );
-  return {
-    state,
-    streams,
-    streamAgents,
-    error,
-    connected,
-    refresh,
-    resetConversation,
-    conversationId,
-  };
+  return { state, streams, error, connected, refresh, resetConversation, conversationId };
 }

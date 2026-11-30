@@ -114,8 +114,9 @@ function Workspace({
   settings: ReactNode;
   onReturnToMemory?(): void;
 }) {
-  const { state, streams, streamAgents, error, connected, refresh, resetConversation } =
-    useAppState(session.user!.id);
+  const { state, streams, error, connected, refresh, resetConversation } = useAppState(
+    session.user!.id,
+  );
   const unread = useChatUnread(session.user!.id, state);
   useBrowserNotifications(session.user!.id, state);
   useSavedDateFormat();
@@ -244,7 +245,6 @@ function Workspace({
                   ownerId={session.user!.id}
                   state={state}
                   streams={streams}
-                  streamAgents={streamAgents}
                   connected={connected}
                   refresh={refresh}
                   initialFocusMessageId={pendingMessageFocus}
