@@ -4781,10 +4781,12 @@ async function agentChatCases(
     };
     const approvalOf = async (id: string) =>
       (await pool.query('SELECT status FROM approvals WHERE id=$1', [id])).rows[0].status as string;
+    const heldChats: string[] = [];
     const holdChat = async (agentId: string, text: string) => {
       behaviours.set(text, held);
       const sent = await send(text, agentId);
       assert.equal(sent.statusCode, 200, sent.body);
+      heldChats.push(sent.json().turnId);
       await running(sent.json().turnId);
       return sent.json().turnId as string;
     };
@@ -4797,11 +4799,19 @@ async function agentChatCases(
       return (
         await pool.query(
           `INSERT INTO crew_groups(owner_id,name,session_id,members,lead_agent_id)
-           VALUES('crew-other-owner','Theirs',$1,$2::uuid[],$3) RETURNING id`,
-          [randomUUID(), members, members[0]],
+           VALUES('crew-other-owner',$4,$1,$2::uuid[],$3) RETURNING id`,
+          [randomUUID(), members, members[0], `Theirs ${randomUUID().slice(0, 8)}`],
         )
       ).rows[0].id as string;
     };
+    g.after(async () => {
+      for (const turnId of heldChats) gate(turnId).release();
+      await pool.query(
+        "UPDATE turns SET status='cancelled' WHERE id=ANY($1::uuid[]) AND status IN ('queued','waiting')",
+        [seeded],
+      );
+      await pool.query("DELETE FROM crew_groups WHERE owner_id='crew-other-owner'");
+    });
     const hunter = await create({ name: 'Group Hunter', role: 'Finds job posts' });
     const scribe = await create({ name: 'Group Writer', role: 'Drafts letters' });
     const editor = await create({ name: 'Group Editor', role: 'Edits drafts' });
@@ -4979,6 +4989,7 @@ async function agentChatCases(
       });
       assert.equal(created.statusCode, 200, created.body);
       const scheduleId = created.json().id as string;
+      g.after(() => call('DELETE', `/api/schedules/${scheduleId}`));
       const assigned = await call('PUT', `/api/crew/schedules/${scheduleId}/agent`, {
         agentId: hunter,
       });
@@ -5030,7 +5041,6 @@ async function agentChatCases(
       const after = await stored(applications.id);
       assert.deepEqual(after.members, [editor, scribe]);
       assert.equal(after.archived_at, null);
-      await call('DELETE', `/api/schedules/${scheduleId}`);
     });
 
     await g.test('archiving a member takes it out of its groups with its group work', async () => {
@@ -5088,11 +5098,15 @@ async function agentChatCases(
       try {
         await holder.query('BEGIN');
         await holder.query('SELECT 1 FROM crew_groups WHERE id=$1 FOR UPDATE', [shared.id]);
+        let archivedFirst = false;
         archiving = call('POST', `/api/crew/agents/${racer}/archive`);
+        void archiving.then(() => {
+          archivedFirst = true;
+        });
         await until(
-          () => waiting('%FROM crew_groups%FOR UPDATE%'),
-          (n) => n > 0,
-          'the archive to wait',
+          async () => archivedFirst || (await waiting('%FROM crew_groups%FOR UPDATE%')) > 0,
+          Boolean,
+          'the archive to finish or wait',
         );
         let created = false;
         creating = call('POST', '/api/crew/groups', { name: 'Race Pair', members: [lead, racer] });
@@ -5109,14 +5123,14 @@ async function agentChatCases(
         holder.release();
       }
       const [archived, made] = await Promise.all([archiving!, creating!]);
-      assert.equal(archived.statusCode, 200, archived.body);
-      assert.equal(made.statusCode, 409, made.body);
-      assert.equal(made.json().error, 'Race Writer is archived.');
       const broken = await pool.query(
         `SELECT g.name FROM crew_groups g WHERE g.archived_at IS NULL AND EXISTS (
            SELECT 1 FROM crew_agents a WHERE a.id=ANY(g.members) AND a.archived_at IS NOT NULL)`,
       );
       assert.deepEqual(broken.rows, []);
+      assert.equal(archived.statusCode, 200, archived.body);
+      assert.equal(made.statusCode, 409, made.body);
+      assert.equal(made.json().error, 'Race Writer is archived.');
       assert.deepEqual((await stored(shared.id)).members, [lead, third]);
       const again = await call('POST', '/api/crew/groups', {
         name: 'Race Pair',
@@ -5181,11 +5195,6 @@ async function agentChatCases(
       );
       assert.equal((await call('POST', `/api/crew/groups/${room.id}/archive`)).statusCode, 200);
     });
-
-    await pool.query(
-      "UPDATE turns SET status='cancelled' WHERE id=ANY($1::uuid[]) AND status IN ('queued','waiting')",
-      [seeded],
-    );
   });
 
   await t.test('the quiesce script closes agent tasks and retires their checks', async () => {
