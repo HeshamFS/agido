@@ -1,7 +1,7 @@
 // Modified by Hesham Salama: see MODIFICATIONS.md
 import { presentationSchema, presentationText } from '../shared/presentation.ts';
 import { cardInChat, createConversationLookup, resolveChat } from './crew/chats.ts';
-import { visibleInSql } from './crew/bindings.ts';
+import { projectedSql, turnAgentViewSql, visibleInSql } from './crew/bindings.ts';
 import {
   answerChoicesSchema,
   choiceAnswerText,
@@ -82,6 +82,8 @@ const messageFields = (
 ) => `m.id,m.role,m.text,CASE WHEN m.role='user' THEN m.display_text END AS "displayText",m.audio_caption AS "audioCaption",m.turn_id AS "turnId",m.created_at AS "createdAt",m.attachments,m.stream_id AS "streamId",m.reaction,m.assistant_reaction AS "assistantReaction",${replyIdSql(conversation)} AS "replyToMessageId",m.suggestions,m.presentation,m.answer_choices AS "answerChoices",(${pendingAnswerChoicesSql}) AS "answerChoicesPending",
  (m.role='user' AND (m.approval_answer IS NOT NULL OR (m.question_answer IS NOT NULL AND m.text<>'' AND jsonb_array_length(m.attachments)=0))) AS "cardAnswer",
  (m.role='user' AND m.card_choice) AS "cardChoice",
+ CASE WHEN m.role='assistant' THEN ${turnAgentViewSql('m.owner_id', 'm.turn_id')} END AS "agent",
+ (m.role='assistant' AND ${projectedSql('m.owner_id', 'm.turn_id', conversation)}) AS "projected",
  CASE WHEN m.role='assistant' AND m.answer_choices IS NOT NULL THEN (SELECT json_build_object('answer',a.question_answer,'text',a.text) FROM messages a
    WHERE a.reply_to_message_id=m.id AND a.owner_id=m.owner_id AND a.role='user' AND a.question_answer IS NOT NULL AND a.text<>'' AND jsonb_array_length(a.attachments)=0 ORDER BY a.created_at,a.id LIMIT 1) END AS "choiceAnswer",
  CASE WHEN m.role='assistant' THEN (SELECT json_build_object('id',ci.id,'status',ci.status,'selectedOptionIds',ci.selected_option_ids,'validUntil',ci.valid_until) FROM card_interactions ci
@@ -180,8 +182,17 @@ type InteractionRow = {
 
 type MessageRow = Omit<
   Message,
-  'approval' | 'choiceAnswer' | 'cardAnswer' | 'cardChoice' | 'work' | 'interaction'
+  | 'approval'
+  | 'choiceAnswer'
+  | 'cardAnswer'
+  | 'cardChoice'
+  | 'work'
+  | 'interaction'
+  | 'agent'
+  | 'projected'
 > & {
+  agent?: Message['agent'] | null;
+  projected?: boolean | null;
   work?: Message['work'] | null;
   assistantReaction?: MessageReaction | null;
   approval?: ApprovalRow | null;
@@ -207,6 +218,8 @@ function messageView(row: MessageRow): Message {
     cardChoice,
     retryable,
     work,
+    agent,
+    projected,
     ...message
   } = row;
   const visual =
@@ -255,6 +268,8 @@ function messageView(row: MessageRow): Message {
     ...(cardChoice ? { cardChoice: true as const } : {}),
     ...(retryable ? { retryable: true } : {}),
     ...(work ? { work } : {}),
+    ...(agent ? { agent } : {}),
+    ...(projected ? { projected: true as const } : {}),
     reactions: [
       ...(message.reaction ? [{ actor: 'user' as const, reaction: message.reaction }] : []),
       ...(assistantReaction ? [{ actor: 'assistant' as const, reaction: assistantReaction }] : []),

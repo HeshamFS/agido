@@ -218,6 +218,14 @@ export const turnAgentSql = (owner: string, turn: string) =>
 export const visibleInSql = (owner: string, turn: string, thread: string, conversation: string) =>
   `COALESCE((SELECT ct.conversation_id=${conversation} OR ct.origin_conversation_id IS NOT DISTINCT FROM ${conversation} ${bindingOf(owner, turn)}),${thread}=${conversation})`;
 
+export const turnAgentViewSql = (owner: string, turn: string) =>
+  `(SELECT json_build_object('id',ca.id,'name',ca.name,'accent',ca.accent)
+    FROM crew_turns ct JOIN crew_agents ca ON ca.owner_id=ct.owner_id AND ca.id=ct.agent_id
+    WHERE ct.owner_id=${owner} AND ct.turn_id=${turn} AND NOT ca.is_primary)`;
+
+export const projectedSql = (owner: string, turn: string, conversation: string) =>
+  `COALESCE((SELECT ct.conversation_id<>${conversation} ${bindingOf(owner, turn)}),false)`;
+
 export const boundToSql = (owner: string, turn: string, thread: string, conversation: string) =>
   `${turnConversationSql(owner, turn, thread)}=${conversation}`;
 

@@ -43,7 +43,7 @@ import {
 import { resemblesTaskAcknowledgement } from '../shared/task-ack.ts';
 import { bareConfirmationAnswer } from './owner-instructions.ts';
 import { crewTaskDelivery, crewTaskRules, crewTaskStart } from './crew/tasks.ts';
-import { visibleInSql } from './crew/bindings.ts';
+import { turnAgentViewSql, visibleInSql } from './crew/bindings.ts';
 
 const now = z.string().trim().min(1);
 const waits = z.array(
@@ -134,6 +134,7 @@ type Row = {
   model: ModelSelection | null;
   work: WorkKind | null;
   schedule_model: ModelSelection | null;
+  agent: Task['agent'] | null;
 };
 
 function failure(message: string, statusCode = 400) {
@@ -222,7 +223,8 @@ export function createTasks(options: {
            COALESCE(q.text,CASE WHEN u.status='cancelled' THEN continuation.text END) AS question,
            COALESCE(q.id,CASE WHEN u.status='cancelled' THEN continuation.id END) AS question_message_id,
            t.model,CASE WHEN t.session_id=t.id THEN ${workKindSql('t', 'NULL')} END AS work,
-           work_schedule.model AS schedule_model
+           work_schedule.model AS schedule_model,
+           ${turnAgentViewSql('t.owner_id', 't.turn_id')} AS agent
          FROM ranked t LEFT JOIN turns u ON u.id=t.turn_id AND u.owner_id=t.owner_id
          ${workOriginSql('t')}
          LEFT JOIN LATERAL (SELECT m.id,m.text FROM messages m
@@ -277,6 +279,7 @@ export function createTasks(options: {
         createdAt: row.created_at.toISOString(),
         updatedAt: row.updated_at.toISOString(),
         closedAt: row.closed_at?.toISOString() ?? null,
+        ...(row.agent ? { agent: row.agent } : {}),
         ...(row.work
           ? {
               model: row.model,

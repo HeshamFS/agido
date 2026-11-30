@@ -8946,6 +8946,139 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
     assert.equal(result.exitCode, 0, result.stdout + result.stderr);
   });
 
+  test('delegated work renders in the main chat under its agent and in the agent’s own chat', async () => {
+    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+      timeoutMs: 60_000,
+      input: String.raw`
+      import assert from 'node:assert/strict';
+      import { JSDOM } from 'jsdom';
+      const dom = new JSDOM('<!doctype html><div id="root"></div>', {
+        url: 'https://nod.fixture.invalid', pretendToBeVisual: true,
+      });
+      Object.assign(globalThis, {
+        window: dom.window, document: dom.window.document,
+        IS_REACT_ACT_ENVIRONMENT: true, localStorage: dom.window.localStorage,
+        getComputedStyle: dom.window.getComputedStyle.bind(dom.window),
+        requestAnimationFrame: dom.window.requestAnimationFrame.bind(dom.window),
+        cancelAnimationFrame: dom.window.cancelAnimationFrame.bind(dom.window),
+      });
+      for (const name of ['Node', 'NodeFilter', 'Element', 'HTMLElement', 'HTMLInputElement',
+        'HTMLButtonElement', 'MutationObserver', 'Event', 'KeyboardEvent', 'CustomEvent', 'DOMParser'])
+        globalThis[name] = dom.window[name];
+      Object.defineProperty(globalThis, 'navigator', { configurable: true, value: dom.window.navigator });
+      window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+      HTMLElement.prototype.scrollTo = () => {};
+      HTMLElement.prototype.scrollIntoView = () => {};
+      const sources = [];
+      globalThis.EventSource = class {
+        static CLOSED = 2;
+        readyState = 1;
+        constructor() { sources.push(this); }
+        close() { this.readyState = 2; }
+      };
+      const ownerId = 'synthetic-owner';
+      globalThis.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} };
+      const threadId = '00000000-0000-4000-8000-000000000921';
+      const jobChat = '00000000-0000-4000-8000-000000000922';
+      const writerChat = '00000000-0000-4000-8000-000000000923';
+      const job = { id: '00000000-0000-4000-8000-000000000924', name: 'Job Hunter', accent: 'teal' };
+      const writer = { id: '00000000-0000-4000-8000-000000000925', name: 'Writer' };
+      const stamp = (minute) => '2026-11-30T10:0' + minute + ':00.000Z';
+      const message = (id, text, minute, extra = {}) => ({
+        id, role: 'assistant', text, turnId: 'turn-' + id, createdAt: stamp(minute),
+        attachments: [], reactions: [], ...extra });
+      const card = { id: 'approval-1', state: 'pending', title: 'Send email', app: 'Gmail', slug: 'gmail' };
+      const task = { id: 'task-1', title: 'Synthetic postdoc search', doneWhen: 'A list exists.',
+        now: '', result: '', status: 'working', question: null, waitingFor: [], nextCheck: null,
+        createdAt: stamp(0), updatedAt: stamp(1), closedAt: null, messageId: 'ack', agent: job };
+      const state = (conversationId, messages, tasks) => ({
+        threadId, conversationId, turns: [], activity: [], tasks,
+        verificationRequests: [], configuration: { llmReady: true }, messages,
+      });
+      const mainState = state(threadId, [
+        message('ack', 'Asking Job Hunter.', 1),
+        message('result', 'Synthetic delegated result.', 2, { agent: job, projected: true }),
+        message('card', 'Send the synthetic email?', 3, { agent: job, projected: true, approval: card }),
+      ], [task]);
+      const jobState = state(jobChat, [
+        message('result', 'Synthetic delegated result.', 2, { agent: job }),
+        message('card', 'Send the synthetic email?', 3, { agent: job, approval: card }),
+      ], [task]);
+      const writerState = state(writerChat, [], []);
+      globalThis.fetch = async (path) => {
+        if (path === '/api/session') return Response.json({
+          user: { id: ownerId, name: 'Synthetic', email: null, avatarUrl: null },
+          settings: { theme: 'system', onboardingCompleted: true, usageData: false, traces: false },
+          capabilities: { developer: false, turnTraces: false, traces: false },
+        });
+        if (path === '/api/state') return Response.json(mainState);
+        if (path === '/api/state?agentId=' + job.id) return Response.json(jobState);
+        if (path === '/api/state?agentId=' + writer.id) return Response.json(writerState);
+        if (path === '/api/apps') return Response.json([]);
+        if (path === '/api/trust') return Response.json({});
+        if (path === '/api/speech') return Response.json({ transcription: true });
+        if (path === '/api/onboarding/introduction') return Response.json({ messageId: null });
+        throw new Error('Unexpected request: ' + path);
+      };
+      const { createElement, act } = await import('react');
+      const { createRoot } = await import('react-dom/client');
+      const { sessionStore } = await import('./src/web/lib/session.ts');
+      const { useAppState } = await import('./src/web/hooks/use-app-state.ts');
+      const { Chat } = await import('./src/web/pages/chat.tsx');
+      await sessionStore.refresh();
+      function Screen({ name, agent }) {
+        const app = useAppState(ownerId, agent?.id);
+        return createElement('section', { 'data-chat': name },
+          app.state ? createElement(Chat, {
+            ownerId, agent, conversationId: agent ? app.conversationId : undefined,
+            state: app.state, streams: app.streams, connected: app.connected, refresh: app.refresh,
+          }) : createElement('p', null, 'Loading'));
+      }
+      const root = createRoot(document.getElementById('root'));
+      const broadcast = (data) => act(async () => {
+        for (const source of sources)
+          if (source.readyState !== 2) source.onmessage({ data: JSON.stringify(data) });
+      });
+      const chat = (name) => document.querySelector('[data-chat="' + name + '"]');
+      const shows = (name, text) => chat(name).textContent.includes(text);
+      const article = (name, id) => chat(name).querySelector('[data-message-id="' + id + '"]');
+      try {
+        await act(async () => root.render(createElement('div', null,
+          createElement(Screen, { name: 'main', agent: undefined }),
+          createElement(Screen, { name: 'job', agent: job }),
+          createElement(Screen, { name: 'writer', agent: writer }))));
+        await act(async () => { for (const source of sources) source.onopen(); });
+        for (const name of ['main', 'job', 'writer'])
+          assert.notEqual(chat(name).textContent, 'Loading');
+        const started = article('main', 'ack');
+        assert.ok(started.querySelector('.message-work'), 'the main chat shows the delegation row');
+        assert.ok(started.querySelector('a[href="/crew/' + job.id + '"]'),
+          'the delegation row links to the agent’s chat');
+        assert.equal(started.querySelector('.message-task'), null);
+        const result = article('main', 'result');
+        assert.ok(result.querySelector('.crew-avatar[data-accent="teal"]'));
+        assert.ok(result.textContent.includes('Job Hunter'));
+        assert.equal(article('job', 'result').querySelector('.crew-avatar'), null);
+        const projected = article('main', 'card');
+        assert.equal(projected.querySelectorAll('.choice-card-row, .action-card-actions button').length, 0,
+          'a projected approval has no buttons');
+        assert.ok(projected.querySelector('a[href="/crew/' + job.id + '"]'));
+        assert.ok(article('job', 'card').querySelectorAll('.choice-card-row').length > 0,
+          'the agent’s own chat keeps the approval buttons');
+        await broadcast({ type: 'delta', threadId, turnId: 'stream-turn', streamId: 'stream-1',
+          text: 'Synthetic streamed words', conversations: [jobChat, threadId] });
+        assert.ok(shows('main', 'Synthetic streamed words'));
+        assert.ok(shows('job', 'Synthetic streamed words'));
+        assert.equal(shows('writer', 'Synthetic streamed words'), false);
+      } finally {
+        await act(async () => root.unmount());
+        dom.window.close();
+      }
+    `,
+    });
+    assert.equal(result.exitCode, 0, result.stdout + result.stderr);
+  });
+
   test('chat shows pending sends and active work before a model step', async () => {
     const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
       timeoutMs: 60_000,

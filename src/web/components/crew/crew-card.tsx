@@ -1,6 +1,8 @@
 import type { CrewAgent, CrewStatus } from '../../../shared/crew/contract';
 import { summarizeScope } from '../../../shared/crew/scope';
 import type { ModelsResponse } from '../../../shared/models';
+import type { ReactNode } from 'react';
+import { navigate } from '../../lib/navigation';
 import { Button } from '../ui';
 import { CostLine, StatusBadge } from './crew-status';
 
@@ -20,6 +22,32 @@ export function CrewAvatar({ agent }: { agent: Pick<CrewAgent, 'name' | 'accent'
     <span className="crew-avatar" data-accent={agent.accent} aria-hidden="true">
       {initials(agent.name)}
     </span>
+  );
+}
+
+export function AgentChatLink({
+  agentId,
+  className,
+  children,
+}: {
+  agentId: string;
+  className?: string;
+  children: ReactNode;
+}) {
+  const href = `/crew/${agentId}`;
+  return (
+    <a
+      href={href}
+      className={className}
+      onClick={(event) => {
+        if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0)
+          return;
+        event.preventDefault();
+        navigate(href);
+      }}
+    >
+      {children}
+    </a>
   );
 }
 

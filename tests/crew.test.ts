@@ -6945,6 +6945,80 @@ async function delegationCases(
     });
 
     await t.test(
+      'reads name the agent of a delegated task’s messages and ledger entry',
+      async () => {
+        const done = await delegate('Synthetic named handover', 'Job Hunter', async (entry) => {
+          await keepOpen(entry);
+          return 'Synthetic named result.';
+        });
+        assert.ok(done.child, JSON.stringify(done.start));
+        await finished(done.child.id);
+        type Seen = {
+          id: string;
+          text: string;
+          agent?: { id: string; name: string; accent: string };
+          projected?: boolean;
+        };
+        const pick = (list: Seen[], text: string) => list.find((message) => message.text === text);
+        const reads = async (agentId?: string) => {
+          const query = agentId ? `agentId=${agentId}` : '';
+          const page = (await request('GET', `/api/messages?${query}`)).json().messages as Seen[];
+          const result = pick(page, 'Synthetic named result.');
+          const found = result
+            ? {
+                page,
+                state: (await request('GET', `/api/state?${query}`)).json(),
+                search: (
+                  await request(
+                    'GET',
+                    `/api/messages/search?q=${encodeURIComponent('Synthetic named result')}&${query}`,
+                  )
+                ).json() as Seen[],
+                around: (
+                  await request('GET', `/api/messages/around/${result.id}?${query}`)
+                ).json() as Seen[],
+              }
+            : undefined;
+          return { result, found };
+        };
+        const named = (message: Seen | undefined, projected: boolean, label: string) => {
+          assert.ok(message, label);
+          assert.equal(message.agent?.id, jobHunter, label);
+          assert.equal(message.agent?.name, 'Job Hunter', label);
+          assert.equal(typeof message.agent?.accent, 'string', label);
+          assert.equal(Boolean(message.projected), projected, label);
+        };
+        const main = await reads();
+        assert.ok(main.found, 'the main chat reads the delegated result');
+        named(main.result, true, 'main messages');
+        named(pick(main.found.state.messages, 'Synthetic named result.'), true, 'main state');
+        named(pick(main.found.search, 'Synthetic named result.'), true, 'main search');
+        named(pick(main.found.around, 'Synthetic named result.'), true, 'main around');
+        const ack = pick(main.found.page, 'Asking Job Hunter.');
+        assert.ok(ack);
+        assert.equal(ack.agent, undefined);
+        assert.equal(ack.projected, undefined);
+        const mainTask = (
+          main.found.state.tasks as Array<{ title: string; agent?: { id: string; name: string } }>
+        ).find((task) => task.title === 'Synthetic named handover');
+        assert.equal(mainTask?.agent?.id, jobHunter);
+        assert.equal(mainTask?.agent?.name, 'Job Hunter');
+        const own = await reads(jobHunter);
+        assert.ok(own.found, 'Job Hunter’s chat reads the delegated result');
+        named(own.result, false, 'agent messages');
+        named(pick(own.found.state.messages, 'Synthetic named result.'), false, 'agent state');
+        named(pick(own.found.search, 'Synthetic named result.'), false, 'agent search');
+        named(pick(own.found.around, 'Synthetic named result.'), false, 'agent around');
+        assert.equal(
+          (await reads(writer)).result,
+          undefined,
+          'Writer’s chat never shows the delegated result',
+        );
+        await settle(done.child.session_id);
+      },
+    );
+
+    await t.test(
       'only the primary in the main chat names an agent, and only an active one',
       async () => {
         const unchanged = async (label: string, attempt: () => Promise<Result | undefined>) => {
