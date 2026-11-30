@@ -10,6 +10,7 @@ export interface AgentReactionInput {
   messageId: string;
   reaction: MessageReaction | null;
   signal?: AbortSignal;
+  fenceToken?: number;
 }
 
 export function createAgentReactionService(dependencies: {
@@ -35,8 +36,11 @@ export function createAgentReactionService(dependencies: {
         thread.id === input.threadId
           ? await client.query(
               `SELECT u.channel,u.source FROM turns u
-               WHERE u.id=$1 AND u.owner_id=$2 AND u.thread_id=$3 AND u.status='running' FOR NO KEY UPDATE`,
-              [input.turnId, dependencies.ownerId, thread.id],
+               WHERE u.id=$1 AND u.owner_id=$2 AND u.thread_id=$3 AND u.status='running'
+                 AND (u.lease_expires_at IS NULL OR u.lease_expires_at>now())
+                 AND ($4::integer IS NULL OR u.fence_token=$4)
+               FOR NO KEY UPDATE`,
+              [input.turnId, dependencies.ownerId, thread.id, input.fenceToken ?? null],
             )
           : { rowCount: 0, rows: [] };
       if (!current.rowCount) throw new Error('This turn is no longer active.');

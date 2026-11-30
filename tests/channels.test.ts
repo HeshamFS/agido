@@ -4501,7 +4501,7 @@ test(
 async function createFixtureTables(pool: pg.Pool, owner: string) {
   await pool.query(`${locksTable};
     CREATE TABLE threads(id uuid PRIMARY KEY,owner_id text NOT NULL,status text NOT NULL DEFAULT 'idle',created_at timestamptz NOT NULL DEFAULT now(),archived_at timestamptz);
-    CREATE TABLE turns(id uuid PRIMARY KEY,parent_turn_id uuid,owner_id text NOT NULL,thread_id uuid NOT NULL REFERENCES threads(id),message_id uuid,source text NOT NULL DEFAULT 'user',source_id text UNIQUE,channel text NOT NULL DEFAULT 'web',channel_source_id text,status text NOT NULL DEFAULT 'queued',waiting_reason text,handoff_browser_id text,background boolean NOT NULL DEFAULT false,withdrawn boolean NOT NULL DEFAULT false,created_at timestamptz NOT NULL DEFAULT now(),started_at timestamptz,finished_at timestamptz,session_id uuid GENERATED ALWAYS AS (CASE WHEN background THEN id ELSE thread_id END) STORED);
+    CREATE TABLE turns(id uuid PRIMARY KEY,parent_turn_id uuid,owner_id text NOT NULL,thread_id uuid NOT NULL REFERENCES threads(id),message_id uuid,source text NOT NULL DEFAULT 'user',source_id text UNIQUE,channel text NOT NULL DEFAULT 'web',channel_source_id text,status text NOT NULL DEFAULT 'queued',waiting_reason text,handoff_browser_id text,background boolean NOT NULL DEFAULT false,withdrawn boolean NOT NULL DEFAULT false,created_at timestamptz NOT NULL DEFAULT now(),started_at timestamptz,finished_at timestamptz,lease_expires_at timestamptz,fence_token integer NOT NULL DEFAULT 0,session_id uuid GENERATED ALWAYS AS (CASE WHEN background THEN id ELSE thread_id END) STORED);
     CREATE TABLE messages(id uuid PRIMARY KEY,owner_id text NOT NULL,role text NOT NULL,text text NOT NULL,thread_id uuid REFERENCES threads(id),turn_id uuid REFERENCES turns(id),attachments jsonb NOT NULL DEFAULT '[]',presentation jsonb,answer_choices jsonb,reply_to_message_id uuid,delivered_channel text,approval_answer boolean,assistant_reaction text,assistant_reacted_at timestamptz,hidden_at timestamptz,created_at timestamptz NOT NULL DEFAULT now())`);
   const threadId = randomUUID();
   await pool.query('INSERT INTO threads(id,owner_id) VALUES($1,$2)', [threadId, owner]);
@@ -5291,6 +5291,34 @@ test(
       assert.equal((await storedReaction()).assistant_reaction, '👍');
       failReaction = false;
       assert.deepEqual(await react(null), { status: 'updated' });
+      const fence = (await pool.query('SELECT fence_token FROM turns WHERE id=$1', [reactionTurn]))
+        .rows[0].fence_token as number;
+      await assert.rejects(
+        reactions.react({
+          threadId,
+          turnId: reactionTurn,
+          messageId: ownerMessage,
+          reaction: '👍',
+          fenceToken: fence + 1,
+        }),
+        /This turn is no longer active/,
+      );
+      await pool.query("UPDATE turns SET lease_expires_at=now()-interval '1 second' WHERE id=$1", [
+        reactionTurn,
+      ]);
+      await assert.rejects(react('👍'), /This turn is no longer active/);
+      await pool.query('UPDATE turns SET lease_expires_at=NULL WHERE id=$1', [reactionTurn]);
+      assert.equal((await storedReaction()).assistant_reaction, null);
+      assert.deepEqual(
+        await reactions.react({
+          threadId,
+          turnId: reactionTurn,
+          messageId: ownerMessage,
+          reaction: '👍',
+          fenceToken: fence,
+        }),
+        { status: 'skipped', reason: 'already_reacted' },
+      );
       const aborted = new AbortController();
       aborted.abort();
       const beforeCancel = reacting.length;
