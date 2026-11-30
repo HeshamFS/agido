@@ -71,22 +71,29 @@ const noMemory = () => ({ memory: '', relatedConversation: [], memoryBrief: unde
 const carriesMemory = (
   context: Pick<RuntimeContext, 'memory' | 'memoryBrief' | 'relatedConversation'>,
 ) => Boolean(context.memory?.trim() || context.memoryBrief || context.relatedConversation?.length);
-function requestAdmission(admission: { allowed: boolean; held?: boolean; release(): void }) {
+function requestAdmission(
+  admission: { allowed: boolean; held?: boolean; release(): void },
+  signal: AbortSignal,
+) {
   if (!admission.allowed || !admission.held) {
     admission.release();
     return () => true;
   }
-  let expired = false;
-  const timer = setTimeout(() => {
-    expired = true;
-    admission.release();
-  }, admissionTimeout);
-  timer.unref?.();
-  return () => {
+  let started: boolean | undefined;
+  const settle = (sent: boolean) => {
+    if (started !== undefined) return started;
+    started = sent;
     clearTimeout(timer);
+    signal.removeEventListener('abort', cancel);
     admission.release();
-    return !expired;
+    return started;
   };
+  const cancel = () => settle(false);
+  const timer = setTimeout(cancel, admissionTimeout);
+  timer.unref?.();
+  signal.addEventListener('abort', cancel, { once: true });
+  if (signal.aborted) cancel();
+  return () => settle(!signal.aborted);
 }
 
 const imageBytes = (5 * 1024 * 1024 * 3) / 4;
@@ -1278,8 +1285,10 @@ export function createAgentRuntime(dependencies: {
           );
         const childTimeoutMs = 45_000;
         let childTimedOut = false;
+        const helperDeadline = new AbortController();
         const childTimer = setTimeout(() => {
           childTimedOut = true;
+          helperDeadline.abort();
           void Promise.resolve()
             .then(() => child?.abort())
             .catch(() => {});
@@ -1291,7 +1300,10 @@ export function createAgentRuntime(dependencies: {
         const helperContext = helperAdmission.allowed
           ? childContext
           : { ...childContext, ...noMemory() };
-        const helperStarted = requestAdmission(helperAdmission);
+        const helperStarted = requestAdmission(
+          helperAdmission,
+          AbortSignal.any([signal, helperDeadline.signal]),
+        );
         try {
           child = await agent.open({
             ...source,
@@ -1399,6 +1411,7 @@ export function createAgentRuntime(dependencies: {
           assertActive();
           completed = true;
         } finally {
+          helperDeadline.abort();
           helperAdmission.release();
           clearTimeout(childTimer);
           carried();
@@ -1525,7 +1538,7 @@ export function createAgentRuntime(dependencies: {
         );
         compactInstructions.ownerContext = compactOwnerContext(context);
       }
-      const requestStarted = requestAdmission(memoryAdmission);
+      const requestStarted = requestAdmission(memoryAdmission, signal);
       const opening = agent.open({
         ...execution,
         ...(context.model ? { model: context.model } : {}),

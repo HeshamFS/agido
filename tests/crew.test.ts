@@ -762,6 +762,74 @@ test('only an admission that holds a changeable scope has a send deadline', asyn
   assert.notEqual(changeable.status, 'succeeded');
 });
 
+test('a stopped turn lets go of its scope before its session opens', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'crew-stopped-admission-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const reached = deferred<void>();
+  const opened = deferred<void>();
+  let started: boolean | undefined;
+  const runtime = createAgentRuntime({
+    agent: {
+      open: async (options) => {
+        reached.resolve();
+        await opened.promise;
+        return {
+          resumed: false,
+          prompt: async () => {
+            started = options.requestStarted?.();
+            if (started === false) throw new Error('Synthetic request was not sent.');
+            options.onEvent({ type: 'final', text: 'Synthetic answer.' });
+          },
+          abort() {},
+          dispose() {},
+        };
+      },
+      dispose() {},
+    },
+    computer: fakeComputer(),
+    workspace: fakeWorkspace(),
+  });
+  t.after(() => runtime.dispose());
+  const stop = new AbortController();
+  let released = 0;
+  const turn = runtime
+    .runTurn({
+      threadId: 'test-' + randomUUID(),
+      sessionId: 'test-' + randomUUID(),
+      turnId: randomUUID(),
+      prompt: 'Synthetic stopped request',
+      history: [],
+      workspacePath: directory,
+      signal: stop.signal,
+      attachments: [],
+      emit: async () => {},
+      reply: async () => {},
+      delta: () => {},
+      publish: async () => {
+        throw new Error('Not used');
+      },
+      requestCredential: async () => ({ handoff: true }),
+      integration: async () => ({}),
+      manage: async () => ({}),
+      admitMemory: async () => ({
+        allowed: true,
+        held: true,
+        release() {
+          released++;
+        },
+      }),
+    })
+    .catch(() => undefined);
+  await reached.promise;
+  assert.equal(released, 0);
+  stop.abort();
+  await delay(10);
+  assert.ok(released > 0);
+  opened.resolve();
+  await turn;
+  assert.notEqual(started, true);
+});
+
 test(
   'crew agents are created, edited, archived and kept per owner',
   { skip: !process.env.TEST_DATABASE_URL, timeout: 600_000 },
