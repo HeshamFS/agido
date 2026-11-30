@@ -727,9 +727,14 @@ test('a turn without Memory never resumes a shared session that carried memory',
   assert.ok((await turn('Synthetic delegating member turn', 'allowed')).includes('turn later'));
   assert.equal(script.length, 0);
   const helped = await turn('Synthetic member turn after a helper', 'denied');
-  assert.ok(!helped.includes('delegating member turn'), helped);
   const restarted = await turn('Synthetic restarted member turn', 'denied', 'chat-restart:fixture');
-  assert.ok(!restarted.includes('turn after a helper'), restarted);
+  assert.deepEqual(
+    {
+      resumedAfterHelperMemory: helped.includes('delegating member turn'),
+      resumedAfterChatRestart: restarted.includes('turn after a helper'),
+    },
+    { resumedAfterHelperMemory: false, resumedAfterChatRestart: false },
+  );
   assert.ok(
     (await turn('Synthetic member turn after restart', 'denied', 'chat-restart:fixture')).includes(
       'restarted member turn',
