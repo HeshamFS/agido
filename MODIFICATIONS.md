@@ -17,6 +17,7 @@ This repository is a modified version of [Nod](https://github.com/n8n-io/nod) by
 - `src/web/main.tsx`: loads the stylesheets of the About, Backup and Crew components with the other global styles.
 - `tests/browser.test.ts`: the Settings analytics case expects the Backup section and the About entry; the chat activity fixture names its conversation.
 - `tests/channel-delivery.test.ts`, `tests/channels.test.ts`: the hand-made test databases also create the crew tables, which turn claims and pending answer choices read.
+- `tests/memory-application.test.ts`: the hand-made history test database also creates the crew tables and the message presentation column, which history search reads to keep notes in their conversation.
 - `tests/vault.test.ts`: the hand-made payment test database also creates the crew tables, which the payment form's chat check reads.
 - `src/shared/app-pages.json`: registered the Settings > Backup page and the Crew page.
 - `src/web/lib/analytics-privacy.ts`: the Backup settings page reports as Settings in analytics, and `/crew` and `/crew/<id>` report as the Crew page.
