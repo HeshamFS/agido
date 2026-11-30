@@ -157,7 +157,7 @@ The workflow never publishes or replaces an existing tag, release or asset. If a
 
 The images build from the checked-out source. Pin a release or commit so you can identify what runs on the server. The setup command preserves your existing `.env`.
 
-Database migrations run when Nod starts. Don't point an older application version at an already upgraded database. To roll back, restore the pre-update backup into a fresh installation using its recorded revision. The one exception is the upgrade that adds [Crew](/agido/crew/): to go back to a version without it while keeping your data, follow [Roll back to a version without crew](/agido/crew/#roll-back-to-a-version-without-crew).
+Database migrations run when Nod starts. Don't point an older application version at an already upgraded database. To roll back, restore the pre-update backup into a fresh installation using its recorded revision. The one exception is the upgrade that adds [Crew](/agido/crew/) on an installation that uses the bundled PostgreSQL service: to go back to a version without it while keeping your data, follow [Roll back to a version without crew](/agido/crew/#roll-back-to-a-version-without-crew). With an external database, restore the backup as above.
 
 ## Rotate access
 

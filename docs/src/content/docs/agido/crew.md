@@ -123,9 +123,15 @@ Each card shows **This month** with what the agent's work cost since the start o
 
 ## Roll back to a version without crew
 
-Don't point an older version at an upgraded database without these steps. An older version doesn't know about agent work, so it could run an agent's task or approval as if it were yours. The steps below make the upgraded data safe for it, and you keep your history. They apply to a self-hosted installation, and the commands run from the folder that holds your `compose.yaml`, `.env` and `crew-quiesce.sql`. Every bundle includes `crew-quiesce.sql`.
+Don't point an older version at an upgraded database without these steps. An older version doesn't know about agent work, so it could run an agent's task or approval as if it were yours. The steps below make the upgraded data safe for it, and you keep your history. They apply only to a self-hosted installation that uses the bundled PostgreSQL service, and the commands run from the folder that holds your `compose.yaml`, `.env` and `crew-quiesce.sql`. Every bundle includes `crew-quiesce.sql`. If your installation sets `DATABASE_URL` to an external database, these steps don't apply: to roll back, restore your pre-update backup into a fresh installation as described in [Back up and update a server](/deploy/server-operations/).
 
-1. Back up first. Run `sh backup.sh` ([Back up](/deploy/server-operations/#back-up)) and keep the backup folder. If anything goes wrong, restore it into a fresh installation as described in [Back up and update a server](/deploy/server-operations/).
+1. Back up first. Give the backup a new, absolute folder path, as in [Back up](/deploy/server-operations/#back-up):
+
+   ```sh title="Terminal"
+   sh backup.sh /absolute/path/to/new-backup-directory
+   ```
+
+   Go on only after the command succeeds, and keep the backup folder. If anything goes wrong later, restore it into a fresh installation as described in [Back up and update a server](/deploy/server-operations/).
 
 2. With the new version still installed, stop the server so no new work starts, then run the quiesce script against the database. The script runs in one transaction: it either completes or changes nothing.
 
