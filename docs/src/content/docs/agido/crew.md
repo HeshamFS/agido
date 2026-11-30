@@ -141,14 +141,23 @@ Don't point an older version at an upgraded database without these steps. An old
        psql -U nod -d nod -v ON_ERROR_STOP=1 -f - < crew-quiesce.sql
    ```
 
-   Go on only if this command exits without an error. If it reports an error, nothing was changed: start the current version again with `docker compose --file compose.yaml --env-file .env start server` and stop here. After a successful run, keep the server stopped until the previous version is installed.
+   Keep the server stopped from here until the previous version is installed. Go on only if this command exits without an error.
 
-   The script touches only work that belongs to an agent chat, a group chat or a note. It cancels each such task that is still open, expires each approval that is still waiting for your answer, closes each choice card that is still open, and cancels each such reply that is queued, running or waiting. It also unlinks every such task, open or finished, from the work that ran it, so the older version can't reopen it. It records each link in the `crew_quiesced_tasks` table, and a version with crew links the tasks again when it starts. It does not delete anything, and it leaves your main-chat work alone. It applies to the whole installation, so it affects every owner's agent work.
+   If it reports an error, the script may still have committed, for example when the connection broke after the database finished. Keep the server stopped and check which happened:
+
+   ```sh title="Terminal"
+   docker compose --file compose.yaml --env-file .env exec -T postgres psql -U nod -d nod -c 'SELECT max(at) AS last_quiesce FROM crew_quiesce_runs'
+   ```
+
+   - If `last_quiesce` shows the time you just ran the script, it committed. Continue with step 3, or, to stay on the current version, restore the backup from step 1 into a fresh installation.
+   - If `last_quiesce` is empty or older, nothing was changed. Start the current version again with `docker compose --file compose.yaml --env-file .env start server` and stop here.
+
+   The script touches only work that belongs to an agent chat, a group chat or a note. It cancels each such task that is still open, expires each approval that is still waiting for your answer, closes each choice card that is still open, and cancels each such reply that is queued, running or waiting. It also unlinks every such task, open or finished, from the work that ran it, so the older version can't reopen it. It records each link in the `crew_quiesced_tasks` table, and a version with crew links the tasks again when it starts. It clears the chat context of each conversation that has agent messages, as `/clear` does, so words you typed in an agent chat don't count as instructions in the main chat. It records the run in the `crew_quiesce_runs` table. It does not delete anything, and it leaves your main-chat work alone. It applies to the whole installation, so it affects every owner's agent work.
 
 3. Only after the quiesce script succeeded, install the previous version's bundle, as in [Update a bundle](/deploy/server-operations/#update-a-bundle).
 
 4. Open Nod and check what you see:
-   - The messages from agent chats appear in the main chat.
-   - No agent task or approval can run. The cancelled and expired ones stay in the history.
+   - The main chat starts with a cleared context, as after `/clear`. Earlier messages, from the main chat and from agent chats, are no longer shown there or read as your instructions. They stay in the database.
+   - No agent task or approval can run. The cancelled and expired ones stay in the database.
    - A reply or reaction to an agent's message starts new work in the main chat. It doesn't reopen the agent's task.
-   - The crew tables stay in the database. If you upgrade to a version with crew again, your agents, their chats and their tasks are used again.
+   - The crew tables stay in the database. If you upgrade to a version with crew again, your agents and their tasks are used again. Each chat, the main chat and agent chats alike, then shows and remembers only the messages from after the rollback.

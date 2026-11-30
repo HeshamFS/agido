@@ -7,6 +7,12 @@ CREATE TABLE IF NOT EXISTS crew_quiesced_tasks (
   at timestamptz NOT NULL DEFAULT now()
 );
 
+CREATE TABLE IF NOT EXISTS crew_quiesce_runs (
+  at timestamptz PRIMARY KEY DEFAULT now()
+);
+
+INSERT INTO crew_quiesce_runs DEFAULT VALUES;
+
 CREATE TEMPORARY TABLE crew_quiesce_turns ON COMMIT DROP AS
 SELECT u.id, u.owner_id
 FROM turns u
@@ -50,5 +56,14 @@ UPDATE turns u
 SET status = 'cancelled', finished_at = now()
 FROM crew_quiesce_turns q
 WHERE u.owner_id = q.owner_id AND u.id = q.id;
+
+UPDATE threads th
+SET chat_restarted_at = now(), chat_cleared_at = now(), updated_at = now()
+WHERE EXISTS (
+  SELECT 1 FROM messages m
+  JOIN crew_turns ct ON ct.owner_id = m.owner_id AND ct.turn_id = m.turn_id
+  WHERE m.owner_id = th.owner_id AND m.thread_id = th.id
+    AND (ct.agent_id IS NOT NULL OR ct.place IN ('group', 'note'))
+);
 
 COMMIT;

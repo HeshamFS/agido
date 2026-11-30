@@ -61,6 +61,9 @@ export async function ensureCrewSchema(pool: Pool) {
       turn_id uuid NOT NULL,
       at timestamptz NOT NULL DEFAULT now()
     );
+    CREATE TABLE IF NOT EXISTS crew_quiesce_runs (
+      at timestamptz PRIMARY KEY DEFAULT now()
+    );
   `);
 }
 
