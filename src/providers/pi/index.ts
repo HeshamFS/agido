@@ -36,7 +36,7 @@ import {
   type ResourceLoader,
   type ToolDefinition,
 } from '@earendil-works/pi-coding-agent';
-import { createPiModelRuntime } from './models.ts';
+import { createPiModelRuntime, requestNotStarted } from './models.ts';
 import { createTurnFallback, modelKey } from './fallback.ts';
 import { modelContext } from './context.ts';
 import {
@@ -333,8 +333,6 @@ function stableRequestCache(
 }
 
 const ownerContextType = 'nod-owner-context';
-const requestNotStarted =
-  'The model request waited too long to start while this agent’s scope could change, so it was not sent.';
 
 function isOwnerContext(message: { role: string }) {
   return (
@@ -543,8 +541,12 @@ export function createPiAgent(options: {
       await warming.get(directory)?.();
       await mkdir(directory, { recursive: true, mode: 0o700 });
       const traces = options.traces;
+      const requestStarted = input.requestStarted;
+      let dispatched: boolean | undefined;
+      const dispatch = requestStarted && (() => (dispatched ??= requestStarted()));
       const runtimeOptions: Parameters<typeof createPiModelRuntime>[1] = {
         automatic: input.automatic,
+        ...(dispatch ? { dispatch } : {}),
         trace:
           traces &&
           ((call) =>
@@ -1220,17 +1222,17 @@ export function createPiAgent(options: {
         throw new Error('The agent service has stopped.');
       }
 
-      const requestStarted = input.requestStarted;
-      if (requestStarted) {
+      if (dispatch && !connection) {
         const stream = session.agent.streamFunction;
-        let started = false;
-        session.agent.streamFunction = (...args: Parameters<typeof stream>) => {
-          if (!started) {
-            started = true;
-            if (!requestStarted()) throw new Error(requestNotStarted);
-          }
-          return stream(...args);
-        };
+        session.agent.streamFunction = (target, context, options) =>
+          stream(target, context, {
+            ...options,
+            onPayload: async (payload, model) => {
+              const changed = await options?.onPayload?.(payload, model);
+              if (!dispatch()) throw new Error(requestNotStarted);
+              return changed;
+            },
+          });
       }
       const prepare = session.agent.prepareRequest;
       session.agent.prepareRequest = async (request, signal) => {

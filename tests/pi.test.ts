@@ -7404,6 +7404,65 @@ test('a rebased session keeps the record that it carried memory', async (t) => {
     });
 });
 
+test('the first model request is admitted only after the request is prepared', async (t) => {
+  for (const admitted of [true, false])
+    await t.test(admitted ? 'admitted' : 'refused', async (t) => {
+      const { bodies, url, close } = await contextRecoveryServer(0, 1, -1);
+      t.after(close);
+      const access = smallContextAccess('compatible', 'fixture-context', 131_072);
+      access.read = async () => ({ type: 'endpoint', url, key: 'fixture-key' });
+      access.definition.spec = { ...access.definition.spec, baseUrl: url };
+      const order: string[] = [];
+      let prepared!: () => void;
+      const preparing = new Promise<void>((resolve) => (prepared = resolve));
+      access.prepareRequest = async () => {
+        order.push('prepare');
+        await preparing;
+        return async () => {};
+      };
+      access.reserve = async () => {
+        order.push('reserve');
+        return async () => {};
+      };
+      const directory = await mkdtemp(join(tmpdir(), 'nod-pi-dispatch-'));
+      t.after(() => rm(directory, { recursive: true, force: true }));
+      const agent = createPiAgent({
+        provider: 'compatible',
+        sessionRoot: directory,
+        resolve: async () => access,
+      });
+      t.after(() => agent.dispose());
+      const session = await agent.open({
+        ...fakeExecution(randomUUID()),
+        restricted: true,
+        systemPrompt: 'Answer the current request.',
+        requestStarted: () => {
+          order.push(`dispatch after ${bodies.length} sent`);
+          return admitted;
+        },
+        workspace: {
+          path: '/workspace/sandbox-fixture',
+          instructions: 'Fixture',
+          exec: async () => ({ exitCode: 0 }),
+        },
+        tools: [],
+        runTool: async (_name, _params, run) => run(),
+        shouldStop: () => false,
+        onEvent: () => {},
+      });
+      const prompting = session.prompt('Reply OK.', []).catch(() => {});
+      while (!order.includes('prepare')) await setTimeout(5);
+      await setTimeout(50);
+      assert.deepEqual(order, ['prepare']);
+      prepared();
+      await prompting;
+      await session.dispose();
+      assert.deepEqual(order.slice(0, 3), ['prepare', 'reserve', 'dispatch after 0 sent']);
+      assert.equal(order.filter((step) => step.startsWith('dispatch')).length, 1);
+      assert.equal(bodies.length > 0, admitted);
+    });
+});
+
 test('repeated parallel batches compact without repeating completed tools', async (t) => {
   const window = 131_072;
   const count = 16;
