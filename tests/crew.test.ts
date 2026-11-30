@@ -820,13 +820,17 @@ test('a stopped turn lets go of its scope before its session opens', async (t) =
       }),
     })
     .catch(() => undefined);
-  await reached.promise;
-  assert.equal(released, 0);
-  stop.abort();
-  await delay(10);
-  assert.ok(released > 0);
-  opened.resolve();
-  await turn;
+  try {
+    await reached.promise;
+    assert.equal(released, 0);
+    stop.abort();
+    await delay(10);
+    assert.ok(released > 0);
+  } finally {
+    stop.abort();
+    opened.resolve();
+    await turn;
+  }
   assert.notEqual(started, true);
 });
 
