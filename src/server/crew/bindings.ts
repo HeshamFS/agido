@@ -52,8 +52,13 @@ function parentBinding(facts: BindingFacts): TurnBinding | undefined {
     };
 }
 
+const continuesGroupMember = (facts: BindingFacts) =>
+  facts.source === 'user' &&
+  facts.parent_place === 'group' &&
+  facts.parent_agent_id !== null &&
+  facts.parent_conversation_id === facts.session_id;
+
 function derivedBinding(facts: BindingFacts): TurnBinding {
-  if (facts.session_kind === 'group') throw new Error(groupBindingError);
   if (facts.session_kind)
     return {
       agentId: facts.session_agent_id,
@@ -99,6 +104,8 @@ export async function bindTurn(
       )
     ).rows[0];
     if (!facts) throw new Error('The crew record could not be written: the turn does not exist.');
+    if (facts.session_kind === 'group' && !continuesGroupMember(facts))
+      throw new Error(groupBindingError);
     binding =
       parentBinding(facts) ??
       (facts.source === 'schedule'

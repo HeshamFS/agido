@@ -117,7 +117,10 @@ export function GroupEditor({
     const changes = groupChanges(editing, { name, members, lead: chosenLead });
     if (!Object.keys(changes).length) return onClose();
     return run(() =>
-      api(`/api/crew/groups/${editing.id}`, { method: 'PATCH', body: JSON.stringify(changes) }),
+      api(`/api/crew/groups/${editing.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ ...changes, revision: editing.revision }),
+      }),
     );
   }
 

@@ -4701,6 +4701,7 @@ async function agentChatCases(
 
   await t.test('groups are made of active agents and follow them through archive', async (g) => {
     const { groupBindingError } = await import('../src/server/crew/bindings.ts');
+    const { staleGroupError } = await import('../src/server/crew/groups.ts');
     const call = async (
       method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE',
       url: string,
@@ -4719,8 +4720,18 @@ async function agentChatCases(
       members: string[];
       leadAgentId: string;
       sessionId: string;
+      revision: number;
     };
     const threadId = (await thread.activeThread()).id;
+    const patchGroup = async (url: string, body: Record<string, unknown>) => {
+      const revision =
+        (
+          await pool.query('SELECT revision FROM crew_groups WHERE id::text=$1', [
+            url.split('/').pop(),
+          ])
+        ).rows[0]?.revision ?? 0;
+      return call('PATCH', url, { revision, ...body });
+    };
     const listed = async () => (await call('GET', '/api/crew')).json().groups as Group[];
     const stored = async (id: string) =>
       (
@@ -4904,16 +4915,16 @@ async function agentChatCases(
     await g.test(
       'editing a group keeps its rules and stops a removed member’s group work',
       async () => {
-        const renamed = await call('PATCH', `/api/crew/groups/${applications.id}`, {
+        const renamed = await patchGroup(`/api/crew/groups/${applications.id}`, {
           name: 'Job Applications',
         });
         assert.equal(renamed.statusCode, 200, renamed.body);
-        const grown = await call('PATCH', `/api/crew/groups/${applications.id}`, {
+        const grown = await patchGroup(`/api/crew/groups/${applications.id}`, {
           members: [hunter, scribe, editor],
         });
         assert.equal(grown.statusCode, 200, grown.body);
         assert.equal(grown.json().group.leadAgentId, hunter);
-        const handed = await call('PATCH', `/api/crew/groups/${applications.id}`, { lead: scribe });
+        const handed = await patchGroup(`/api/crew/groups/${applications.id}`, { lead: scribe });
         assert.equal(handed.statusCode, 200, handed.body);
         applications = handed.json().group;
         const scribeQueued = await seedGroupTurn(applications, scribe, 'queued');
@@ -4958,7 +4969,7 @@ async function agentChatCases(
           [404, { name: 'Taken' }, 'a malformed id', 'not-a-group'],
         ];
         for (const [status, body, label, id = applications.id] of refused) {
-          const reply = await call('PATCH', `/api/crew/groups/${id}`, body);
+          const reply = await patchGroup(`/api/crew/groups/${id}`, body);
           assert.equal(reply.statusCode, status, `${label}: ${reply.body}`);
         }
         assert.deepEqual(await stored(applications.id), before);
@@ -4968,12 +4979,28 @@ async function agentChatCases(
         );
         for (const turn of [scribeQueued, scribeWaiting, editorWaiting, hunterQueued])
           assert.notEqual((await statusOf(turn.id)).status, 'cancelled');
-        const shrunk = await call('PATCH', `/api/crew/groups/${applications.id}`, {
+        const unversioned = await call('PATCH', `/api/crew/groups/${applications.id}`, {
           members: [hunter, editor],
           lead: hunter,
         });
+        assert.equal(unversioned.statusCode, 400, unversioned.body);
+        assert.deepEqual(await stored(applications.id), before);
+        const seen = applications.revision;
+        const shrunk = await call('PATCH', `/api/crew/groups/${applications.id}`, {
+          members: [hunter, editor],
+          lead: hunter,
+          revision: seen,
+        });
         assert.equal(shrunk.statusCode, 200, shrunk.body);
         applications = shrunk.json().group;
+        assert.equal(applications.revision, seen + 1);
+        const stale = await call('PATCH', `/api/crew/groups/${applications.id}`, {
+          members: [hunter, editor, scribe, outsider],
+          revision: seen,
+        });
+        assert.equal(stale.statusCode, 409, stale.body);
+        assert.equal(stale.json().error, staleGroupError);
+        assert.deepEqual((await stored(applications.id)).members, [hunter, editor]);
         assert.deepEqual(applications.members, [hunter, editor]);
         assert.equal(applications.leadAgentId, hunter);
         assert.equal((await statusOf(scribeQueued.id)).status, 'cancelled');
@@ -4988,7 +5015,7 @@ async function agentChatCases(
     );
 
     await g.test('the lead of an active group is archived only after a new lead', async () => {
-      const grown = await call('PATCH', `/api/crew/groups/${applications.id}`, {
+      const grown = await patchGroup(`/api/crew/groups/${applications.id}`, {
         members: [hunter, editor, scribe],
       });
       assert.equal(grown.statusCode, 200, grown.body);
@@ -5045,7 +5072,7 @@ async function agentChatCases(
         null,
       );
       assert.deepEqual((await stored(applications.id)).members, [hunter, editor, scribe]);
-      const handed = await call('PATCH', `/api/crew/groups/${applications.id}`, { lead: editor });
+      const handed = await patchGroup(`/api/crew/groups/${applications.id}`, { lead: editor });
       assert.equal(handed.statusCode, 200, handed.body);
       const archived = await call('POST', `/api/crew/agents/${hunter}/archive`);
       assert.equal(archived.statusCode, 200, archived.body);
@@ -5149,7 +5176,7 @@ async function agentChatCases(
         members: [lead, racer],
       });
       assert.equal(again.statusCode, 409, again.body);
-      const added = await call('PATCH', `/api/crew/groups/${shared.id}`, {
+      const added = await patchGroup(`/api/crew/groups/${shared.id}`, {
         members: [lead, third, racer],
       });
       assert.equal(added.statusCode, 409, added.body);
@@ -5189,9 +5216,9 @@ async function agentChatCases(
       const before = await stored(room.id);
       const again = await call('POST', `/api/crew/groups/${room.id}/archive`);
       assert.equal(again.statusCode, 409, again.body);
-      const edited = await call('PATCH', `/api/crew/groups/${room.id}`, { name: 'Reopened' });
+      const edited = await patchGroup(`/api/crew/groups/${room.id}`, { name: 'Reopened' });
       assert.equal(edited.statusCode, 409, edited.body);
-      const withPrimary = await call('PATCH', `/api/crew/groups/${room.id}`, {
+      const withPrimary = await patchGroup(`/api/crew/groups/${room.id}`, {
         members: [one, primary],
         lead: one,
       });
@@ -5210,6 +5237,7 @@ async function agentChatCases(
         members: [a, b, c],
         leadAgentId: a,
         sessionId: randomUUID(),
+        revision: 0,
         createdAt: new Date().toISOString(),
       };
       assert.equal(draftLead([b, c], a, saved), '');
@@ -5230,17 +5258,24 @@ async function agentChatCases(
       const one = await create({ name: 'Binding One' });
       const two = await create({ name: 'Binding Two' });
       const room = await makeGroup('Binding Room', [one, two]);
-      await assert.rejects(
-        thread.enqueueTurn('Synthetic unaddressed group work', {
-          source: 'event',
-          sessionId: room.sessionId,
-        }),
-        (error: Error) => error.message === groupBindingError,
-      );
+      const parent = await seedGroupTurn(room, two, 'waiting');
+      const turnsBefore = (await pool.query('SELECT count(*)::int AS n FROM turns')).rows[0].n;
+      for (const [label, options] of [
+        ['an event', { source: 'event' }],
+        ['a schedule run', { source: 'schedule' }],
+        ['a resume of a member’s turn', { source: 'resume', parentTurnId: parent.id }],
+      ] as const)
+        await assert.rejects(
+          thread.enqueueTurn(`Synthetic unaddressed group ${label}`, {
+            ...options,
+            sessionId: room.sessionId,
+          }),
+          (error: Error) => error.message === groupBindingError,
+          label,
+        );
       assert.equal(
-        (await pool.query("SELECT 1 FROM turns WHERE prompt='Synthetic unaddressed group work'"))
-          .rowCount,
-        0,
+        (await pool.query('SELECT count(*)::int AS n FROM turns')).rows[0].n,
+        turnsBefore,
       );
       assert.equal((await call('POST', `/api/crew/groups/${room.id}/archive`)).statusCode, 200);
     });

@@ -20,6 +20,8 @@ export const archivedGroupError = (name: string) =>
   `The group '${name}' is archived, so nothing was changed.`;
 export const primaryMemberError =
   'The primary agent cannot join a group in M1: a group is made of your other agents.';
+export const staleGroupError =
+  'This group was changed somewhere else, so nothing was saved. Reload it and make your change again.';
 export const leadLeftError =
   'The new members leave out the lead. Choose a new lead from the new members in the same change.';
 export const groupHref = (groupId: string) => `/crew#group-${groupId}`;
@@ -30,12 +32,13 @@ interface GroupRow {
   session_id: string;
   members: string[];
   lead_agent_id: string;
+  revision: number;
   created_at: Date;
   archived_at: Date | null;
 }
 
 const groupColumns =
-  'id,name,session_id,members::text[] AS members,lead_agent_id,created_at,archived_at';
+  'id,name,session_id,members::text[] AS members,lead_agent_id,revision,created_at,archived_at';
 
 function view(row: GroupRow): CrewGroup {
   return {
@@ -44,6 +47,7 @@ function view(row: GroupRow): CrewGroup {
     members: row.members,
     leadAgentId: row.lead_agent_id,
     sessionId: row.session_id,
+    revision: row.revision,
     createdAt: row.created_at.toISOString(),
   };
 }
@@ -159,7 +163,7 @@ export async function leaveGroups(
     const closing = members.length < 2;
     if (closing) await cancelGroupTurns(client, ownerId, group.session_id, null, cancel);
     await client.query(
-      `UPDATE crew_groups SET members=$3::uuid[],archived_at=CASE WHEN $4 THEN now() END
+      `UPDATE crew_groups SET members=$3::uuid[],revision=revision+1,archived_at=CASE WHEN $4 THEN now() END
        WHERE owner_id=$1 AND id=$2`,
       [ownerId, group.id, members, closing],
     );
@@ -221,13 +225,14 @@ export function registerGroupRoutes(
           const admitted = input.members ?? (input.lead ? [input.lead] : []);
           if (admitted.length) await admitMembers(client, ownerId, admitted);
           const current = await lockGroup(client, ownerId, id);
+          if (current.revision !== input.revision) throw crewFailure(409, staleGroupError);
           const members = input.members ?? current.members;
           const lead = input.lead ?? current.lead_agent_id;
           if (!members.includes(lead))
             throw crewFailure(400, input.lead ? groupLeadError : leadLeftError);
           const updated = (
             await client.query<GroupRow>(
-              `UPDATE crew_groups SET name=$3,members=$4::uuid[],lead_agent_id=$5
+              `UPDATE crew_groups SET name=$3,members=$4::uuid[],lead_agent_id=$5,revision=revision+1
                WHERE owner_id=$1 AND id=$2 RETURNING ${groupColumns}`,
               [ownerId, id, input.name ?? current.name, members, lead],
             )

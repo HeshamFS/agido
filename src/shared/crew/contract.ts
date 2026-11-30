@@ -198,8 +198,12 @@ export const updateGroupSchema = z
       .uuid()
       .transform((id) => id.toLowerCase())
       .optional(),
+    revision: z.number().int().nonnegative(),
   })
-  .refine((group) => Object.keys(group).length > 0, { message: 'Send a name, members or a lead.' })
+  .refine(
+    (group) => group.name !== undefined || group.members !== undefined || group.lead !== undefined,
+    { message: 'Send a name, members or a lead.' },
+  )
   .refine(
     (group) =>
       group.lead === undefined || group.members === undefined || group.members.includes(group.lead),
@@ -214,6 +218,7 @@ export interface CrewGroup {
   members: string[];
   leadAgentId: string;
   sessionId: string;
+  revision: number;
   createdAt: string;
 }
 

@@ -96,6 +96,7 @@ export async function ensureCrewSchema(pool: Pool) {
       session_id uuid NOT NULL UNIQUE,
       members uuid[] NOT NULL,
       lead_agent_id uuid NOT NULL,
+      revision integer NOT NULL DEFAULT 0,
       seen_at timestamptz,
       created_at timestamptz NOT NULL DEFAULT now(),
       archived_at timestamptz,

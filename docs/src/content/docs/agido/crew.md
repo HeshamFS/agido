@@ -159,7 +159,7 @@ A group is a chat with you and 2 to 6 of your agents, such as "Applications" wit
 
 - **Make a group**: choose **New** on the groups line, give the group a name, tick its members and pick its lead. A name has 1 to 40 characters, and two active groups cannot share a name, ignoring capital letters. Members are your active agents other than the primary agent, each once.
 - **The lead** answers a group message that mentions no one. It is the first member you tick unless you pick another, and it is always a member.
-- **Change a group**: choose the group on the groups line to rename it, change its members or pick a new lead. To take the lead out of the group, pick a new lead from the remaining members in the same change. A member you take out stops its work in that group at once; its own chat is not touched.
+- **Change a group**: choose the group on the groups line to rename it, change its members or pick a new lead. To take the lead out of the group, pick a new lead from the remaining members in the same change. A member you take out stops its work in that group at once; its own chat is not touched. If the group was changed somewhere else since you opened its settings, for example in another tab, nothing is saved and you are asked to reload it first.
 - **Archive a group**: **Archive group** in the group's settings stops every reply of the group that is queued, running or waiting, expires its waiting approvals and removes the group from the Crew page. Its chat stays readable but takes no new messages. An archived group cannot be changed or restored.
 
 ## Archive and restore
