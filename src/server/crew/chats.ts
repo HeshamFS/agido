@@ -6,7 +6,8 @@ import { logFailure } from '../failure-log.ts';
 import { transaction } from '../transaction.ts';
 import { archivedError, crewFailure, missingAgentError, uuidPattern } from './admission.ts';
 import { admitAgent } from './admission.ts';
-import { boundToSql, visibleInSql, type TurnBinding } from './bindings.ts';
+import { boundToSql, turnAgentViewSql, visibleInSql, type TurnBinding } from './bindings.ts';
+import type { MessageAgent } from '../../shared/contracts.ts';
 
 type Query = Pick<PoolClient, 'query'>;
 
@@ -106,9 +107,9 @@ export async function cardInChat(client: Query, ownerId: string, chat: CrewChat,
 }
 
 export function createConversationLookup(pool: Pool, ownerId: string) {
-  const known = new Map<string, string[]>();
+  const known = new Map<string, { conversations: string[]; agent?: MessageAgent }>();
   async function conversations(turnIds: string[]) {
-    const found = new Map<string, string[]>();
+    const found = new Map<string, { conversations: string[]; agent?: MessageAgent }>();
     const missing: string[] = [];
     for (const id of new Set(turnIds)) {
       const cached = known.get(id);
@@ -121,8 +122,10 @@ export function createConversationLookup(pool: Pool, ownerId: string) {
         thread_id: string;
         conversation_id: string | null;
         origin_conversation_id: string | null;
+        agent: MessageAgent | null;
       }>(
-        `SELECT u.id,u.thread_id,ct.conversation_id,ct.origin_conversation_id FROM turns u
+        `SELECT u.id,u.thread_id,ct.conversation_id,ct.origin_conversation_id,
+           ${turnAgentViewSql('u.owner_id', 'u.id')} AS agent FROM turns u
          LEFT JOIN crew_turns ct ON ct.owner_id=u.owner_id AND ct.turn_id=u.id
          WHERE u.owner_id=$1 AND u.id=ANY($2::uuid[])`,
         [ownerId, missing],
@@ -138,8 +141,9 @@ export function createConversationLookup(pool: Pool, ownerId: string) {
             : null,
           row.thread_id,
         );
-        known.set(row.id, conversations);
-        found.set(row.id, conversations);
+        const entry = { conversations, ...(row.agent ? { agent: row.agent } : {}) };
+        known.set(row.id, entry);
+        found.set(row.id, entry);
       }
     }
     return found;
@@ -147,11 +151,14 @@ export function createConversationLookup(pool: Pool, ownerId: string) {
   const lookup = (turnIds: string[]) =>
     conversations(turnIds).catch((error: unknown) => {
       logFailure('crew_event_annotation', error);
-      return new Map<string, string[]>();
+      return new Map<string, { conversations: string[]; agent?: MessageAgent }>();
     });
   async function activity<T extends { turnId: string }>(items: T[]) {
     const found = await lookup(items.map((item) => item.turnId));
-    return items.map((item) => ({ ...item, conversations: found.get(item.turnId) ?? [] }));
+    return items.map((item) => ({
+      ...item,
+      conversations: found.get(item.turnId)?.conversations ?? [],
+    }));
   }
   return {
     activity,
@@ -161,7 +168,12 @@ export function createConversationLookup(pool: Pool, ownerId: string) {
         activity,
         async delta<T extends { turnId: string }>(event: T) {
           const found = (await lookup([event.turnId])).get(event.turnId);
-          if (found) return { ...event, conversations: found };
+          if (found)
+            return {
+              ...event,
+              conversations: found.conversations,
+              ...(found.agent ? { agent: found.agent } : {}),
+            };
           if (signalled.has(event.turnId)) return undefined;
           if (signalled.size > 1000) signalled.clear();
           signalled.add(event.turnId);

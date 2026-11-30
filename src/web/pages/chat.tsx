@@ -21,6 +21,7 @@ import type {
   Artifact,
   Connection,
   Message,
+  MessageAgent,
   MessageHistoryPage,
   SubmitMessageResponse,
   Task,
@@ -336,6 +337,7 @@ export function Chat({
   ownerId,
   state,
   streams,
+  streamAgents,
   connected = true,
   refresh,
   initialFocusMessageId,
@@ -363,6 +365,7 @@ export function Chat({
   ownerId: string;
   state: AppState;
   streams: Record<string, string>;
+  streamAgents?: Record<string, MessageAgent>;
   connected?: boolean;
   refresh(): Promise<void>;
   initialFocusMessageId?: string;
@@ -990,6 +993,9 @@ export function Chat({
         turnId: null,
         attachments: [],
         createdAt: streamTimes.current.get(id)!,
+        ...(streamAgents?.[id] && streamAgents[id].id !== agent?.id
+          ? { agent: streamAgents[id], projected: true as const }
+          : {}),
       };
     }),
   ];

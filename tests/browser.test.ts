@@ -9031,7 +9031,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
         return createElement('section', { 'data-chat': name },
           app.state ? createElement(Chat, {
             ownerId, agent, conversationId: agent ? app.conversationId : undefined,
-            state: app.state, streams: app.streams, connected: app.connected, refresh: app.refresh,
+            state: app.state, streams: app.streams, streamAgents: app.streamAgents, connected: app.connected, refresh: app.refresh,
           }) : createElement('p', null, 'Loading'));
       }
       const root = createRoot(document.getElementById('root'));
@@ -9066,10 +9066,15 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
         assert.ok(article('job', 'card').querySelectorAll('.choice-card-row').length > 0,
           'the agent’s own chat keeps the approval buttons');
         await broadcast({ type: 'delta', threadId, turnId: 'stream-turn', streamId: 'stream-1',
-          text: 'Synthetic streamed words', conversations: [jobChat, threadId] });
+          text: 'Synthetic streamed words', conversations: [jobChat, threadId], agent: job });
         assert.ok(shows('main', 'Synthetic streamed words'));
         assert.ok(shows('job', 'Synthetic streamed words'));
         assert.equal(shows('writer', 'Synthetic streamed words'), false);
+        const live = [...chat('main').querySelectorAll('.message-agent')].at(-1);
+        assert.ok(live.textContent.includes('Job Hunter'), 'the live text carries the agent’s name');
+        assert.ok(live.querySelector('.crew-avatar[data-accent="teal"]'));
+        assert.ok(live.closest('.message').textContent.includes('Synthetic streamed words'));
+        assert.equal(chat('job').querySelector('.message-agent'), null);
       } finally {
         await act(async () => root.unmount());
         dom.window.close();

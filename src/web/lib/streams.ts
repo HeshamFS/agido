@@ -1,6 +1,9 @@
+// Modified by Hesham Salama: see MODIFICATIONS.md
+import type { MessageAgent } from '../../shared/contracts';
+
 interface StreamState {
   threadId: string;
-  active: Record<string, { turnId: string; text: string }>;
+  active: Record<string, { turnId: string; text: string; agent?: MessageAgent }>;
   completed: string[];
 }
 
@@ -12,6 +15,7 @@ export type StreamAction =
       streamId?: string;
       done?: boolean;
       threadId?: string;
+      agent?: MessageAgent;
     }
   | {
       type: 'persisted';
@@ -63,7 +67,11 @@ export function streamReducer(state: StreamState, action: StreamAction): StreamS
     ...state,
     active: {
       ...state.active,
-      [id]: { turnId: action.turnId, text: (current?.text ?? '') + action.text },
+      [id]: {
+        turnId: action.turnId,
+        text: (current?.text ?? '') + action.text,
+        ...((action.agent ?? current?.agent) ? { agent: (action.agent ?? current?.agent)! } : {}),
+      },
     },
   };
 }

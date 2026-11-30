@@ -7014,6 +7014,19 @@ async function delegationCases(
           undefined,
           'Writer’s chat never shows the delegated result',
         );
+        const { createConversationLookup } = await import('../src/server/crew/chats.ts');
+        const annotate = createConversationLookup(pool, ownerId).stream();
+        const live = (await annotate.delta({ type: 'delta', turnId: done.child.id })) as {
+          conversations?: string[];
+          agent?: { id: string; name: string };
+        };
+        assert.equal(live.agent?.id, jobHunter);
+        assert.equal(live.agent?.name, 'Job Hunter');
+        assert.equal(live.conversations?.length, 2);
+        const mainLive = (await annotate.delta({ type: 'delta', turnId: done.chatTurn })) as {
+          agent?: unknown;
+        };
+        assert.equal(mainLive.agent, undefined);
         await settle(done.child.session_id);
       },
     );
