@@ -26,13 +26,14 @@ interface Acting {
   thread_id: string;
   main: boolean;
   proactive: boolean;
+  origin_conversation_id: string | null;
 }
 
 async function actingTurn(client: Query, ownerId: string, turnId: string) {
   return (
     await client.query<Acting>(
       `SELECT ct.turn_id IS NOT NULL AS bound,EXISTS (SELECT 1 FROM crew_activation a WHERE a.owner_id=u.owner_id) AS activated,
-         ct.agent_id,ct.place,ct.conversation_id,ca.name,ca.is_primary,ca.archived_at IS NOT NULL AS archived,
+         ct.agent_id,ct.place,ct.conversation_id,ct.origin_conversation_id,ca.name,ca.is_primary,ca.archived_at IS NOT NULL AS archived,
          (u.session_id=u.thread_id OR EXISTS (SELECT 1 FROM crew_sessions cs
            WHERE cs.owner_id=u.owner_id AND cs.session_id=u.session_id AND cs.kind='chat')) AS chat,
          u.thread_id,u.session_id=u.thread_id AS main,u.proactive
@@ -159,7 +160,14 @@ export async function crewTaskStart(
     "INSERT INTO crew_sessions(session_id,owner_id,agent_id,kind) VALUES($1,$2,$3,'task')",
     [taskId, ownerId, acting.agent_id],
   );
-  return { agentId: acting.agent_id, place: 'task', conversationId: acting.conversation_id };
+  return {
+    agentId: acting.agent_id,
+    place: 'task',
+    conversationId: acting.conversation_id,
+    ...(acting.place === 'task' && acting.origin_conversation_id
+      ? { originConversationId: acting.origin_conversation_id }
+      : {}),
+  };
 }
 
 export async function crewTaskDelivery(
