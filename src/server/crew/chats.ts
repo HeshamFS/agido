@@ -351,7 +351,8 @@ export async function paymentChatRefusal(
   if (agentId !== undefined && !uuidPattern.test(agentId)) return paymentChatError(null);
   const row = (
     await client.query<{ shown: boolean; name: string | null }>(
-      `SELECT COALESCE(ct.conversation_id,u.thread_id) IS NOT DISTINCT FROM
+      `SELECT (ct.turn_id IS NOT NULL OR NOT EXISTS (SELECT 1 FROM crew_activation ca2 WHERE ca2.owner_id=u.owner_id))
+         AND COALESCE(ct.conversation_id,u.thread_id) IS NOT DISTINCT FROM
            CASE WHEN $3::uuid IS NULL THEN u.thread_id
              ELSE (SELECT CASE WHEN a.is_primary THEN u.thread_id ELSE a.session_id END FROM crew_agents a
                WHERE a.owner_id=u.owner_id AND a.id=$3::uuid AND a.archived_at IS NULL) END AS shown,

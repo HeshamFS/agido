@@ -9,6 +9,7 @@ export const primaryDelegationError =
   'The primary runs this itself; start the task without an agent.';
 export const delegationPlaceError =
   'Only the primary agent in the main chat can start work for another agent. Nothing was started.';
+export const keyedTaskError = 'A task with this key belongs to another agent. Nothing was started.';
 export const unknownDelegateError = (name: string) =>
   `No active agent is called ${name}. Nothing was started.`;
 
@@ -58,7 +59,7 @@ export async function crewTaskRules(
   client: Query,
   ownerId: string,
   turnId: string,
-  request: { action: string; id?: string; ids?: string[]; agent?: string },
+  request: { action: string; id?: string; ids?: string[]; agent?: string; key?: string },
 ) {
   const acting = await actingTurn(client, ownerId, turnId);
   if (!acting || (acting.activated && !acting.bound)) throw crewFailure(409, unboundTurnError);
@@ -92,6 +93,26 @@ export async function crewTaskRules(
     if (!target) throw crewFailure(404, unknownDelegateError(request.agent));
     if (target.is_primary) throw crewFailure(400, primaryDelegationError);
     delegate = target.id;
+  }
+  if (request.action === 'start' && request.key !== undefined) {
+    const keyed = (
+      await client.query<{ agent_id: string | null; origin: string | null }>(
+        `SELECT CASE WHEN ca.is_primary THEN NULL ELSE ct.agent_id END AS agent_id,
+           ct.origin_conversation_id AS origin
+         FROM tasks t
+         LEFT JOIN crew_turns ct ON ct.owner_id=t.owner_id AND ct.turn_id=t.turn_id
+         LEFT JOIN crew_agents ca ON ca.owner_id=ct.owner_id AND ca.id=ct.agent_id
+         WHERE t.owner_id=$1 AND t.activity_key=$2`,
+        [ownerId, `${acting.thread_id}:${request.key}`],
+      )
+    ).rows[0];
+    const owner = delegate ?? agentId;
+    if (
+      keyed &&
+      ((keyed.agent_id ?? null) !== owner ||
+        (delegate !== undefined && keyed.origin !== acting.thread_id))
+    )
+      throw crewFailure(409, keyedTaskError);
   }
   return {
     chat,
