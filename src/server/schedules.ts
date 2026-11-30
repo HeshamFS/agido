@@ -6,7 +6,7 @@ import {
   sameAdmission,
   scheduleAdmission,
   scheduleRunStarting,
-  scheduleWatchBlocked,
+  scheduleWatchAllowed,
   scheduleWatchState,
 } from './crew/schedules.ts';
 import { scheduleRunModel } from './crew/runtime.ts';
@@ -629,12 +629,15 @@ export function createSchedules(dependencies: ScheduleDependencies) {
         );
         return true;
       }
-      const current = sameAdmission(watching, admitted);
-      if (current && watch.blocked) {
-        await scheduleWatchBlocked(client, ownerId, row.id, watch.blocked);
+      if (
+        row.kind === 'recurring' &&
+        !(await scheduleWatchAllowed(client, ownerId, row.id, admitted, row.watch, watch.failed))
+      )
         return true;
-      }
-      const unchanged = current && watch.marker ? `${row.revision}:${watch.marker}` : null;
+      const unchanged =
+        sameAdmission(watching, admitted) && watch.marker
+          ? `${row.revision}:${watch.marker}`
+          : null;
       if (unchanged) {
         if (
           row.watchMarker === unchanged &&

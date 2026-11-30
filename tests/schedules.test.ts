@@ -4513,11 +4513,13 @@ async function crewScheduleCases(
     const first = args[0] as string | { text?: string } | undefined;
     const text = typeof first === 'string' ? first : first?.text;
     const hit =
-      typeof text === 'string' ? intercepts.find((entry) => text.includes(entry.match)) : undefined;
+      typeof text === 'string'
+        ? intercepts.findLast((entry) => text.includes(entry.match))
+        : undefined;
     if (hit) {
       hit.count++;
       if (hit.replace) {
-        args = [hit.replace, []];
+        args = [hit.replace, [], ...args.slice(1).filter((arg) => typeof arg === 'function')];
         hit.replace = undefined;
       }
     }
@@ -4537,7 +4539,7 @@ async function crewScheduleCases(
     return entry;
   };
   const assignmentLookup = intercept(
-    'SELECT agent_id,updated_at FROM crew_schedules WHERE owner_id=$1 AND schedule_id=$2',
+    'LEFT JOIN crew_schedules cs ON cs.owner_id=$1 AND cs.schedule_id=$2',
   );
 
   await t.test('a fire and the agent’s Start fresh interleave without a deadlock', async () => {
@@ -4881,6 +4883,36 @@ async function crewScheduleCases(
     const steady = (await fire(observed.id))!;
     await settled(steady);
     assert.ok(recorded.get(steady)!.text.includes('Synthetic edited value'));
+    const primaryObserved = await schedule('Synthetic primary observation');
+    let primaryValue = 'Synthetic primary one';
+    behaviours.set('Synthetic primary observation', async (entry) => {
+      recorded.set(
+        entry.turnId,
+        await tool(entry, 'nod', {
+          action: 'schedule_record_observation',
+          args: {
+            status: 'verified',
+            sourceUrl: 'https://example.com/jobs',
+            value: primaryValue,
+            summary: 'Synthetic summary.',
+          },
+        }),
+      );
+    });
+    const p1 = (await fire(primaryObserved.id))!;
+    await settled(p1);
+    primaryValue = 'Synthetic primary two';
+    const p2 = (await fire(primaryObserved.id))!;
+    await settled(p2);
+    assert.ok(recorded.get(p2)!.text.includes('Synthetic primary one'));
+    await assigned(primaryObserved.id, jobHunter);
+    await assigned(primaryObserved.id, null);
+    primaryValue = 'Synthetic primary three';
+    const p3 = (await fire(primaryObserved.id))!;
+    await settled(p3);
+    assert.equal(await saved(p3), 'Synthetic primary three');
+    assert.ok(!recorded.get(p3)!.text.includes('Synthetic primary two'));
+    await request('DELETE', `/api/schedules/${primaryObserved.id}`);
     behaviours.set('Synthetic hunter chat observation', async (entry) => {
       recorded.set(entry.turnId, await tool(entry, 'nod', { action: 'schedule_list', args: {} }));
     });
@@ -4977,6 +5009,160 @@ async function crewScheduleCases(
     await settled(second);
     await request('DELETE', `/api/schedules/${waiting.id}`);
   });
+
+  await t.test('the fire re-checks the watch scope under the agent lock', async () => {
+    let marker = 'synthetic-gap-marker';
+    let polls = 0;
+    let duringPoll: (() => Promise<void>) | undefined;
+    const polling = t.mock.method(application.integrations, 'watchState', async () => {
+      polls++;
+      const step = duringPoll;
+      duringPoll = undefined;
+      await step?.();
+      return marker;
+    });
+    const narrowScope = { apps: [], tools: ['web', 'memory'], skills: [], mcp: [] };
+    const scoped = async (agentId: string, value: unknown) => {
+      const changed = await request('PATCH', `/api/crew/agents/${agentId}`, { scope: value });
+      assert.equal(changed.statusCode, 200, changed.body);
+    };
+    const inGap = async (step: () => Promise<void>, firing: () => Promise<string | undefined>) => {
+      let release!: () => void;
+      const hold = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let entered!: () => void;
+      const inside = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      intercept('FROM schedules WHERE id=$1 AND owner_id=$2 FOR UPDATE', {
+        hold,
+        entered: () => entered(),
+      });
+      const result = firing();
+      const held = await Promise.race([
+        inside.then(() => true),
+        result.then(
+          () => false,
+          () => false,
+        ),
+      ]);
+      if (!held) {
+        release();
+        await result;
+        throw new Error('The fire finished before its transaction was held.');
+      }
+      try {
+        await step();
+      } finally {
+        release();
+      }
+      return result;
+    };
+    const blockedOf = async (agentId: string, scheduleId: string) =>
+      ((await view()).schedules[agentId].assigned as Array<{ id: string; blocked?: string }>).find(
+        (item) => item.id === scheduleId,
+      )?.blocked;
+    try {
+      const narrow = await create({
+        name: 'Synthetic Gap Watcher',
+        role: 'Synthetic',
+        scope: narrowScope,
+      });
+      const watched = await schedule('Synthetic gap watch');
+      await pool.query('UPDATE schedules SET watch=$2::jsonb WHERE id=$1', [
+        watched.id,
+        JSON.stringify([gmail]),
+      ]);
+      await assigned(watched.id, jobHunter);
+      behaviours.set('Synthetic gap watch', async () => 'Synthetic gap report.');
+
+      assert.equal(
+        await inGap(
+          () => scoped(jobHunter, narrowScope),
+          () => fire(watched.id),
+        ),
+        undefined,
+        'a scope narrowed after the poll blocks the run',
+      );
+      assert.equal(polls, 1);
+      assert.equal(await blockedOf(jobHunter, watched.id), 'watch_out_of_scope');
+      await scoped(jobHunter, scope);
+
+      await assigned(watched.id, narrow);
+      const widened = await inGap(
+        () => scoped(narrow, scope),
+        () => fire(watched.id),
+      );
+      assert.ok(widened, 'a scope widened after the poll check runs');
+      await settled(widened!);
+      assert.equal(await blockedOf(narrow, watched.id), undefined);
+      await scoped(narrow, narrowScope);
+
+      await assigned(watched.id, jobHunter);
+      duringPoll = () => assigned(watched.id, narrow);
+      assert.equal(await fire(watched.id), undefined, 'a move to an out-of-scope agent blocks');
+      assert.equal(await blockedOf(narrow, watched.id), 'watch_out_of_scope');
+
+      await assigned(watched.id, jobHunter);
+      marker = 'synthetic-steady-marker';
+      const steady = (await fire(watched.id))!;
+      assert.ok(steady);
+      await settled(steady);
+      await pool.query(
+        "UPDATE crew_schedules SET blocked_reason='watch_out_of_scope' WHERE schedule_id=$1",
+        [watched.id],
+      );
+      assert.equal(await fire(watched.id), undefined, 'an unchanged watch skips');
+      assert.equal(await blockedOf(jobHunter, watched.id), undefined);
+
+      const before = await jobOf(watched.id);
+      const pollsBefore = polls;
+      intercept('SELECT scope,archived_at FROM crew_agents WHERE owner_id=$1 AND id=$2', {
+        replace: 'SELECT 1/0',
+      });
+      assert.equal(await fire(watched.id), undefined);
+      assert.equal(polls, pollsBefore);
+      const after = await jobOf(watched.id);
+      assert.ok(after.job_id && after.job_id !== before.job_id);
+      assert.equal(await blockedOf(jobHunter, watched.id), 'lookup_failed');
+      await request('DELETE', `/api/schedules/${watched.id}`);
+    } finally {
+      polling.mock.restore();
+    }
+  });
+
+  await t.test(
+    'a schedule turn without a source id is the primary’s; a foreign id is refused',
+    async () => {
+      const unnamed = await thread.enqueueTurn('Synthetic unnamed schedule turn', {
+        source: 'schedule',
+        background: true,
+      });
+      const binding = await bindingOf(unnamed);
+      assert.deepEqual(
+        { agent: binding?.agent_id, place: binding?.place },
+        { agent: null, place: 'schedule' },
+      );
+      await settled(unnamed);
+      await assert.rejects(
+        thread.enqueueTurn('Synthetic unparseable schedule turn', {
+          source: 'schedule',
+          sourceId: 'synthetic-not-a-schedule',
+          background: true,
+        }),
+        (error: { statusCode?: number }) => error.statusCode === 404,
+      );
+      assert.equal(
+        (
+          await pool.query('SELECT count(*)::int AS n FROM turns WHERE prompt=$1', [
+            'Synthetic unparseable schedule turn',
+          ])
+        ).rows[0].n,
+        0,
+      );
+    },
+  );
 
   await t.test('Needs your input opens the chat of the agent whose run asked', async () => {
     const asking = await schedule('Synthetic focus question run');
