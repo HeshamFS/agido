@@ -1533,6 +1533,7 @@ export function createAgentRuntime(dependencies: {
         newRequest: !context.resumed,
         requestStarted,
         memory: carriesMemory(context),
+        ...(memoryAdmission.allowed ? {} : { withoutMemory: true }),
         ...(context.scheduleCache ? { scheduleCache: context.scheduleCache } : {}),
         ...(sessionId === threadId && !context.proactivity && dependencies.keepWarm
           ? { keepWarm: () => dependencies.keepWarm!(threadId) }

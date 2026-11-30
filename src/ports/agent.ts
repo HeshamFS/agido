@@ -387,6 +387,7 @@ export interface AgentSessionOptions extends ExecutionScope {
   keepWarm?(): Promise<boolean>;
   requestStarted?(): boolean;
   memory?: boolean;
+  withoutMemory?: boolean;
   systemPrompt: string;
   ownerContext?: string;
   compactInstructions?: { systemPrompt: string; ownerContext?: string };

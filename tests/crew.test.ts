@@ -629,6 +629,77 @@ test('a session that carried memory writes nothing to the workspace', async (t) 
   );
 });
 
+test('a turn without Memory never resumes a shared session that carried memory', async (t) => {
+  const { createPiAgent } = await import('../src/providers/pi/index.ts');
+  const { createAgentSession } = await import('@earendil-works/pi-coding-agent');
+  const { createAssistantMessageEventStream } = await import('@earendil-works/pi-ai');
+  const { fauxAssistantMessage } = await import('@earendil-works/pi-ai/providers/faux');
+  const directory = await mkdtemp(join(tmpdir(), 'crew-shared-session-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const requests: string[] = [];
+  const runtime = createAgentRuntime({
+    agent: createPiAgent({
+      provider: 'openai',
+      apiKey: 'fixture-key',
+      sessionRoot: join(directory, 'sessions'),
+      configRoot: join(directory, 'config'),
+      createSession: async (options) => {
+        const result = await createAgentSession(options);
+        result.session.agent.streamFunction = (_model, context) => {
+          requests.push(JSON.stringify(context.messages));
+          const message = fauxAssistantMessage('Synthetic answer.', { stopReason: 'stop' });
+          const stream = createAssistantMessageEventStream();
+          stream.push({ type: 'start', partial: message });
+          stream.push({ type: 'done', reason: 'stop', message });
+          return stream;
+        };
+        return result;
+      },
+    }),
+    computer: fakeComputer(),
+    workspace: fakeWorkspace(),
+  });
+  t.after(() => runtime.dispose());
+  const threadId = 'test-' + randomUUID();
+  const sessionId = 'test-' + randomUUID();
+  const recalled = 'Synthetic recalled group marker';
+  const turn = async (prompt: string, allowed: boolean) => {
+    const result = await runtime.runTurn({
+      threadId,
+      sessionId,
+      turnId: randomUUID(),
+      prompt,
+      history: [],
+      workspacePath: directory,
+      signal: new AbortController().signal,
+      attachments: [],
+      emit: async () => {},
+      reply: async () => {},
+      delta: () => {},
+      publish: async () => {
+        throw new Error('Not used');
+      },
+      requestCredential: async () => ({ handoff: true }),
+      integration: async () => ({}),
+      manage: async () => ({}),
+      ...(allowed ? { relatedConversation: [{ role: 'user', text: recalled }] } : {}),
+      admitMemory: async () =>
+        allowed
+          ? { allowed: true, release() {} }
+          : { allowed: false, contextRestart: 'memory-off:synthetic-member', release() {} },
+    });
+    assert.equal(result.status, 'succeeded');
+    return requests.at(-1)!;
+  };
+  await turn('Synthetic first member turn', false);
+  assert.ok((await turn('Synthetic second member turn', false)).includes('first member turn'));
+  assert.ok((await turn('Synthetic remembering member turn', true)).includes(recalled));
+  const after = await turn('Synthetic member turn after memory', false);
+  assert.ok(!after.includes(recalled), after);
+  assert.ok(!after.includes('remembering member turn'), after);
+  assert.ok((await turn('Synthetic member turn later', false)).includes('turn after memory'));
+});
+
 test('only an admission that holds a changeable scope has a send deadline', async (t) => {
   const outcome = async (held: boolean) => {
     const directory = await mkdtemp(join(tmpdir(), 'crew-deadline-'));

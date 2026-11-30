@@ -41,7 +41,6 @@ import { createTurnFallback, modelKey } from './fallback.ts';
 import { modelContext } from './context.ts';
 import {
   createContextOutput,
-  memoryBearing,
   memoryTools,
   ownerCarriesMemory,
   toolOutputReference,
@@ -52,10 +51,12 @@ import type { ModelTraces } from '../../ports/traces.ts';
 import type { ModelAccess } from '../../ports/models.ts';
 import type { Agent, AgentEvent, AgentToolResult } from '../../ports/agent.ts';
 import {
+  carriedMemory,
   closeInterruptedCalls,
   completeAssistantMessage,
   dropFailedInput,
   keptImages,
+  memoryType,
   openLocalSession,
   removedImage,
   recoveryContext,
@@ -332,7 +333,6 @@ function stableRequestCache(
 }
 
 const ownerContextType = 'nod-owner-context';
-const memoryType = 'nod-memory';
 const requestNotStarted =
   'The model request waited too long to start while this agent’s scope could change, so it was not sent.';
 
@@ -670,7 +670,7 @@ export function createPiAgent(options: {
       const early = new Map<string, Promise<AgentToolResult>>();
       const manager = ephemeral
         ? SessionManager.inMemory(directory)
-        : openLocalSession(directory, input.contextRestart);
+        : openLocalSession(directory, input.contextRestart, input.withoutMemory);
       dropFailedInput(manager);
       closeInterruptedCalls(manager);
       const prior = manager.buildSessionContext().messages;
@@ -679,16 +679,7 @@ export function createPiAgent(options: {
         carried = true;
         manager.appendCustomEntry(memoryType, true);
       };
-      carried = manager
-        .getEntries()
-        .some((entry) =>
-          entry.type === 'custom'
-            ? entry.customType === memoryType
-            : entry.type === 'message'
-              ? memoryBearing(entry.message)
-              : entry.type === 'custom_message' &&
-                memoryBearing({ role: 'custom', content: entry.content }),
-        );
+      carried = carriedMemory(manager);
       if (input.memory || ownerCarriesMemory(input.ownerContext ?? '')) carry();
       const last = prior.findLast((message) => message.role === 'assistant');
       const cachedAt = Math.max(
