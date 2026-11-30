@@ -2748,7 +2748,7 @@ async function attentionCases(
         id,
         ownerId,
         threadId,
-        input.session ?? threadId,
+        input.session ?? who?.session ?? threadId,
         input.status,
         input.waiting ?? null,
         input.started ?? null,
@@ -2900,6 +2900,65 @@ async function attentionCases(
     });
     assert.equal((await view()).status[superseded.id].attention, 'working');
   });
+
+  await t.test(
+    'an answered question with a queued continuation works, it does not need you',
+    async () => {
+      const answered = await agent('Answered');
+      const session = randomUUID();
+      await turn(answered, {
+        status: 'waiting',
+        waiting: 'question',
+        session,
+        started: new Date(Date.now() - 60_000),
+      });
+      assert.equal((await view()).status[answered.id].attention, 'needs_you');
+      await turn(answered, { status: 'queued', session });
+      assert.equal((await view()).status[answered.id].attention, 'working');
+    },
+  );
+
+  await t.test(
+    'seen needs an eligible assistant reply from now or earlier as its anchor',
+    async () => {
+      const seen = (who: Seat, messageId: string) =>
+        call('POST', '/api/crew/seen', {
+          targetId: who.id,
+          conversationId: who.session,
+          messageId,
+        });
+      const seenAt = async (id: string) =>
+        (await pool.query('SELECT seen_at FROM crew_agents WHERE id=$1', [id])).rows[0].seen_at;
+      const anchors = await agent('Anchors');
+      const bound = await turn(anchors, { status: 'succeeded' });
+      const userMessage = randomUUID();
+      await pool.query(
+        `INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id,created_at)
+       VALUES($1,$2,'user','Synthetic question',$3,$4,now()-interval '5 seconds')`,
+        [userMessage, ownerId, threadId, bound],
+      );
+      const future = await reply(bound, new Date(Date.now() + 3_600_000));
+      assert.equal((await seen(anchors, userMessage)).statusCode, 404);
+      assert.equal((await seen(anchors, future)).statusCode, 404);
+      assert.equal(await seenAt(anchors.id), null);
+      await pool.query('DELETE FROM messages WHERE id=$1', [future]);
+      const base = new Date(Math.floor(Date.now() / 1000) * 1000 - 5000);
+      const first = await reply(bound, new Date(base.getTime() + 1));
+      await pool.query(
+        `UPDATE messages SET created_at=$2::timestamptz+interval '100 microseconds' WHERE id=$1`,
+        [first, base.toISOString()],
+      );
+      const second = randomUUID();
+      await pool.query(
+        `INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id,created_at)
+       VALUES($1,$2,'assistant','Synthetic reply',$3,$4,$5::timestamptz+interval '900 microseconds')`,
+        [second, ownerId, threadId, bound, base.toISOString()],
+      );
+      assert.equal((await view()).status[anchors.id].unread, 2);
+      assert.equal((await seen(anchors, first)).statusCode, 200);
+      assert.equal((await view()).status[anchors.id].unread, 0);
+    },
+  );
 
   await t.test(
     'after Start fresh the old conversation no longer counts, its tasks still do',

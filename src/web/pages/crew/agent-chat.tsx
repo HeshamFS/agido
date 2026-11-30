@@ -169,29 +169,54 @@ function AgentConversation({
   useEffect(() => onRefresh(refresh), [refresh]);
   const latest = state?.messages.findLast((message) => message.role === 'assistant')?.id;
   const acknowledged = useRef(new Map<string, string>());
-  const sending = useRef(false);
-  const [acknowledgments, setAcknowledgments] = useState(0);
+  const flight = useRef({ sending: false, queued: false, failures: 0, mounted: true });
+  const current = useRef({ agentId: agent.id, conversationId, latest, readOnly, ready: false });
+  current.current = { agentId: agent.id, conversationId, latest, readOnly, ready: Boolean(state) };
+  const seen = useRef(onSeen);
+  seen.current = onSeen;
+  const acknowledge = useRef(() => {});
+  acknowledge.current = () => {
+    const f = flight.current;
+    const now = current.current;
+    if (now.readOnly || !now.ready || !now.conversationId || !now.latest) return;
+    if (document.visibilityState !== 'visible') return;
+    if (acknowledged.current.get(now.conversationId) === now.latest) return;
+    if (f.sending) {
+      f.queued = true;
+      return;
+    }
+    f.sending = true;
+    const { agentId, conversationId: chat, latest: messageId } = now;
+    post('/api/crew/seen', { targetId: agentId, conversationId: chat, messageId })
+      .then(() => {
+        acknowledged.current.set(chat, messageId);
+        f.failures = 0;
+        seen.current();
+        f.queued = true;
+      })
+      .catch(() => {
+        f.failures++;
+      })
+      .finally(() => {
+        f.sending = false;
+        const again = f.queued && f.failures < 3 && f.mounted;
+        f.queued = false;
+        if (again) acknowledge.current();
+      });
+  };
   useEffect(() => {
-    if (readOnly || !state || !conversationId || !latest) return;
-    const mark = () => {
-      if (document.visibilityState !== 'visible') return;
-      if (sending.current || acknowledged.current.get(conversationId) === latest) return;
-      sending.current = true;
-      void post('/api/crew/seen', { targetId: agent.id, conversationId, messageId: latest })
-        .then(() => {
-          acknowledged.current.set(conversationId, latest);
-          onSeen();
-          setAcknowledgments((count) => count + 1);
-        })
-        .catch(() => {})
-        .finally(() => {
-          sending.current = false;
-        });
+    flight.current.mounted = true;
+    return () => {
+      flight.current.mounted = false;
     };
-    mark();
-    document.addEventListener('visibilitychange', mark);
-    return () => document.removeEventListener('visibilitychange', mark);
-  }, [agent.id, conversationId, latest, readOnly, state, acknowledgments]);
+  }, []);
+  useEffect(() => {
+    flight.current.failures = 0;
+    acknowledge.current();
+    const visible = () => acknowledge.current();
+    document.addEventListener('visibilitychange', visible);
+    return () => document.removeEventListener('visibilitychange', visible);
+  }, [agent.id, conversationId, latest, readOnly, state]);
   return (
     <div className="chat-route agent-chat-route">
       <div className="agent-chat-tools" ref={setActions} />
