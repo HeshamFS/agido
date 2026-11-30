@@ -10633,12 +10633,39 @@ async function noteCases(
         (row) => !['queued', 'running'].includes(row.status),
         turnId,
       );
+    const heldTurns = new Set<string>();
     const holdIn = async (name: string, marker: string) => {
       behaviours.set(marker, held);
       const sent = await said(`@${name} ${marker}`);
+      heldTurns.add(sent.turnId);
       await running(sent.turnId);
       return sent;
     };
+    const groupTest = (name: string, run: () => Promise<void>) =>
+      t.test(name, async () => {
+        try {
+          await run();
+        } finally {
+          for (const id of heldTurns) gate(id).release();
+          heldTurns.clear();
+          await pool.query(
+            `UPDATE turns SET status='cancelled',finished_at=now()
+             WHERE owner_id=$1 AND session_id=$2 AND status IN ('queued','waiting')`,
+            [ownerId, room],
+          );
+          await until(
+            async () =>
+              (
+                await pool.query(
+                  `SELECT count(*)::int AS n FROM turns WHERE owner_id=$1 AND session_id=$2 AND status='running'`,
+                  [ownerId, room],
+                )
+              ).rows[0].n as number,
+            (count) => count === 0,
+            'the group to settle',
+          );
+        }
+      });
     const releaseHeld = async (turnId: string) => {
       gate(turnId).release();
       return finished(turnId);
@@ -10670,7 +10697,7 @@ async function noteCases(
     let tighten!: { turnId: string; messageId: string };
     let proofTurn!: string;
 
-    await t.test('a group message is answered by the member it mentions, in order', async () => {
+    await groupTest('a group message is answered by the member it mentions, in order', async () => {
       const hold = await holdIn('Proofreader', 'Grp order hold');
       proofTurn = hold.turnId;
       tighten = await said('@Writer tighten the second paragraph');
@@ -10718,7 +10745,7 @@ async function noteCases(
       }
     });
 
-    await t.test(
+    await groupTest(
       'words to one member never authorize another, and a group turn makes no card',
       async () => {
         const draft = await said('@Writer Grp draft the landlord reply');
@@ -10825,8 +10852,8 @@ async function noteCases(
       },
     );
 
-    await t.test('a group turn reaches no task, sign-in, payment or desktop tool', async () => {
-      const hold = await holdIn('Writer', 'Grp dispatcher hold');
+    await groupTest('a group turn reaches no task, sign-in, payment or desktop tool', async () => {
+      const hold = await holdIn('Job Hunter', 'Grp dispatcher hold');
       const entry = await running(hold.turnId);
       const context = contexts.get(hold.turnId)!;
       const before = await counts();
@@ -10842,16 +10869,16 @@ async function noteCases(
         { action: 'reply', ids: [randomUUID()] },
         { action: 'stop', id: randomUUID() },
       ])
-        await attempt(`task ${input.action}`, groupPlaceError('Writer', 'tasks'), () =>
+        await attempt(`task ${input.action}`, groupPlaceError('Job Hunter', 'tasks'), () =>
           context.task!(input),
         );
-      await attempt('sign-in', approvalPlaceError('Writer'), () =>
+      await attempt('sign-in', approvalPlaceError('Job Hunter'), () =>
         context.requestCredential({ origin: 'https://example.com' }),
       );
-      await attempt('payment', approvalPlaceError('Writer'), () =>
+      await attempt('payment', approvalPlaceError('Job Hunter'), () =>
         context.requestPayment!({ merchant: 'Synthetic shop', amount: 5, currency: 'EUR' }),
       );
-      const desktop = groupPlaceError('Writer', 'the computer or local files');
+      const desktop = groupPlaceError('Job Hunter', 'the computer or local files');
       await attempt('computer', desktop, () => context.integration('COMPUTER_SCREENSHOT', {}));
       await attempt('local files', desktop, () =>
         context.integration('LOCAL_FILES_LIST', { path: '.' }),
@@ -10866,7 +10893,7 @@ async function noteCases(
       await releaseHeld(hold.turnId);
     });
 
-    await t.test('a note from a group turn starts its own capped exchange', async () => {
+    await groupTest('a note from a group turn starts its own capped exchange', async () => {
       const results: Record<string, Result> = {};
       const hop = (name: string, to: string, next: string) =>
         behaviours.set(`Grp hop ${name}`, async (entry) => {
@@ -10878,15 +10905,15 @@ async function noteCases(
           results.one = await tool(
             entry,
             'crew',
-            note('Job Hunter', 'Grp hop one: which posts did you pick?'),
+            note('Writer', 'Grp hop one: which paragraph should change?'),
           );
         if (entry.place === 'note')
-          results.two = await tool(entry, 'crew', note('Writer', 'Grp hop two'));
+          results.two = await tool(entry, 'crew', note('Job Hunter', 'Grp hop two'));
       });
-      hop('two', 'Job Hunter', 'three');
-      hop('three', 'Writer', 'four');
-      hop('four', 'Job Hunter', 'five');
-      const asked = await said('@Writer ask Job Hunter which posts it picked, Grp hop one');
+      hop('two', 'Writer', 'three');
+      hop('three', 'Job Hunter', 'four');
+      hop('four', 'Writer', 'five');
+      const asked = await said('@Job Hunter ask Writer which paragraph to change, Grp hop one');
       await finished(asked.turnId);
       await until(async () => results.five, Boolean, 'the fifth note attempt');
       const chain = await noteTurns('Grp hop');
@@ -10896,10 +10923,10 @@ async function noteCases(
       assert.deepEqual(
         chain.map((row) => [row.seq, row.agent_id]),
         [
-          [1, jobHunter],
-          [2, writer],
-          [3, jobHunter],
-          [4, writer],
+          [1, writer],
+          [2, jobHunter],
+          [3, writer],
+          [4, jobHunter],
         ],
       );
       assert.equal(new Set(chain.map((row) => row.chain_id)).size, 1);
@@ -10907,7 +10934,7 @@ async function noteCases(
       assert.equal(first.place, 'note');
       assert.equal(first.parent_turn_id, null);
       assert.equal(first.session_id, first.id);
-      assert.equal(first.conversation_id, await sessionOf(jobHunter));
+      assert.equal(first.conversation_id, await sessionOf(writer));
       assert.equal(
         (
           await pool.query(
@@ -10926,11 +10953,11 @@ async function noteCases(
           .sort(),
         ['crew', 'send_message'],
       );
-      assert.ok((await read(jobHunter)).some((message) => message.turnId === first.id));
+      assert.ok((await read(writer)).some((message) => message.turnId === first.id));
       assert.ok(!(await read()).some((message) => message.turnId === first.id));
     });
 
-    await t.test(
+    await groupTest(
       'a member’s question stays open for that member and its card answers only it',
       async () => {
         behaviours.set('Grp tone question', async (entry) => {
@@ -11014,7 +11041,7 @@ async function noteCases(
       },
     );
 
-    await t.test('a yes or a code typed in the group reaches no other chat', async () => {
+    await groupTest('a yes or a code typed in the group reaches no other chat', async () => {
       const inboxChat = await chatOf(inboxAgent);
       const [waiting, card, approval, paying, payment] = Array.from({ length: 5 }, () =>
         randomUUID(),
@@ -11085,7 +11112,7 @@ async function noteCases(
       }
     });
 
-    await t.test('a group answer streams and reads only in the group', async () => {
+    await groupTest('a group answer streams and reads only in the group', async () => {
       const address = application.app.server.address() as { port: number };
       const origin = `http://127.0.0.1:${address.port}`;
       const controller = new AbortController();
@@ -11180,7 +11207,7 @@ async function noteCases(
         );
     });
 
-    await t.test('a reaction in the group is saved and wakes nobody', async () => {
+    await groupTest('a reaction in the group is saved and wakes nobody', async () => {
       const target = await lastReply(tighten.turnId);
       const before = await ownerTurns();
       const reacted = await request('POST', `/api/messages/${target}/reaction`, {
@@ -11212,7 +11239,7 @@ async function noteCases(
       );
     });
 
-    await t.test('the group shows unread replies and its members’ work and cost', async () => {
+    await groupTest('the group shows unread replies and its members’ work and cost', async () => {
       const crew = async () => (await request('GET', '/api/crew')).json();
       assert.ok((await crew()).groupStatus[group.id].unread > 0);
       const latest = (
@@ -11243,7 +11270,7 @@ async function noteCases(
       assert.ok((await crew()).groupStatus[group.id].unread > 0);
     });
 
-    await t.test('Stop on a member ends its group work and the others keep going', async () => {
+    await groupTest('Stop on a member ends its group work and the others keep going', async () => {
       const hold = await holdIn('Job Hunter', 'Grp stop hold');
       const queued = await said('@Writer Grp stopped writer');
       assert.equal((await statusOf(queued.turnId)).status, 'queued');
@@ -11255,9 +11282,10 @@ async function noteCases(
       assert.ok(!opened.some((entry) => entry.turnId === queued.turnId));
     });
 
-    await t.test('the group Stop ends every group turn and no own chat', async () => {
+    await groupTest('the group Stop ends every group turn and no own chat', async () => {
       behaviours.set('Grp own chat hold', held);
       const own = await ask('Grp own chat hold', writer);
+      heldTurns.add(own);
       await running(own);
       const hold = await holdIn('Job Hunter', 'Grp group stop hold');
       const queued = await said('@Writer Grp queued before the stop');
@@ -11292,7 +11320,52 @@ async function noteCases(
       assert.equal((await releaseHeld(own)).status, 'succeeded');
     });
 
-    await t.test(
+    await groupTest('a message waiting on a group change is refused once it closed', async () => {
+      const made = await request('POST', '/api/crew/groups', {
+        name: 'Grp Race Room',
+        members: [writer, inboxAgent],
+      });
+      assert.equal(made.statusCode, 201, made.body);
+      const raced = made.json().group as { id: string };
+      const holder = await pool.connect();
+      let sending: Promise<Reply> | undefined;
+      try {
+        await holder.query('BEGIN');
+        await holder.query('SELECT 1 FROM crew_groups WHERE id=$1 FOR UPDATE', [raced.id]);
+        sending = send('@Writer Grp raced message', undefined, { groupId: raced.id });
+        await until(
+          async () =>
+            (
+              await pool.query(
+                `SELECT count(*)::int AS n FROM pg_stat_activity
+                 WHERE datname=current_database() AND wait_event_type='Lock'
+                   AND query LIKE '%FROM crew_groups WHERE owner_id=$1 AND session_id=$2 FOR SHARE%'`,
+              )
+            ).rows[0].n as number,
+          (count) => count > 0,
+          'the message to wait for the group row',
+        );
+        await holder.query('UPDATE crew_groups SET archived_at=now() WHERE id=$1', [raced.id]);
+        await holder.query('COMMIT');
+      } catch (error) {
+        await holder.query('ROLLBACK');
+        throw error;
+      } finally {
+        holder.release();
+      }
+      const reply = await sending!;
+      assert.equal(reply.statusCode, 409, reply.body);
+      assert.equal(
+        (
+          await pool.query(
+            "SELECT count(*)::int AS n FROM messages WHERE text='@Writer Grp raced message'",
+          )
+        ).rows[0].n,
+        0,
+      );
+    });
+
+    await groupTest(
       'a group message is refused when its group or addressee cannot take it',
       async () => {
         const before = await ownerTurns();
