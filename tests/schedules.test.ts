@@ -4956,6 +4956,33 @@ async function crewScheduleCases(
     }
   });
 
+  await t.test('a model failure under an earlier assignment never hides a new pause', async () => {
+    const pausing = t.mock.method(
+      models,
+      'paused',
+      (origin: { schedule?: { modelId?: string } | null }) =>
+        (origin.schedule?.modelId ?? mainModel) === mainModel,
+    );
+    try {
+      const moved = await schedule('Synthetic moved search');
+      await assigned(moved.id, jobHunter);
+      behaviours.set('Synthetic moved search', async () => 'Synthetic moved report.');
+      const before = (await fire(moved.id))!;
+      assert.ok(before, 'the first agent’s healthy model runs');
+      await settled(before);
+      await pool.query('UPDATE schedule_runs SET model_failed=true WHERE turn_id=$1', [before]);
+      await assigned(moved.id, fundingScout);
+      const reported = (await fire(moved.id))!;
+      assert.ok(reported, 'the new agent’s paused model runs once to report the pause');
+      await settled(reported);
+      await pool.query('UPDATE schedule_runs SET model_failed=true WHERE turn_id=$1', [reported]);
+      assert.equal(await fire(moved.id), undefined);
+      await request('DELETE', `/api/schedules/${moved.id}`);
+    } finally {
+      pausing.mock.restore();
+    }
+  });
+
   await t.test('a watched schedule polls accounts only for an admitted agent', async () => {
     let polls = 0;
     const polling = t.mock.method(application.integrations, 'watchState', async () => {

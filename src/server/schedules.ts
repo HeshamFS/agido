@@ -627,9 +627,12 @@ export function createSchedules(dependencies: ScheduleDependencies) {
         dependencies.modelPaused?.(scheduleRunModel(row.model, admitted.model)) &&
         (
           await client.query<{ modelFailed: boolean }>(
-            `SELECT model_failed AS "modelFailed" FROM schedule_runs WHERE owner_id=$1 AND schedule_id=$2
-             ORDER BY created_at DESC,id DESC LIMIT 1`,
-            [ownerId, row.id],
+            `SELECT r.model_failed AS "modelFailed" FROM schedule_runs r
+             LEFT JOIN crew_run_generations g ON g.owner_id=r.owner_id AND g.turn_id=r.turn_id
+             WHERE r.owner_id=$1 AND r.schedule_id=$2
+               AND ($3::text IS NULL OR (g.assignment_generation=$3 AND g.agent_id IS NOT DISTINCT FROM $4::uuid))
+             ORDER BY r.created_at DESC,r.id DESC LIMIT 1`,
+            [ownerId, row.id, admitted.binding.generation?.assignment ?? null, admitted.agentId],
           )
         ).rows[0]?.modelFailed
       ) {

@@ -79,7 +79,7 @@ This repository is a modified version of [Nod](https://github.com/n8n-io/nod) by
 - `tests/agent-guard.test.ts`: the browser trust-check cases expect a check for `select`, `check`, `uncheck` and a switch click on a page with no known form submit.
 - `src/server/app.ts`: Dismiss of a question or card takes the chat it was sent from, refuses a message or card whose own conversation is not that chat (a delegated task's question shown in the main chat is dismissed only in the agent's chat) and a dismiss from an archived agent's or group's chat, in a group cancels and expires the approvals of only the asking member's work, and clears a stopped browser through the thread's stopped-browser cleanup.
 - `src/server/thread.ts`: a cancellation of listed turns can also keep the withdraw to the asking turns (`withdrawWholeRequest: false`).
-- `src/server/schedules.ts`: the paused-model skip that reports once per outage checks the run's agent model.
+- `src/server/schedules.ts`: the paused-model skip that reports once per outage checks the run's agent model and counts only a model failure of a run under the schedule's current assignment.
 - `src/server/composition.ts`: the crew trust wrapper passes the trust check's response schema to the trust model.
 - `src/web/pages/chat.tsx`: Dismiss sends the agent or group chat it was sent from; a group chat's composer never treats `/clear` as ready without a model.
 - `src/web/pages/schedule.tsx`: every link to a run's question or attachment opens the chat of the agent whose run it is.
