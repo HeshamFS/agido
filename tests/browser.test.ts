@@ -9357,6 +9357,75 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
     assert.equal(result.exitCode, 0, result.stdout + result.stderr);
   });
 
+  test('Add to message puts a file in the open chat’s draft only, not the hidden main chat’s', async () => {
+    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+      timeoutMs: 90_000,
+      input: String.raw`
+      import assert from 'node:assert/strict';
+      import { JSDOM } from 'jsdom';
+      const dom = new JSDOM('<!doctype html><div id="root"></div>', {
+        url: 'https://nod.fixture.invalid/crew/groups/00000000-0000-4000-8000-000000000c01', pretendToBeVisual: true,
+      });
+      Object.assign(globalThis, {
+        window: dom.window, document: dom.window.document,
+        IS_REACT_ACT_ENVIRONMENT: true, localStorage: dom.window.localStorage,
+        getComputedStyle: dom.window.getComputedStyle.bind(dom.window),
+        requestAnimationFrame: dom.window.requestAnimationFrame.bind(dom.window),
+        cancelAnimationFrame: dom.window.cancelAnimationFrame.bind(dom.window),
+      });
+      for (const name of ['Node', 'NodeFilter', 'Element', 'HTMLElement', 'HTMLInputElement',
+        'HTMLButtonElement', 'MutationObserver', 'Event', 'KeyboardEvent', 'CustomEvent', 'DOMParser'])
+        globalThis[name] = dom.window[name];
+      Object.defineProperty(globalThis, 'navigator', { configurable: true, value: dom.window.navigator });
+      window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+      globalThis.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} };
+      HTMLElement.prototype.scrollTo = () => {};
+      HTMLElement.prototype.scrollIntoView = () => {};
+      const group = { id: '00000000-0000-4000-8000-000000000c01', name: 'Applications', group: true };
+      const artifactId = '00000000-0000-4000-8000-000000000c02';
+      globalThis.fetch = async (path) => {
+        if (path === '/api/apps') return Response.json([]);
+        if (path === '/api/trust') return Response.json({});
+        if (path === '/api/speech') return Response.json({ transcription: true });
+        if (path === '/api/onboarding/introduction') return Response.json({ messageId: null });
+        return Response.json({});
+      };
+      const { createElement, act } = await import('react');
+      const { createRoot } = await import('react-dom/client');
+      const { Chat } = await import('./src/web/pages/chat.tsx');
+      const { reuseFile } = await import('./src/web/components/file-actions.tsx');
+      const state = (id) => ({ threadId: 'synthetic-thread', conversationId: id, turns: [], activity: [], tasks: [],
+        verificationRequests: [], configuration: { llmReady: true },
+        messages: [{ id: 'm-' + id, role: 'assistant', text: 'Synthetic ' + id, attachments: [], turnId: null,
+          createdAt: '2026-10-26T12:00:00Z' }] });
+      const props = { ownerId: 'synthetic-owner', streams: {}, refresh: async () => {} };
+      const root = createRoot(document.getElementById('root'));
+      const wait = (ms) => act(async () => { await new Promise((resolve) => setTimeout(resolve, ms)); });
+      const files = (name) => document.querySelector('[data-chat="' + name + '"]').querySelectorAll('.composer-file').length;
+      try {
+        await act(async () => root.render(createElement('div', null,
+          createElement('section', { 'data-chat': 'main' },
+            createElement(Chat, { ...props, state: state('main'), visible: false })),
+          createElement('section', { 'data-chat': 'group' },
+            createElement(Chat, { ...props, state: state('group'), agent: group, conversationId: 'group' })))));
+        await wait(100);
+        assert.equal(files('main'), 0);
+        assert.equal(files('group'), 0);
+        const added = reuseFile({ id: artifactId, name: 'synthetic.pdf', mimeType: 'application/pdf', size: 10,
+          url: '/api/artifacts/' + artifactId });
+        assert.equal(added, true);
+        await wait(100);
+        assert.equal(files('group'), 1, 'the open group draft takes the file');
+        assert.equal(files('main'), 0, 'the hidden main chat’s draft stays empty');
+      } finally {
+        await act(async () => root.unmount());
+        dom.window.close();
+      }
+    `,
+    });
+    assert.equal(result.exitCode, 0, result.stdout + result.stderr);
+  });
+
   test('chat shows pending sends and active work before a model step', async () => {
     const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
       timeoutMs: 60_000,
