@@ -6296,6 +6296,22 @@ async function agentChatCases(
       return feeds(sent.json().turnId, since);
     };
     const { transaction } = await import('../src/server/transaction.ts');
+    let birdersSession: string | undefined;
+    const birders = async () => {
+      if (birdersSession) return birdersSession;
+      const made = await request('POST', '/api/crew/groups', {
+        name: 'Synthetic Birders',
+        members: [inbox, writer],
+        lead: writer,
+      });
+      assert.equal(made.statusCode, 201, made.body);
+      const group = made.json().group as { id: string; sessionId: string };
+      memory.after(async () => {
+        await request('POST', `/api/crew/groups/${group.id}/archive`, {});
+      });
+      birdersSession = group.sessionId;
+      return birdersSession;
+    };
     const seeded = async (
       agentId: string,
       place: string,
@@ -6304,7 +6320,7 @@ async function agentChatCases(
       background = false,
     ) => {
       const id = randomUUID();
-      const session = randomUUID();
+      const session = place === 'group' ? await birders() : randomUUID();
       const prompt = `Synthetic ${word} birdwatching ${place}`;
       return transaction(async (client) => {
         const bind = (turnId: string) =>
