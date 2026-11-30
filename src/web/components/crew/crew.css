@@ -351,11 +351,11 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.sidebar-collapsed .crew-roster-heading,
-.sidebar-collapsed .crew-roster-name {
+.sidebar-collapsed .main-nav .crew-roster-heading,
+.sidebar-collapsed .main-nav .crew-roster-name {
   display: none;
 }
-.sidebar-collapsed .crew-roster-link {
+.sidebar-collapsed .main-nav .crew-roster-link {
   justify-content: center;
   padding-inline: 0;
 }
@@ -464,10 +464,10 @@
   height: 10px;
   padding: 0;
 }
-.sidebar-collapsed .crew-roster-link {
+.sidebar-collapsed .main-nav .crew-roster-link {
   position: relative;
 }
-.sidebar-collapsed .crew-roster .crew-status {
+.sidebar-collapsed .main-nav .crew-roster .crew-status {
   position: absolute;
   top: 0;
   right: 2px;
@@ -722,4 +722,39 @@
 .crew-group-members small {
   display: block;
   color: var(--muted-foreground);
+}
+
+.crew-group-mark {
+  font-weight: 700;
+}
+.group-members {
+  display: flex;
+  flex-basis: 100%;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.group-member {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 2px 10px 2px 2px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-full);
+  font-size: var(--text-control);
+}
+.group-member .crew-avatar {
+  width: 22px;
+  height: 22px;
+  font-size: 10px;
+}
+.group-member span:last-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }

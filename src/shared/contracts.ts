@@ -91,6 +91,7 @@ export interface VerificationRequest {
 export interface Turn {
   id: string;
   handoffMessageId?: string | null;
+  agentId?: string | null;
   status: TurnStatus;
   source: 'user' | 'schedule' | 'event' | 'resume' | 'task';
   createdAt: string;

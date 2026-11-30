@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { CrewAgent, CrewOptionsResponse, CrewResponse } from '../../../shared/crew/contract';
+import type { CrewOptionsResponse, CrewResponse } from '../../../shared/crew/contract';
 import { CrewAvatar } from '../../components/crew/crew-card';
 import { CrewEditor } from '../../components/crew/crew-editor';
 import { StatusBadge } from '../../components/crew/crew-status';
@@ -17,11 +17,107 @@ import { useAppState } from '../../hooks/use-app-state';
 import { usePageData } from '../../hooks/use-page-data';
 import { errorMessage, post } from '../../lib/api';
 import { navigate } from '../../lib/navigation';
-import { ChatAgentContext } from '../../lib/crew-chat';
+import { ChatAgentContext, type ChatAgent } from '../../lib/crew-chat';
 import { focusParameter } from '../../lib/crew-focus';
 import { Chat } from '../chat';
 
+const groupPrefix = 'groups/';
+
 export function AgentChat({ id, ownerId }: { id: string; ownerId: string }) {
+  return id.startsWith(groupPrefix) ? (
+    <GroupChat id={id.slice(groupPrefix.length)} ownerId={ownerId} />
+  ) : (
+    <SingleAgentChat id={id} ownerId={ownerId} />
+  );
+}
+
+function GroupChat({ id, ownerId }: { id: string; ownerId: string }) {
+  const crew = usePageData<CrewResponse>('/api/crew');
+  const [busy, setBusy] = useState(false);
+  const [failure, setFailure] = useState('');
+  const [refreshChat, setRefreshChat] = useState<(() => Promise<void>) | null>(null);
+  const data = crew.data;
+  const agents = useMemo(() => (data ? [...data.agents, ...data.archived] : []), [data]);
+  const group = data ? (data.groups.find((item) => item.id === id) ?? null) : undefined;
+  const memberMap = useMemo(
+    () =>
+      Object.fromEntries(
+        agents
+          .filter((agent) => group?.members.includes(agent.id))
+          .map((agent) => [agent.id, { id: agent.id, name: agent.name, accent: agent.accent }]),
+      ),
+    [agents, group],
+  );
+
+  async function stop() {
+    setBusy(true);
+    setFailure('');
+    try {
+      await post(`/api/crew/groups/${id}/stop`, {});
+      await refreshChat?.();
+    } catch (cause) {
+      setFailure(errorMessage(cause));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (group === undefined)
+    return (
+      <div className="content-page secondary-page">
+        {crew.error ? <Notice>{crew.error}</Notice> : <Loading />}
+      </div>
+    );
+  if (group === null)
+    return (
+      <div className="empty-state">
+        <h1>This group isn’t here.</h1>
+        <Button variant="outline" onClick={() => navigate('/crew')}>
+          Back to Crew
+        </Button>
+      </div>
+    );
+  const members = group.members.flatMap(
+    (member) => agents.find((agent) => agent.id === member) ?? [],
+  );
+  const lead = members.find((member) => member.id === group.leadAgentId);
+  return (
+    <div className="agent-chat group-chat" data-accent="slate">
+      <header className="agent-chat-header">
+        <span className="crew-avatar crew-group-mark" aria-hidden="true">
+          #
+        </span>
+        <div className="agent-chat-title">
+          <h1>{group.name}</h1>
+          {lead && <p>Lead: {lead.name}. Mention an agent with @Name to ask it.</p>}
+        </div>
+        <div className="agent-chat-actions">
+          <Button variant="outline" size="sm" disabled={busy} onClick={() => void stop()}>
+            {busy ? 'Stopping…' : 'Stop'}
+          </Button>
+        </div>
+        <ul className="group-members" aria-label="Members">
+          {members.map((member) => (
+            <li key={member.id} className="group-member" data-accent={member.accent}>
+              <CrewAvatar agent={member} />
+              <span>{member.name}</span>
+            </li>
+          ))}
+        </ul>
+      </header>
+      {failure && <Notice>{failure}</Notice>}
+      <AgentConversation
+        ownerId={ownerId}
+        agent={{ id: group.id, name: group.name, group: true, members: memberMap }}
+        readOnly={false}
+        onRefresh={(refresh) => setRefreshChat(() => refresh)}
+        onSeen={() => crew.refresh()}
+      />
+    </div>
+  );
+}
+
+function SingleAgentChat({ id, ownerId }: { id: string; ownerId: string }) {
   const crew = usePageData<CrewResponse>('/api/crew');
   const options = usePageData<CrewOptionsResponse>('/api/crew/options');
   const [editing, setEditing] = useState(false);
@@ -166,20 +262,28 @@ function AgentConversation({
   onSeen,
 }: {
   ownerId: string;
-  agent: CrewAgent;
+  agent: ChatAgent;
   readOnly: boolean;
   onRefresh(refresh: () => Promise<void>): void;
   onSeen(): void;
 }) {
-  const { state, streams, error, connected, refresh, conversationId } = useAppState(
+  const { state, streams, streamTurns, error, connected, refresh, conversationId } = useAppState(
     ownerId,
-    agent.id,
+    agent.group ? undefined : agent.id,
+    agent.group ? agent.id : undefined,
   );
   const [actions, setActions] = useState<HTMLDivElement | null>(null);
   const [focusMessageId] = useState(
     () => new URLSearchParams(window.location.search).get(focusParameter) ?? undefined,
   );
-  const chatAgent = useMemo(() => ({ id: agent.id, name: agent.name }), [agent.id, agent.name]);
+  const chatAgent = useMemo(
+    () => ({
+      id: agent.id,
+      name: agent.name,
+      ...(agent.group ? { group: true as const, members: agent.members } : {}),
+    }),
+    [agent.id, agent.name, agent.group, agent.members],
+  );
   useEffect(() => onRefresh(refresh), [refresh]);
   const latest = (state as { readAnchorId?: string } | null)?.readAnchorId;
   const acknowledged = useRef(new Map<string, string>());
@@ -243,6 +347,7 @@ function AgentConversation({
             conversationId={conversationId || undefined}
             state={state}
             streams={streams}
+            streamTurns={streamTurns}
             connected={connected}
             refresh={refresh}
             toolbarActions={actions}

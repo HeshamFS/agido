@@ -11266,6 +11266,12 @@ async function noteCases(
         (await request('GET', `/api/state?groupId=${group.id}`)).json().conversationId,
         room,
       );
+      const roomState = (await request('GET', `/api/state?groupId=${group.id}`)).json();
+      assert.equal(
+        roomState.turns.find((turn: { id: string }) => turn.id === streamed.turnId)?.agentId,
+        writer,
+        'a group turn names its agent',
+      );
       for (const url of [
         `/api/messages?groupId=${foreignGroup}`,
         `/api/state?groupId=${randomUUID()}`,

@@ -10,7 +10,7 @@ import {
   type ReactNode,
 } from 'react';
 import { TaskMark } from './task-mark';
-import { useChatAgentSource } from '../lib/crew-chat';
+import { useChatAgentSource, useInGroup } from '../lib/crew-chat';
 import { createPortal } from 'react-dom';
 import { Copy, Check, CornerUpLeft, Ellipsis, SmilePlus } from './icons';
 import Markdown from 'react-markdown';
@@ -114,6 +114,7 @@ function CopyBlock({ children, table = false }: { children: React.ReactNode; tab
 }
 
 const ReactionPicker = lazy(() => import('./emoji-picker'));
+const paymentPath = /^\/payments\//;
 const analyticsReactions: Record<string, ReactionAnalytics['reaction']> = {
   '👍': 'thumbs_up',
   '❤️': 'heart',
@@ -232,7 +233,10 @@ export const MessageText = memo(function MessageText({
   const [kept, setKept] = useState(false);
   const telegramUrl = useTelegramChatUrl(text);
   const origin = typeof window === 'undefined' ? 'http://localhost:4310' : window.location.origin;
-  const actions = messageSetupLinks(text, origin);
+  const inGroup = useInGroup();
+  const actions = messageSetupLinks(text, origin).filter(
+    (action) => !(inGroup && paymentPath.test(action.href)),
+  );
   const connected = (href: string) =>
     href.startsWith('/apps?connect=') &&
     Boolean(connectedAppIds?.has(href.slice('/apps?connect='.length)));
@@ -264,6 +268,7 @@ export const MessageText = memo(function MessageText({
               if (!link) return <span>{children}</span>;
               if (href === telegramUrl) return <TelegramChatLink href={telegramUrl} />;
               const linkText = messageLinkText(node?.children ?? []);
+              if (inGroup && paymentPath.test(link.href)) return <span>{children}</span>;
               const setup = setupLink(link, linkText);
               if (setup && actions.some((action) => action.href === setup.href)) {
                 const phrase = linkText.trim().replace(/\s+/g, ' ');
@@ -419,6 +424,7 @@ export function MessageBubble({
   handoffPaused?: boolean;
 }) {
   const chatSource = useChatAgentSource();
+  const inGroup = useInGroup();
   const dateFormat = useDateFormat();
   const run =
     message.role === 'assistant' && message.presentation?.type === 'schedule-run'
@@ -463,9 +469,11 @@ export function MessageBubble({
   const canCopy = Boolean(
     visibleText.trim() || presentationSchema.safeParse(message.presentation).success,
   );
-  const speaker = message.role === 'assistant' && message.projected ? message.agent : undefined;
+  const speaker =
+    message.role === 'assistant' && (message.projected || inGroup) ? message.agent : undefined;
   const note = message.role === 'assistant' ? noteOf(message.presentation) : undefined;
-  const projectedApproval = speaker && message.approval?.state === 'pending' ? speaker : undefined;
+  const projectedApproval =
+    speaker && message.projected && message.approval?.state === 'pending' ? speaker : undefined;
   const visibleReply =
     message.replyTo && !(message.role === 'assistant' && message.replyTo.role === 'assistant')
       ? message.replyTo
