@@ -44,7 +44,7 @@ A scope can only remove options. It never lets an agent skip an approval: everyt
 
 - **Apps**: the connected accounts the agent may use, such as Gmail but not Outlook. Apps share one apps tool, and each action is checked by the app and account it belongs to. When the agent lists or searches apps it sees only the apps in its scope, and a tool search must name one of its accounts.
 - **Tool groups**: what kind of work the agent may do (below).
-- **Skills**: the built-in guides and the procedures learned from your tasks that the agent may read and update. Only the primary agent can add its own notes to the core guides. The few core guides every agent needs are always available.
+- **Skills**: the built-in guides and the procedures learned from your tasks that the agent may read and update. An agent with skills **All** can add its own notes to the core guides; an agent with a skill list can add notes only to guides on that list. The few core guides every agent needs are always available.
 - **MCP servers**: the connected MCP servers whose tools the agent may call. Agido does not even load the tool lists of the other servers for its turns.
 
 | Tool group               | Lets the agent                                                                                                                                                                |
