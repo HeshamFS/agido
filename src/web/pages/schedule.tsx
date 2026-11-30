@@ -1,3 +1,4 @@
+// Modified by Hesham Salama: see MODIFICATIONS.md
 import { Fragment, useEffect, useId, useRef, useState, type MouseEvent } from 'react';
 import {
   ChevronDown,
@@ -21,6 +22,7 @@ import { MessageText } from '../components/message';
 import { PauseSwitch, ScheduleEditor, useDirectChange } from '../components/plan-controls';
 import { Button, Loading, Notice } from '../components/ui';
 import { money } from '../lib/money';
+import { focusMessageInItsChat } from '../lib/crew-focus';
 import { ScheduleCost, ScheduleModel } from '../components/model-choices';
 
 export function ScheduleRow({
@@ -190,10 +192,7 @@ export function ScheduleRow({
       : null,
     schedule.timeZone !== dateFormat.timeZone ? schedule.timeZone : null,
   ].filter(Boolean);
-  const focusQuestion = () =>
-    window.dispatchEvent(
-      new CustomEvent('nod:focus-message', { detail: { messageId: questionMessageId } }),
-    );
+  const focusQuestion = () => questionMessageId && void focusMessageInItsChat(questionMessageId);
   return (
     <article
       className="schedule-row"

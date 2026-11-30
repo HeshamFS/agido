@@ -127,16 +127,17 @@ When a schedule fires, the run belongs to its agent at that moment:
 - Its report, its questions and any approval card appear in the agent's chat, and the agent shows **Needs you** while a card or a question waits. Its cost counts for the agent.
 - Its actions are checked as in any scheduled work: an action the schedule's instruction covers runs; one the check finds not covered becomes an approval card in the agent's chat; when the check cannot decide, the action is refused and nothing is sent. An action outside the agent's scope is refused before the check, and you are not asked.
 - When two agents' runs ask for the same action, each gets its own card in its own chat, and approving one runs only that agent's action.
-- Answer a run's card or question in the agent's chat in the web app. A "yes" in another chat, on WhatsApp or on Telegram does not approve it.
+- Answer a run's card or question in the agent's chat in the web app. A "yes" in another chat, on WhatsApp or on Telegram does not approve it. **Needs your input** on the Schedule page opens the chat of the agent whose run asked, also after the schedule has moved.
+- A paused model is checked the same way: a run is skipped as paused only when the model it would use (the schedule's, then the agent's, then the default) is paused. A watched schedule checks your accounts for changes only when its agent can take the run.
 - On WhatsApp a question from an agent's run starts with the agent's name, but your answer there lands in the main chat as an ordinary message and does not reach the run. Channel answers to an agent's run come with a later version (M7.02).
 
 Moving a schedule changes only later runs. A run that is under way, and every past run, keep their agent, messages and cost. **Start fresh** keeps the agent's schedules, and their next runs show in the new chat. **Stop** ends a schedule run that is under way and the tasks it started, and the schedule stays on for its next time.
 
 An agent with any schedule cannot be archived, whether the schedule is on, paused or a finished one-time schedule. Archive then shows "Move 'Monday job search' to another agent first." for each schedule, with a link to the agent's **Schedules**. Move or remove them, then archive.
 
-If a run cannot start as its agent, for example because the agent was archived by an older version of Agido, the run is skipped: nothing runs and nothing falls back to the main chat, the schedule stays on for its next time, and the agent's card shows a **Blocked run** line until you move the schedule. A schedule whose agent no longer exists is listed under **Blocked runs** on the Crew page.
+If a run cannot start as its agent, for example because the agent was archived by an older version of Agido, the run is skipped: nothing runs and nothing falls back to the main chat, the schedule stays on for its next time, and the agent's card shows a **Blocked run** line until you move the schedule. If Agido could not check the agent when the run was due, the run is skipped the same way and the card says so until a later run starts or you move the schedule. A schedule whose agent no longer exists is listed under **Blocked runs** on the Crew page.
 
-If you roll Agido back to a version without the crew, the rollback script turns off every schedule that is on and runs as an agent other than the primary. When you are back on this version, the Crew page lists them under **Paused by a rollback**. A schedule leaves the list when you move it, turn it on again on the Schedule page, or delete it.
+If you roll Agido back to a version without the crew, the rollback script turns off every schedule that is on and runs as an agent other than the primary. When you are back on this version, the Crew page lists them under **Paused by a rollback**. A schedule leaves the list for good when you move it, turn it on again on the Schedule page, or delete it.
 
 ## Archive and restore
 
