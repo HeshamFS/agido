@@ -5316,19 +5316,35 @@ test(
       await assert.rejects(react('👍'), /This turn is no longer active/);
       const holder = await pool.connect();
       try {
-        await holder.query('BEGIN');
         await holder.query(
-          "UPDATE turns SET lease_expires_at=clock_timestamp()+interval '1500 milliseconds' WHERE id=$1",
+          "UPDATE turns SET lease_expires_at=clock_timestamp()+interval '3 seconds' WHERE id=$1",
           [reactionTurn],
         );
-        await holder.query('COMMIT');
         await holder.query('BEGIN');
         await holder.query('SELECT id FROM turns WHERE id=$1 FOR NO KEY UPDATE', [reactionTurn]);
-        const waiting = react('👍');
-        await new Promise((resolve) => setTimeout(resolve, 2000));
+        const waiting = react('👍').then(
+          () => undefined,
+          (error: Error) => error,
+        );
+        let blocked = false;
+        for (let attempt = 0; attempt < 100 && !blocked; attempt++) {
+          const { rows } = await pool.query(
+            `SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+               WHERE wait_event_type='Lock' AND query LIKE '%FROM turns u%' AND pid<>pg_backend_pid()) AS blocked,
+             (SELECT lease_expires_at>clock_timestamp() FROM turns WHERE id=$1) AS valid`,
+            [reactionTurn],
+          );
+          blocked = rows[0].blocked;
+          if (blocked) assert.equal(rows[0].valid, true);
+          else await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        assert.equal(blocked, true);
+        await new Promise((resolve) => setTimeout(resolve, 3200));
         await holder.query('COMMIT');
-        await assert.rejects(waiting, /This turn is no longer active/);
+        const outcome = await waiting;
+        assert.match(String(outcome?.message), /This turn is no longer active/);
       } finally {
+        await holder.query('ROLLBACK').catch(() => {});
         holder.release();
       }
       await pool.query('UPDATE turns SET lease_expires_at=NULL WHERE id=$1', [reactionTurn]);
