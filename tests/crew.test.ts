@@ -11397,57 +11397,57 @@ async function noteCases(
       assert.equal((await releaseHeld(own)).status, 'succeeded');
     });
 
-    await groupTest('history search and recall stay in the acting conversation', async () => {
+    await groupTest('the automatic memory brief stays in the acting conversation', async () => {
+      const { createMemoryRecall } = await import('../src/server/memory-recall.ts');
       await finished(await ask('Grp lyrebird quillwritersecret in Writer’s own chat', writer));
       await finished(await ask('Grp cassowary quillhuntersecret in Job Hunter’s chat', jobHunter));
       const grouped = await said('@Writer Grp zebrafinch quillgroupsecret in the group');
       await finished(grouped.turnId);
-      const searched: Record<string, Result> = {};
-      behaviours.set('Grp recall probe', async (entry) => {
-        searched[entry.turnId] = await tool(entry, 'memory', {
-          action: 'history_search',
-          args: { query: entry.prompt.split('probe ')[1]! },
-        });
-      });
-      const probe = async (turnId: string) => {
+      const brief = async (turnId: string) => {
         await finished(turnId);
-        const search = searched[turnId];
-        assert.ok(search && !search.error, JSON.stringify(search));
-        return `${search.text}${JSON.stringify(contexts.get(turnId)!.memoryBrief ?? null)}`;
+        return JSON.stringify(contexts.get(turnId)!.memoryBrief ?? null);
       };
-      const fromWriter = async (word: string) =>
-        probe(await ask(`Grp recall probe ${word}`, writer));
-      const fromGroup = async (word: string) =>
-        probe((await said(`@Writer Grp recall probe ${word}`)).turnId);
-      const fromMain = async (word: string) => probe(await ask(`Grp recall probe ${word}`));
+      const fromWriter = async (word: string) => brief(await ask(`${word}?`, writer));
+      const fromGroup = async (word: string) => brief((await said(`@Writer ${word}?`)).turnId);
+      const mainTurn = await ask('zebrafinch lyrebird cassowary?');
+      const everything = await brief(mainTurn);
       assert.ok(
         !(await fromWriter('cassowary')).includes('quillhuntersecret'),
-        'Job Hunter’s own chat reached Writer’s own chat',
+        'Job Hunter’s own chat reached Writer’s brief',
       );
       assert.ok(
         !(await fromWriter('zebrafinch')).includes('quillgroupsecret'),
-        'the group reached Writer’s own chat',
+        'the group reached Writer’s brief',
       );
       assert.ok((await fromWriter('lyrebird')).includes('quillwritersecret'));
       assert.ok(
         !(await fromGroup('lyrebird')).includes('quillwritersecret'),
-        'Writer’s own chat reached the group',
+        'Writer’s own chat reached the group’s brief',
       );
       assert.ok(!(await fromGroup('cassowary')).includes('quillhuntersecret'));
       assert.ok((await fromGroup('zebrafinch')).includes('quillgroupsecret'));
-      const everything = await fromMain('zebrafinch lyrebird cassowary');
       for (const secret of ['quillgroupsecret', 'quillwritersecret', 'quillhuntersecret'])
         assert.ok(everything.includes(secret), secret);
-      const unknown = JSON.stringify(
-        await application.personal.manage(
-          'history_search',
-          { query: 'zebrafinch' },
-          { sourceMessageId: null, turnId: randomUUID() },
-        ),
+      const recall = createMemoryRecall({
+        pool,
+        ownerId,
+        memory: { view: async () => ({ notes: [] }), find: async () => [] } as never,
+        curator: { id: 'fixture', configured: false, curate: async () => ({}) } as never,
+      });
+      const prepared = (turnId: string) =>
+        recall.prepare({
+          prompt: 'zebrafinch?',
+          history: [{ role: 'user', text: 'zebrafinch?' }],
+          turnId,
+          signal: new AbortController().signal,
+          background: false,
+        } as never);
+      assert.ok(JSON.stringify((await prepared(mainTurn)) ?? null).includes('quillgroupsecret'));
+      assert.ok(
+        !JSON.stringify((await prepared(randomUUID())) ?? null).includes('quillgroupsecret'),
+        'an unknown acting turn recalled the group',
       );
-      assert.ok(!unknown.includes('quillgroupsecret'), unknown);
     });
-
     await groupTest('another member never closes or fulfills a member’s card', async () => {
       behaviours.set('Grp month question', async (entry) => {
         if (entry.place === 'group')

@@ -46,11 +46,13 @@ export function createHistorySearch({
   ownerId,
   standing = false,
   includeTurns = true,
+  scoped = false,
 }: {
   pool: Pick<Pool, 'query'>;
   ownerId: string;
   standing?: boolean;
   includeTurns?: boolean;
+  scoped?: boolean;
 }) {
   const kept = (alias: string) =>
     standing ? ` AND NOT (${alias}.role='user' AND ${withdrawnSql(alias)})` : '';
@@ -60,7 +62,7 @@ export function createHistorySearch({
       ? `'${actingTurnId}'::uuid`
       : 'NULL::uuid';
     const shown = (alias: string, turn = `${alias}.turn_id`) =>
-      `(${noteShownSql(`${alias}.owner_id`, turn, acting)} AND ${actingSeesSql(`${alias}.owner_id`, turn, `${alias}.thread_id`, acting)})`;
+      `(${noteShownSql(`${alias}.owner_id`, turn, acting)} AND ${scoped ? actingSeesSql(`${alias}.owner_id`, turn, `${alias}.thread_id`, acting) : 'TRUE'})`;
     if (around) {
       const { rows } = await pool.query<HistoryMessage>(
         `WITH target AS (

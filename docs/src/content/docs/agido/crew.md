@@ -195,7 +195,7 @@ In a group chat you address a member with `@` and its name, such as "@Writer tig
 - `/clear` works only in the main chat. In a group it is refused and clears nothing.
 - A group's answers show only in the group, also while they stream, and never in the members' own chats.
 - When a member asks you a question in a group, it stays open until you answer that member: messages to other members neither close its choice card nor clear its **Needs you**.
-- History search and the memory an agent recalls on its own read only the conversation the agent is working in: its own chat, the group, or for a delegated task also the chat that handed it over. Only the primary agent in the main chat searches every conversation.
+- The memory an agent recalls on its own before it answers comes only from the conversation it is working in: its own chat, the group, or for a delegated task also the chat that handed it over. Only the primary agent in the main chat recalls from every conversation. An agent with the Memory group can still search all past messages with history search, as data.
 
 ## Archive and restore
 
