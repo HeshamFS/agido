@@ -409,8 +409,11 @@ export function createAgentRuntime(dependencies: {
     };
     const children = new Set<AgentSession>();
     let memoryCarried = false;
-    const carried = () =>
-      (memoryCarried ||= [session, ...children].some((open) => open?.carriesMemory?.() === true));
+    const carried = () => {
+      memoryCarried ||= [session, ...children].some((open) => open?.carriesMemory?.() === true);
+      if (memoryCarried) session?.markMemoryCarried?.();
+      return memoryCarried;
+    };
     const abortSession = () => {
       for (const child of [session, ...children])
         void Promise.resolve()

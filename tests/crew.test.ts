@@ -637,6 +637,8 @@ test('a turn without Memory never resumes a shared session that carried memory',
   const directory = await mkdtemp(join(tmpdir(), 'crew-shared-session-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const requests: string[] = [];
+  type Call = { type: 'toolCall'; id: string; name: string; arguments: Record<string, unknown> };
+  const script: Call[] = [];
   const runtime = createAgentRuntime({
     agent: createPiAgent({
       provider: 'openai',
@@ -647,10 +649,14 @@ test('a turn without Memory never resumes a shared session that carried memory',
         const result = await createAgentSession(options);
         result.session.agent.streamFunction = (_model, context) => {
           requests.push(JSON.stringify(context.messages));
-          const message = fauxAssistantMessage('Synthetic answer.', { stopReason: 'stop' });
+          const step = script.shift();
+          const message = fauxAssistantMessage(
+            (step ? [step] : 'Synthetic answer.') as Parameters<typeof fauxAssistantMessage>[0],
+            { stopReason: step ? 'toolUse' : 'stop' },
+          );
           const stream = createAssistantMessageEventStream();
           stream.push({ type: 'start', partial: message });
-          stream.push({ type: 'done', reason: 'stop', message });
+          stream.push({ type: 'done', reason: step ? 'toolUse' : 'stop', message });
           return stream;
         };
         return result;
@@ -663,8 +669,14 @@ test('a turn without Memory never resumes a shared session that carried memory',
   const threadId = 'test-' + randomUUID();
   const sessionId = 'test-' + randomUUID();
   const recalled = 'Synthetic recalled group marker';
-  const turn = async (prompt: string, allowed: boolean) => {
+  const turn = async (
+    prompt: string,
+    admission: 'denied' | 'allowed' | 'fed',
+    contextRestart?: string,
+  ) => {
+    const allowed = admission !== 'denied';
     const result = await runtime.runTurn({
+      ...(contextRestart ? { contextRestart } : {}),
       threadId,
       sessionId,
       turnId: randomUUID(),
@@ -682,7 +694,7 @@ test('a turn without Memory never resumes a shared session that carried memory',
       requestCredential: async () => ({ handoff: true }),
       integration: async () => ({}),
       manage: async () => ({}),
-      ...(allowed ? { relatedConversation: [{ role: 'user', text: recalled }] } : {}),
+      ...(admission === 'fed' ? { relatedConversation: [{ role: 'user', text: recalled }] } : {}),
       admitMemory: async () =>
         allowed
           ? { allowed: true, release() {} }
@@ -691,13 +703,31 @@ test('a turn without Memory never resumes a shared session that carried memory',
     assert.equal(result.status, 'succeeded');
     return requests.at(-1)!;
   };
-  await turn('Synthetic first member turn', false);
-  assert.ok((await turn('Synthetic second member turn', false)).includes('first member turn'));
-  assert.ok((await turn('Synthetic remembering member turn', true)).includes(recalled));
-  const after = await turn('Synthetic member turn after memory', false);
+  await turn('Synthetic first member turn', 'denied');
+  assert.ok((await turn('Synthetic second member turn', 'denied')).includes('first member turn'));
+  assert.ok((await turn('Synthetic remembering member turn', 'fed')).includes(recalled));
+  const after = await turn('Synthetic member turn after memory', 'denied');
   assert.ok(!after.includes(recalled), after);
   assert.ok(!after.includes('remembering member turn'), after);
-  assert.ok((await turn('Synthetic member turn later', false)).includes('turn after memory'));
+  assert.ok((await turn('Synthetic member turn later', 'denied')).includes('turn after memory'));
+  script.push(
+    {
+      type: 'toolCall',
+      id: 'helper',
+      name: 'delegate',
+      arguments: { title: 'Synthetic lookup', instruction: 'Search history once.' },
+    },
+    {
+      type: 'toolCall',
+      id: 'recall',
+      name: 'memory',
+      arguments: { action: 'history_search', args: { query: 'synthetic' } },
+    },
+  );
+  assert.ok((await turn('Synthetic delegating member turn', 'allowed')).includes('turn later'));
+  assert.equal(script.length, 0);
+  const helped = await turn('Synthetic member turn after a helper', 'denied');
+  assert.ok(!helped.includes('delegating member turn'), helped);
 });
 
 test('only an admission that holds a changeable scope has a send deadline', async (t) => {
