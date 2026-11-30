@@ -167,7 +167,7 @@ function AgentConversation({
   const [actions, setActions] = useState<HTMLDivElement | null>(null);
   const chatAgent = useMemo(() => ({ id: agent.id, name: agent.name }), [agent.id, agent.name]);
   useEffect(() => onRefresh(refresh), [refresh]);
-  const latest = state?.messages.findLast((message) => message.role === 'assistant')?.id;
+  const latest = (state as { readAnchorId?: string } | null)?.readAnchorId;
   const acknowledged = useRef(new Map<string, string>());
   const flight = useRef({ sending: false, queued: false, failures: 0, mounted: true });
   const current = useRef({ agentId: agent.id, conversationId, latest, readOnly, ready: false });

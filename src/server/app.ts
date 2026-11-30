@@ -540,9 +540,19 @@ export async function createApp(dependencies: AppDependencies = {}) {
       visibleMessages.map((message) => message.turnId).filter((id) => id && !recentIds.has(id)),
     );
     const planning = dependencies.planningTasks?.();
+    const readAnchorId = chat.agent
+      ? (
+          await pool.query<{ id: string }>(
+            `SELECT id FROM messages WHERE owner_id=$1 AND id=ANY($2::uuid[]) AND role='assistant' AND hidden_at IS NULL
+             ORDER BY created_at DESC,id DESC LIMIT 1`,
+            [ownerId, visibleMessages.map((message) => message.id)],
+          )
+        ).rows[0]?.id
+      : undefined;
     return {
       threadId: thread.id,
       conversationId: chat.conversationId,
+      ...(readAnchorId ? { readAnchorId } : {}),
       ...(cleared ? { chatClearedAt: cleared } : {}),
       ...(recovery ? { chatRecovery: recovery } : {}),
       tasks: await dependencies.taskLedger?.(

@@ -92,23 +92,12 @@ export async function markSeen(pool: Pool, ownerId: string, input: SeenInput) {
   if (!uuidPattern.test(conversationId) || row.session_id !== conversationId)
     return { ok: true as const, advanced: false };
   if (!uuidPattern.test(messageId)) throw crewFailure(404, 'This message is not in this chat.');
-  const eligible = `m.owner_id=a.owner_id AND m.role='assistant' AND m.hidden_at IS NULL AND m.created_at<=now()
-       AND ct.agent_id=a.id AND ct.conversation_id=$3`;
   const result = await pool.query(
-    `UPDATE crew_agents a SET seen_at=GREATEST(COALESCE(a.seen_at,reached.at),reached.at)
-     FROM (
-       SELECT max(m.created_at) AS at
-       FROM crew_agents a
-       JOIN messages m ON m.owner_id=a.owner_id
-       JOIN crew_turns ct ON ct.owner_id=m.owner_id AND ct.turn_id=m.turn_id
-       WHERE a.owner_id=$1 AND a.id=$2 AND ${eligible}
-         AND date_trunc('milliseconds',m.created_at)<=(
-           SELECT date_trunc('milliseconds',x.created_at) FROM messages x
-           JOIN crew_turns xt ON xt.owner_id=x.owner_id AND xt.turn_id=x.turn_id
-           WHERE x.owner_id=$1 AND x.id=$4 AND x.role='assistant' AND x.hidden_at IS NULL
-             AND x.created_at<=now() AND xt.agent_id=$2 AND xt.conversation_id=$3)
-     ) reached
-     WHERE a.owner_id=$1 AND a.id=$2 AND a.archived_at IS NULL AND a.session_id=$3 AND reached.at IS NOT NULL`,
+    `UPDATE crew_agents a SET seen_at=GREATEST(COALESCE(a.seen_at,m.created_at),m.created_at)
+     FROM messages m JOIN crew_turns ct ON ct.owner_id=m.owner_id AND ct.turn_id=m.turn_id
+     WHERE a.owner_id=$1 AND a.id=$2 AND a.archived_at IS NULL AND a.session_id=$3
+       AND m.owner_id=a.owner_id AND m.id=$4 AND m.role='assistant' AND m.hidden_at IS NULL
+       AND m.created_at<=now() AND ct.agent_id=a.id AND ct.conversation_id=$3`,
     [ownerId, targetId, conversationId, messageId],
   );
   if (!result.rowCount) throw crewFailure(404, 'This message is not in this chat.');

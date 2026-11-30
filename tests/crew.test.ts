@@ -2956,6 +2956,8 @@ async function attentionCases(
       );
       assert.equal((await view()).status[anchors.id].unread, 2);
       assert.equal((await seen(anchors, first)).statusCode, 200);
+      assert.equal((await view()).status[anchors.id].unread, 1);
+      assert.equal((await seen(anchors, second)).statusCode, 200);
       assert.equal((await view()).status[anchors.id].unread, 0);
     },
   );
@@ -4307,6 +4309,32 @@ async function agentChatCases(
     await guard.integration(primaryTurn, 'COMPUTER_SCREENSHOT');
     await guard.integration(primaryTurn, 'LOCAL_FILES_READ');
     assert.equal(await schedules(), before);
+  });
+
+  await t.test('the chat state names the newest assistant reply at full precision', async () => {
+    const sent = await send('Synthetic anchor request', restricted);
+    assert.equal(sent.statusCode, 200, sent.body);
+    const turnId = sent.json().turnId as string;
+    await finished(turnId);
+    const base = new Date(Math.floor(Date.now() / 1000) * 1000 + 60_000).toISOString();
+    const later = '00000000-0000-4000-8000-000000000001';
+    const earlier = 'ffffffff-ffff-4fff-8fff-ffffffffffff';
+    for (const [id, micros] of [
+      [earlier, 100],
+      [later, 900],
+    ] as const)
+      await pool.query(
+        `INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id,created_at)
+         SELECT $1,owner_id,'assistant','Synthetic precise reply',thread_id,id,$3::timestamptz+make_interval(secs => $4::float8/1000000)
+         FROM turns WHERE id=$2`,
+        [id, turnId, base, micros],
+      );
+    const state = await request('GET', `/api/state?agentId=${restricted}`);
+    assert.equal(state.statusCode, 200, state.body);
+    assert.equal(state.json().readAnchorId, later);
+    const shown = (state.json().messages as Array<{ id: string }>).map((message) => message.id);
+    assert.ok(shown.indexOf(later) < shown.indexOf(earlier));
+    assert.equal((await request('GET', '/api/state')).json().readAnchorId, undefined);
   });
 
   await t.test('a restricted agent can be chatted with and woken by a reaction', async () => {
