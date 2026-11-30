@@ -55,6 +55,19 @@ export async function ensureCrewSchema(pool: Pool) {
       owner_id text PRIMARY KEY,
       activated_at timestamptz NOT NULL DEFAULT now()
     );
+    CREATE TABLE IF NOT EXISTS crew_quiesced_tasks (
+      task_id uuid PRIMARY KEY,
+      owner_id text NOT NULL,
+      turn_id uuid NOT NULL,
+      at timestamptz NOT NULL DEFAULT now()
+    );
+    DO $$ BEGIN
+      IF to_regclass('tasks') IS NOT NULL THEN
+        UPDATE tasks t SET turn_id=q.turn_id FROM crew_quiesced_tasks q
+        WHERE t.owner_id=q.owner_id AND t.id=q.task_id AND t.turn_id IS NULL
+          AND EXISTS (SELECT 1 FROM turns u WHERE u.owner_id=q.owner_id AND u.id=q.turn_id);
+      END IF;
+    END $$;
   `);
 }
 

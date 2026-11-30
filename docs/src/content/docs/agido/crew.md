@@ -134,11 +134,12 @@ Don't point an older version at an upgraded database without these steps. An old
    docker compose --file compose.yaml --env-file .env exec -T postgres psql -U nod -d nod -v ON_ERROR_STOP=1 -f - < crew-quiesce.sql
    ```
 
-   The script touches only work that belongs to an agent chat, a group chat or a note. It cancels each such task that is still open, expires each approval that is still waiting for your answer, and cancels each such reply that is queued, running or waiting. It does not delete anything, and it leaves your main-chat work alone. It applies to the whole installation, so it affects every owner's agent work.
+   The script touches only work that belongs to an agent chat, a group chat or a note. It cancels each such task that is still open, expires each approval that is still waiting for your answer, closes each choice card that is still open, and cancels each such reply that is queued, running or waiting. It also unlinks every such task, open or finished, from the work that ran it, so the older version can't reopen it. It records each link in the `crew_quiesced_tasks` table, and a version with crew links the tasks again when it starts. It does not delete anything, and it leaves your main-chat work alone. It applies to the whole installation, so it affects every owner's agent work.
 
 3. Install the previous version's bundle, as in [Update a bundle](/deploy/server-operations/#update-a-bundle).
 
 4. Open Nod and check what you see:
    - The messages from agent chats appear in the main chat.
    - No agent task or approval can run. The cancelled and expired ones stay in the history.
-   - The crew tables stay in the database. If you upgrade to a version with crew again, your agents and their chats are used again.
+   - A reply or reaction to an agent's message starts new work in the main chat. It doesn't reopen the agent's task.
+   - The crew tables stay in the database. If you upgrade to a version with crew again, your agents, their chats and their tasks are used again.

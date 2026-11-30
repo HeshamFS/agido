@@ -4662,6 +4662,7 @@ async function agentChatCases(
       `UPDATE tasks SET wake_check='{"kind":"url_change","target":"https://example.com"}' WHERE id=$1`,
       [task.task.id],
     );
+    const bound = (await taskOf(task.child.session_id)).turn_id;
     const client = await pool.connect();
     try {
       await client.query(quiesce);
@@ -4675,9 +4676,13 @@ async function agentChatCases(
     assert.equal(closed.state, 'cancelled');
     assert.equal(closed.next_check, null);
     assert.equal(closed.wake_check, null);
+    assert.equal(closed.turn_id, null);
     await wakeDue();
     await delay(200);
     assert.equal(await queuedIn(task.child.session_id), 0);
+    const { ensureCrewSchema } = await import('../src/server/crew/schema.ts');
+    await ensureCrewSchema(pool);
+    assert.equal((await taskOf(task.child.session_id)).turn_id, bound);
   });
 
   for (const slug of ['gmail', 'googlecalendar']) {
