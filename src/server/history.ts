@@ -1,6 +1,9 @@
+// Modified by Hesham Salama: see MODIFICATIONS.md
 import { z } from 'zod';
 import type { Pool } from 'pg';
 import { withdrawnSql } from './turn-chain.ts';
+import { noteShownSql } from './crew/bindings.ts';
+import { noteContent, noteOf } from '../shared/crew/notes.ts';
 export function activeThreadSql(alias = 'm') {
   return `${alias}.thread_id=(SELECT th.id FROM threads th WHERE th.owner_id=${alias}.owner_id AND th.archived_at IS NULL)`;
 }
@@ -31,6 +34,13 @@ export interface HistoryMessage {
   match?: boolean;
 }
 
+function enveloped<T extends { role: string; text: string; presentation?: unknown }>(rows: T[]) {
+  return rows.map(({ presentation, ...row }) => {
+    const note = row.role === 'assistant' ? noteOf(presentation) : undefined;
+    return note ? { ...row, text: noteContent(note.from, row.text) } : row;
+  });
+}
+
 export function createHistorySearch({
   pool,
   ownerId,
@@ -44,33 +54,38 @@ export function createHistorySearch({
 }) {
   const kept = (alias: string) =>
     standing ? ` AND NOT (${alias}.role='user' AND ${withdrawnSql(alias)})` : '';
-  return async function search(raw: unknown) {
+  return async function search(raw: unknown, actingTurnId?: string) {
     const { query, before, cursor, from, to, around, order } = inputSchema.parse(raw);
+    const acting = z.uuid().safeParse(actingTurnId).success
+      ? `'${actingTurnId}'::uuid`
+      : 'NULL::uuid';
+    const shown = (alias: string, turn = `${alias}.turn_id`) =>
+      noteShownSql(`${alias}.owner_id`, turn, acting);
     if (around) {
       const { rows } = await pool.query<HistoryMessage>(
         `WITH target AS (
-           SELECT m.created_at,m.id FROM messages m WHERE m.id=$2 AND m.owner_id=$1 AND m.hidden_at IS NULL AND ${activeThreadSql('m')}
+           SELECT m.created_at,m.id FROM messages m WHERE m.id=$2 AND m.owner_id=$1 AND m.hidden_at IS NULL AND ${activeThreadSql('m')} AND ${shown('m')}
            UNION ALL
            (SELECT m.created_at,m.id FROM turns u JOIN messages m ON m.turn_id=u.id AND m.owner_id=u.owner_id AND m.thread_id=u.thread_id
-            WHERE u.id=$2 AND u.owner_id=$1 AND ${activeThreadSql('u')} AND m.hidden_at IS NULL
+            WHERE u.id=$2 AND u.owner_id=$1 AND ${activeThreadSql('u')} AND m.hidden_at IS NULL AND ${shown('u', 'u.id')}
             ORDER BY m.created_at,m.id LIMIT 1)),
          hit AS (SELECT created_at,id FROM target LIMIT 1),
          nearby AS (
-           (SELECT m.* FROM messages m,hit WHERE m.owner_id=$1 AND m.hidden_at IS NULL AND ${activeThreadSql('m')} AND (m.created_at,m.id)<(hit.created_at,hit.id) ORDER BY m.created_at DESC,m.id DESC LIMIT 5)
+           (SELECT m.* FROM messages m,hit WHERE m.owner_id=$1 AND m.hidden_at IS NULL AND ${activeThreadSql('m')} AND ${shown('m')} AND (m.created_at,m.id)<(hit.created_at,hit.id) ORDER BY m.created_at DESC,m.id DESC LIMIT 5)
            UNION ALL (SELECT m.* FROM messages m,hit WHERE m.id=hit.id)
-           UNION ALL (SELECT m.* FROM messages m,hit WHERE m.owner_id=$1 AND m.hidden_at IS NULL AND ${activeThreadSql('m')} AND (m.created_at,m.id)>(hit.created_at,hit.id) ORDER BY m.created_at,m.id LIMIT 5))
+           UNION ALL (SELECT m.* FROM messages m,hit WHERE m.owner_id=$1 AND m.hidden_at IS NULL AND ${activeThreadSql('m')} AND ${shown('m')} AND (m.created_at,m.id)>(hit.created_at,hit.id) ORDER BY m.created_at,m.id LIMIT 5))
          SELECT id,role,CASE WHEN id=(SELECT id FROM hit) THEN text ELSE left(text,6000) END AS text,
-           id<>(SELECT id FROM hit) AND length(text)>6000 AS shortened,turn_id,created_at FROM nearby ORDER BY created_at,id`,
+           id<>(SELECT id FROM hit) AND length(text)>6000 AS shortened,turn_id,created_at,presentation FROM nearby ORDER BY created_at,id`,
         [ownerId, around],
       );
       if (!rows.length) throw new Error('This history result is unavailable.');
-      return { messages: rows, complete: true, totalMatches: 1, nextCursor: null };
+      return { messages: enveloped(rows), complete: true, totalMatches: 1, nextCursor: null };
     }
     const boundary = before
       ? (
           await pool.query<{ at: Date }>(
-            `SELECT m.created_at AS at FROM messages m WHERE m.id=$2 AND m.owner_id=$1 AND m.hidden_at IS NULL AND ${activeThreadSql('m')}
-           UNION ALL SELECT u.created_at FROM turns u WHERE u.id=$2 AND u.owner_id=$1 AND ${activeThreadSql('u')} LIMIT 1`,
+            `SELECT m.created_at AS at FROM messages m WHERE m.id=$2 AND m.owner_id=$1 AND m.hidden_at IS NULL AND ${activeThreadSql('m')} AND ${shown('m')}
+           UNION ALL SELECT u.created_at FROM turns u WHERE u.id=$2 AND u.owner_id=$1 AND ${activeThreadSql('u')} AND ${shown('u', 'u.id')} LIMIT 1`,
             [ownerId, before],
           )
         ).rows[0]
@@ -99,14 +114,14 @@ export function createHistorySearch({
       includeTurns
         ? pool.query(
             `${terms} SELECT u.id,left(u.prompt,200) AS title,u.status,u.source,u.created_at,split_part(u.channel,':',1) AS channel
-       FROM turns u CROSS JOIN terms WHERE ${where('u', 'u.prompt')} ORDER BY ${ordered('u', 'u.prompt')} LIMIT 15`,
+       FROM turns u CROSS JOIN terms WHERE ${where('u', 'u.prompt')} AND ${shown('u', 'u.id')} ORDER BY ${ordered('u', 'u.prompt')} LIMIT 15`,
             values,
           )
         : Promise.resolve({ rows: [] }),
       pool.query<HistoryMessage & { place: string; total: number }>(
         `${terms}, corpus AS (
          SELECT m.id,m.owner_id,m.turn_id,m.role,m.text,m.created_at,to_tsvector('english',m.text) AS v
-         FROM messages m CROSS JOIN terms WHERE ${scope('m')} AND m.hidden_at IS NULL),
+         FROM messages m CROSS JOIN terms WHERE ${scope('m')} AND m.hidden_at IS NULL AND ${shown('m')}),
        docs AS (SELECT corpus.* FROM corpus CROSS JOIN terms WHERE ($2::text IS NULL OR corpus.v @@ terms.q)${kept('corpus')}),
        weights AS (
          SELECT w,ln(1+((SELECT count(*) FROM corpus)-count(*)+0.5)/(count(*)+0.5)) AS idf
@@ -127,7 +142,7 @@ export function createHistorySearch({
     ]);
     if (cursor && !page.rows.length) {
       const { rows } = await pool.query(
-        `${terms} SELECT m.id FROM messages m CROSS JOIN terms WHERE ${where('m', 'm.text')} AND m.hidden_at IS NULL${kept('m')} AND m.id=$7::uuid`,
+        `${terms} SELECT m.id FROM messages m CROSS JOIN terms WHERE ${where('m', 'm.text')} AND m.hidden_at IS NULL${kept('m')} AND ${shown('m')} AND m.id=$7::uuid`,
         [...values, cursor],
       );
       if (!rows.length) throw new Error('This history cursor does not match the search.');
@@ -138,7 +153,7 @@ export function createHistorySearch({
       `WITH terms AS (SELECT replace(plainto_tsquery('english',coalesce($4,''))::text,'&','|')::tsquery AS q),
        thread AS (
          SELECT m.id,m.owner_id,m.role,m.text,m.turn_id,m.created_at,row_number() OVER (ORDER BY m.created_at,m.id) AS n
-         FROM messages m WHERE m.owner_id=$1 AND m.hidden_at IS NULL AND ${activeThreadSql('m')}),
+         FROM messages m WHERE m.owner_id=$1 AND m.hidden_at IS NULL AND ${activeThreadSql('m')} AND ${shown('m')}),
        picked AS (SELECT t.n,ids.place,t.id FROM unnest($2::uuid[]) WITH ORDINALITY ids(id,place) JOIN thread t ON t.id=ids.id),
        shown AS (
          SELECT t.*,bool_or(p.id=t.id) AS match,min(p.place) AS place FROM thread t
@@ -146,14 +161,15 @@ export function createHistorySearch({
        SELECT s.id,s.role,CASE WHEN length(s.text)<=1200 THEN s.text
          ELSE ts_headline('english',s.text,terms.q,'StartSel="",StopSel="",MaxWords=60,MinWords=20,MaxFragments=3,FragmentDelimiter=" … "') END AS text,
          length(s.text)>1200 AS shortened,s.turn_id,s.created_at,
-         split_part(COALESCE(u.channel,'web'),':',1) AS channel,s.match
+         split_part(COALESCE(u.channel,'web'),':',1) AS channel,s.match,
+         (SELECT x.presentation FROM messages x WHERE x.id=s.id AND x.owner_id=$1) AS presentation
        FROM shown s CROSS JOIN terms LEFT JOIN turns u ON u.id=s.turn_id AND u.owner_id=$1
        WHERE TRUE${kept('s')} ORDER BY s.place,s.n`,
       [ownerId, picked.map((row) => row.id), query ? 1 : 0, query ?? null],
     );
     return {
       turns: turns.rows,
-      messages,
+      messages: enveloped(messages),
       complete: !nextCursor,
       totalMatches: page.rows[0]?.total ?? 0,
       nextCursor,

@@ -91,6 +91,7 @@ import {
   bindTurn,
   chatSessionSql,
   continuesIn,
+  conversationNoteTurns,
   memberScopeSql,
   refusedTurns,
   replyVisibleSql,
@@ -103,6 +104,7 @@ import {
   visibleInSql,
   type TurnBinding,
 } from './crew/bindings.ts';
+import { noteContent, noteOf } from '../shared/crew/notes.ts';
 import { chatReactionSql, reactionWakes } from './crew/chats.ts';
 
 const queue = 'thread-drain';
@@ -229,7 +231,7 @@ export interface TurnRef {
   taskMessageId?: string;
 }
 interface EnqueueTurnOptions {
-  source: Exclude<TurnSource, 'user'>;
+  source: Exclude<TurnSource, 'user'> | 'note';
   sourceId?: string;
   channel?: string;
   channelSourceId?: string | null;
@@ -353,6 +355,7 @@ export interface ThreadDependencies {
     text: string,
     before: Date | undefined,
     exclude: string | null,
+    turnId?: string,
   ) => Promise<NonNullable<RuntimeContext['relatedConversation']>>;
   learnedSkills?: () => Promise<RuntimeContext['learnedSkills']>;
   task?: (
@@ -1393,6 +1396,9 @@ export async function clearChatContext(
       previous.abort(clearedIntakeError());
     });
     await cancelTurns(client, thread.id, { sessionId: thread.id, withdrawRequest: false });
+    const notes = await conversationNoteTurns(client, ownerId, thread.id);
+    if (notes.length)
+      await cancelTurns(client, thread.id, { turnIds: notes, withdrawRequest: false });
     const turnId = randomUUID();
     await client.query(
       `INSERT INTO turns(id,owner_id,thread_id,session_id,source,source_id,message_id,prompt,channel,status,finished_at)
@@ -2283,6 +2289,7 @@ async function loadTurnContext(turn: any, dependencies: ThreadDependencies) {
       threadId,
       undefined,
       turn.background ? { turnId: turn.id, sessionId: turn.session_id } : undefined,
+      turn.id,
     ),
     pool.query<{ title: string; status: string; createdAt: Date }>(
       `SELECT COALESCE(title,action) AS title,status,created_at AS "createdAt" FROM approvals
@@ -2296,7 +2303,7 @@ async function loadTurnContext(turn: any, dependencies: ThreadDependencies) {
   const related =
     !turn.background && sourceMessageId && dependencies.recall
       ? await dependencies
-          .recall(String(turn.prompt ?? ''), history.rows[0]?.createdAt, sourceMessageId)
+          .recall(String(turn.prompt ?? ''), history.rows[0]?.createdAt, sourceMessageId, turn.id)
           .catch(() => [])
       : [];
   const timeZone: string | undefined = preference?.time_zone || undefined;
@@ -2800,6 +2807,8 @@ ${withheld}`;
         row.role === 'assistant' ? presentationSchema.safeParse(presentation) : undefined;
       if (visual?.success)
         row.text = [row.text, presentationText(visual.data)].filter(Boolean).join('\n\n');
+      const note = row.role === 'assistant' ? noteOf(presentation) : undefined;
+      if (note) row.text = noteContent(note.from, row.text);
       const choices =
         row.role === 'assistant' ? answerChoicesSchema.safeParse(answerChoices) : undefined;
       if (choices?.success) row.text = questionWithChoices(row.text, choices.data);
@@ -2894,6 +2903,7 @@ ${withheld}`;
     const result = await dependencies.runTurn({
       threadId,
       turnId,
+      ...(fenceToken !== undefined ? { fenceToken } : {}),
       sessionId: turn.session_id,
       resumed: turn.source === 'resume' || Boolean(turn.parent_turn_id),
       prompt: initialPrompt,

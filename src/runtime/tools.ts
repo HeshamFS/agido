@@ -1,7 +1,7 @@
 // Modified by Hesham Salama: see MODIFICATIONS.md
 import { isEnterKey } from '../shared/browser-keys.ts';
 import { listed, outOfScope } from '../shared/crew/scope.ts';
-import { currentAgent, skillAllowed } from './crew/index.ts';
+import { checkedNote, crewTool, currentAgent, skillAllowed } from './crew/index.ts';
 import {
   Kind,
   Type,
@@ -1779,5 +1779,13 @@ export function nodTools(
         throw new Error('Audio generation is not available in this runtime.');
       return context.createAudio(p.text);
     }),
+    ...(context.crew && !turn.execution.parentRunId
+      ? [
+          {
+            ...bind(crewTool, (p) => context.crew!(checkedNote(p))),
+            eager: context.agent?.place === 'note',
+          },
+        ]
+      : []),
   ];
 }

@@ -5,6 +5,7 @@ import { isMessageReaction } from '../shared/emoji.ts';
 import { presentationSchema, presentationText } from '../shared/presentation.ts';
 import type { TrustWords } from './trust-basis.ts';
 import { ownerWordsScope, ownerWordsSql } from './crew/evidence.ts';
+import { noteTurnSql } from './crew/bindings.ts';
 
 export interface OwnerInput {
   id: string | null;
@@ -242,10 +243,10 @@ export async function recentOwnerWords(
      FROM (SELECT id FROM recent UNION SELECT unnest($3::uuid[])) ids
      JOIN messages m ON m.id=ids.id CROSS JOIN cleared
      LEFT JOIN turns u ON u.id=m.turn_id AND u.owner_id=m.owner_id
-     LEFT JOIN LATERAL (SELECT a.id,a.text,a.presentation,${withdrawnSql('a')} AS withdrawn FROM messages a
+     LEFT JOIN LATERAL (SELECT a.id,a.text,a.presentation,${withdrawnSql('a')} AS withdrawn,${noteTurnSql('a.owner_id', 'a.turn_id')} AS note FROM messages a
          WHERE a.id=m.reply_to_message_id AND a.owner_id=$1 AND a.thread_id=$2 AND a.role='assistant'
            AND a.hidden_at IS NULL AND (a.text<>'' OR a.presentation IS NOT NULL) AND ${crew.inside('a')}) explicit ON TRUE
-     LEFT JOIN LATERAL (SELECT a.id,a.text,a.presentation,${withdrawnSql('a')} AS withdrawn FROM messages a
+     LEFT JOIN LATERAL (SELECT a.id,a.text,a.presentation,${withdrawnSql('a')} AS withdrawn,${noteTurnSql('a.owner_id', 'a.turn_id')} AS note FROM messages a
          JOIN turns t ON t.id=a.turn_id AND t.owner_id=a.owner_id
          WHERE m.reply_to_message_id IS NULL AND a.owner_id=$1 AND a.thread_id=$2 AND a.role='assistant'
            AND a.hidden_at IS NULL AND (a.text<>'' OR a.presentation IS NOT NULL)
@@ -253,7 +254,7 @@ export async function recentOwnerWords(
            AND a.created_at>=CASE WHEN m.created_at>=cleared.at THEN cleared.at ELSE '-infinity'::timestamptz END
            AND t.channel IS NOT DISTINCT FROM u.channel AND ${crew.inside('a')}
          ORDER BY a.created_at DESC,a.id DESC LIMIT 1) implicit ON TRUE
-     CROSS JOIN LATERAL (SELECT COALESCE(explicit.id,implicit.id) AS id,COALESCE(explicit.text,implicit.text) AS text,
+     CROSS JOIN LATERAL (SELECT CASE WHEN COALESCE(explicit.note,implicit.note) THEN NULL ELSE COALESCE(explicit.id,implicit.id) END AS id,COALESCE(explicit.text,implicit.text) AS text,
          CASE WHEN explicit.id IS NOT NULL THEN explicit.presentation ELSE implicit.presentation END AS presentation,
          COALESCE(explicit.withdrawn,implicit.withdrawn) AS withdrawn) r
      WHERE m.owner_id=$1 AND m.thread_id=$2 AND m.role='user' AND m.text<>'' AND m.hidden_at IS NULL

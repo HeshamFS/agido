@@ -1,3 +1,4 @@
+// Modified by Hesham Salama: see MODIFICATIONS.md
 import { z } from 'zod';
 import type { InstructionChange } from './owner-instructions.ts';
 import type { PoolClient } from 'pg';
@@ -10,6 +11,8 @@ import type { MemoryUpdate, MemoryView } from '../shared/memory.ts';
 import { memoryFileName, memoryMarkdown } from '../shared/memory-export.ts';
 import { activeThreadSql, createHistorySearch } from './history.ts';
 import { withdrawnSql } from './turn-chain.ts';
+import { noteShownSql, noteTurnSql } from './crew/bindings.ts';
+import { noteContent, noteOf } from '../shared/crew/notes.ts';
 import { createSchedules, type ScheduleDependencies } from './schedules.ts';
 import type { MemoryChange } from './analytics.ts';
 import { modelSelectionInput, type createModelService } from './models.ts';
@@ -291,16 +294,23 @@ export function createPersonalService(dependencies: PersonalDependencies) {
       remembered('forget', 'agent');
       return result;
     }
-    if (action === 'history_search') return searchHistory(args);
+    if (action === 'history_search') return searchHistory(args, provenance?.turnId);
     throw new Error('This personal-data action is not available.');
   }
 
-  async function recall(text: string, before: Date | undefined, exclude: string | null) {
+  async function recall(
+    text: string,
+    before: Date | undefined,
+    exclude: string | null,
+    acting?: string,
+  ) {
     const { rows } = await pool.query(
       `WITH terms AS (SELECT replace(plainto_tsquery('english',$2)::text,'&','|')::tsquery AS q),
        docs AS (
-         SELECT m.id,m.role,m.text,m.created_at,to_tsvector('english',m.text) AS v FROM messages m CROSS JOIN terms
-         WHERE m.owner_id=$1 AND m.role='user' AND m.approval_answer IS NULL AND ${activeThreadSql('m')} AND m.id IS DISTINCT FROM $4::uuid AND NOT ${withdrawnSql('m')}
+         SELECT m.id,m.role,m.text,m.presentation,m.created_at,to_tsvector('english',m.text) AS v FROM messages m CROSS JOIN terms
+         WHERE m.owner_id=$1 AND ${activeThreadSql('m')} AND m.id IS DISTINCT FROM $4::uuid
+           AND ((m.role='user' AND m.approval_answer IS NULL AND NOT ${withdrawnSql('m')})
+             OR (m.role='assistant' AND ${noteTurnSql('m.owner_id', 'm.turn_id')} AND ${noteShownSql('m.owner_id', 'm.turn_id', '$5::uuid')}))
            AND m.created_at>COALESCE((SELECT chat_cleared_at FROM threads WHERE id=m.thread_id AND owner_id=$1),'-infinity')
            AND ($3::timestamptz IS NULL OR m.created_at<$3) AND to_tsvector('english',m.text) @@ terms.q),
        weights AS (
@@ -309,21 +319,27 @@ export function createPersonalService(dependencies: PersonalDependencies) {
          FROM (SELECT DISTINCT lexeme AS w FROM unnest(tsvector_to_array(to_tsvector('english',$2))) lexeme) words
          JOIN docs ON docs.v @@ quote_literal(w)::tsquery GROUP BY w),
        best AS (
-         SELECT d.id,d.role,d.text,d.created_at FROM docs d LEFT JOIN weights ON d.v @@ quote_literal(weights.w)::tsquery
-         GROUP BY d.id,d.role,d.text,d.created_at ORDER BY coalesce(sum(weights.idf),0) DESC,d.created_at DESC LIMIT 6)
+         SELECT d.id,d.role,d.text,d.presentation,d.created_at FROM docs d LEFT JOIN weights ON d.v @@ quote_literal(weights.w)::tsquery
+         GROUP BY d.id,d.role,d.text,d.presentation,d.created_at ORDER BY coalesce(sum(weights.idf),0) DESC,d.created_at DESC LIMIT 6)
        SELECT best.id,best.role,length(best.text)>400 AS shortened,CASE WHEN length(best.text)<=400 THEN best.text
            ELSE ts_headline('english',best.text,terms.q,'StartSel="",StopSel="",MaxWords=50,MinWords=15,MaxFragments=2,FragmentDelimiter=" … "') END AS text,
-         best.created_at AS "createdAt"
+         best.created_at AS "createdAt",best.presentation
        FROM best CROSS JOIN terms ORDER BY best.created_at`,
-      [ownerId, text, before ?? null, exclude],
+      [ownerId, text, before ?? null, exclude, z.uuid().safeParse(acting).success ? acting : null],
     );
-    return rows as Array<{
-      id: string;
-      role: string;
-      text: string;
-      shortened: boolean;
-      createdAt: Date;
-    }>;
+    return (
+      rows as Array<{
+        id: string;
+        role: string;
+        text: string;
+        shortened: boolean;
+        createdAt: Date;
+        presentation: unknown;
+      }>
+    ).map(({ presentation, ...row }) => {
+      const note = noteOf(presentation);
+      return note ? { ...row, text: noteContent(note.from, row.text) } : row;
+    });
   }
 
   async function memoryView(): Promise<MemoryView> {

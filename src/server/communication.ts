@@ -1,3 +1,4 @@
+// Modified by Hesham Salama: see MODIFICATIONS.md
 import type { Pool } from 'pg';
 import { computerInternalArgs, isComputerAction } from './computer-use.ts';
 import { z } from 'zod';
@@ -6,6 +7,7 @@ import type { ApprovalDescription, ApprovalPresentation } from './approvals.ts';
 import type { ChannelPresentation } from './channels.ts';
 import { redactSecretText, withoutSecretKeys } from './redaction.ts';
 import { withdrawnSql } from './turn-chain.ts';
+import { turnConversationSql, visibleInSql } from './crew/bindings.ts';
 import { appPageLinks, appPages } from '../shared/app-links.ts';
 import {
   conversationLanguage,
@@ -234,7 +236,12 @@ export async function loadConversationLanguage(
   threadId: string,
   owner?: { text: string; created_at: Date | string },
   background?: { turnId: string; sessionId: string },
+  actingTurnId?: string,
 ) {
+  const acting = background ? '$5' : '$3';
+  const conversationFilter = actingTurnId
+    ? `AND ${visibleInSql('m.owner_id', 'm.turn_id', 'm.thread_id', turnConversationSql('$1', `${acting}::uuid`, '$2::uuid'))}`
+    : '';
   const receipts = owner
     ? undefined
     : (await pool.query("SELECT to_regclass('chat_verification_submissions') AS name")).rows[0]
@@ -255,18 +262,21 @@ export async function loadConversationLanguage(
          WHERE m.owner_id=$1 AND m.thread_id=$2 AND m.role='user' AND m.text<>'' AND m.hidden_at IS NULL
            AND m.approval_answer IS NULL AND NOT ${withdrawnSql('m')}
            ${receipts ? 'AND NOT EXISTS (SELECT 1 FROM chat_verification_submissions v WHERE v.message_id=m.id)' : ''}
-           ${boundaryFilter}
+           ${boundaryFilter} ${conversationFilter}
          ORDER BY m.created_at DESC,m.id DESC LIMIT 1)`
       } AS owner,
         (SELECT json_build_object('text',m.text,'created_at',m.created_at) FROM messages m
          ${boundaryJoin}
          LEFT JOIN turns u ON u.id=m.turn_id AND u.owner_id=m.owner_id
          WHERE m.owner_id=$1 AND m.thread_id=$2 AND m.role='assistant' AND m.text<>'' AND m.hidden_at IS NULL
-           ${boundaryFilter}
+           ${boundaryFilter} ${conversationFilter}
          ORDER BY m.created_at DESC,m.id DESC LIMIT 1) AS nod`,
-      background
-        ? [ownerId, threadId, background.turnId, background.sessionId]
-        : [ownerId, threadId],
+      [
+        ...(background
+          ? [ownerId, threadId, background.turnId, background.sessionId]
+          : [ownerId, threadId]),
+        ...(actingTurnId ? [actingTurnId] : []),
+      ],
     )
   ).rows[0];
   const sample = {

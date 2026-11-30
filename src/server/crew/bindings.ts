@@ -274,13 +274,15 @@ export async function continuesIn(
   const row = (
     await client.query<{
       agent_id: string | null;
+      place: CrewPlace;
       conversation_id: string;
       origin_conversation_id: string | null;
     }>(
-      'SELECT agent_id,conversation_id,origin_conversation_id FROM crew_turns WHERE owner_id=$1 AND turn_id=$2',
+      'SELECT agent_id,place,conversation_id,origin_conversation_id FROM crew_turns WHERE owner_id=$1 AND turn_id=$2',
       [ownerId, turnId],
     )
   ).rows[0];
+  if (row?.place === 'note') return false;
   const binding = row && {
     conversationId: row.conversation_id,
     originConversationId: row.origin_conversation_id,
@@ -295,3 +297,25 @@ export const otherGroupMemberSql = (owner: string, turn: string, other: string) 
 
 export const chatSessionSql = (owner: string, session: string, thread: string) =>
   `(${session}=${thread} OR EXISTS (SELECT 1 FROM crew_sessions cs WHERE cs.owner_id=${owner} AND cs.session_id=${session} AND cs.kind='chat'))`;
+
+export const noteTurnSql = (owner: string, turn: string) =>
+  `EXISTS (SELECT 1 FROM crew_turns nt WHERE nt.owner_id=${owner} AND nt.turn_id=${turn} AND nt.place='note')`;
+
+export const noteShownSql = (owner: string, turn: string, acting: string) =>
+  `NOT EXISTS (SELECT 1 FROM crew_turns nt WHERE nt.owner_id=${owner} AND nt.turn_id=${turn} AND nt.place='note'
+    AND NOT EXISTS (SELECT 1 FROM crew_turns b WHERE b.owner_id=${owner} AND b.turn_id=${acting}
+      AND b.conversation_id=nt.conversation_id))`;
+
+export async function conversationNoteTurns(
+  client: Query,
+  ownerId: string,
+  conversationId: string,
+) {
+  return (
+    await client.query<{ id: string }>(
+      `SELECT u.id FROM turns u JOIN crew_turns ct ON ct.owner_id=u.owner_id AND ct.turn_id=u.id
+       WHERE u.owner_id=$1 AND ct.place='note' AND ct.conversation_id=$2 AND u.status IN ('queued','running','waiting')`,
+      [ownerId, conversationId],
+    )
+  ).rows.map((row) => row.id);
+}

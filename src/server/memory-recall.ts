@@ -1,3 +1,4 @@
+// Modified by Hesham Salama: see MODIFICATIONS.md
 import { z } from 'zod';
 import type { Pool } from 'pg';
 import type { MemoryCurator } from '../ports/memory-curator.ts';
@@ -161,7 +162,7 @@ export function createMemoryRecall(options: {
         let cursor: string | undefined;
         for (let page = 0; page < 5; page++) {
           signal.throwIfAborted();
-          const result = await search({ query, cursor });
+          const result = await search({ query, cursor }, context.turnId);
           collect(query, result);
           if (!result.nextCursor || messages.size >= 100) break;
           cursor = result.nextCursor;
@@ -170,7 +171,7 @@ export function createMemoryRecall(options: {
       }
     } else {
       signal.throwIfAborted();
-      const results = await Promise.all(queries.map((query) => search({ query })));
+      const results = await Promise.all(queries.map((query) => search({ query }, context.turnId)));
       for (let index = 0; index < queries.length; index++) {
         collect(queries[index], results[index]);
       }

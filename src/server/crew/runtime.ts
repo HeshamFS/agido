@@ -1,7 +1,8 @@
 import type { Pool } from 'pg';
 import { visibleInSql } from './bindings.ts';
 import type { RuntimeAgent } from '../../shared/crew/runtime.ts';
-import { readScope } from '../../shared/crew/scope.ts';
+import { allScope, readScope } from '../../shared/crew/scope.ts';
+import { primaryNoteSender } from '../../shared/crew/notes.ts';
 import type { CrewPlace } from '../../shared/crew/visibility.ts';
 import type { ModelSelection } from '../../shared/models.ts';
 
@@ -48,8 +49,27 @@ export function createCrewRuntime(pool: Pool, ownerId: string) {
     return row?.id ? row : undefined;
   }
 
+  async function primaryNote(turnId: string): Promise<AgentRow | undefined> {
+    const noted = await pool.query(
+      "SELECT 1 FROM crew_turns WHERE owner_id=$1 AND turn_id=$2 AND agent_id IS NULL AND place='note'",
+      [ownerId, turnId],
+    );
+    if (!noted.rowCount) return undefined;
+    return {
+      id: '',
+      name: primaryNoteSender,
+      role: '',
+      persona: '',
+      is_primary: true,
+      scope: allScope,
+      archived: false,
+      model: null,
+      place: 'note',
+    };
+  }
+
   async function agent(turnId: string): Promise<RuntimeAgent | undefined> {
-    const row = await profile(turnId);
+    const row = (await profile(turnId)) ?? (await primaryNote(turnId));
     if (!row) return undefined;
     const roster = (
       await pool.query<{ name: string; role: string }>(
@@ -120,5 +140,11 @@ export function createCrewRuntime(pool: Pool, ownerId: string) {
     return items.filter((item) => (item.id ? visible.has(item.id) : main));
   }
 
-  return { agent, model, visibleTasks, relatedIn };
+  async function active() {
+    return Boolean(
+      (await pool.query('SELECT 1 FROM crew_activation WHERE owner_id=$1', [ownerId])).rowCount,
+    );
+  }
+
+  return { agent, active, model, visibleTasks, relatedIn };
 }

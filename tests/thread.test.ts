@@ -14693,6 +14693,7 @@ test(
           site text, detail text, call_id uuid, run_id uuid, created_at timestamptz DEFAULT now());
         CREATE INDEX turn_events_progress ON turn_events(turn_id,created_at,id) WHERE type IN ('step','steered');
         CREATE TABLE messages(id uuid PRIMARY KEY, owner_id text, turn_id uuid, role text, created_at timestamptz DEFAULT now())`);
+      await (await import('../src/server/crew/schema.ts')).ensureCrewSchema(pool);
       const { createActivity } = await import('../src/server/activity.ts');
       const owner = 'activity-fixture-owner';
       const activity = createActivity({ pool, ownerId: owner, model: () => 'Synthetic Model' });
@@ -15113,6 +15114,7 @@ test(
         CREATE TABLE turn_events(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), turn_id uuid, type text, summary text DEFAULT '',
           site text, detail text, call_id uuid, run_id uuid, created_at timestamptz DEFAULT now());
         CREATE TABLE messages(id uuid PRIMARY KEY, owner_id text, turn_id uuid, role text, created_at timestamptz DEFAULT now())`);
+      await (await import('../src/server/crew/schema.ts')).ensureCrewSchema(pool);
       const threadId = randomUUID();
       const scheduled = randomUUID();
       await pool.query('INSERT INTO threads(id,owner_id,archived_at) VALUES($1,$2,now())', [

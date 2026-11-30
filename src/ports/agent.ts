@@ -111,6 +111,7 @@ export interface RuntimeContext {
   withScope?<T>(name: string, params: unknown, run: () => Promise<T>): Promise<T>;
   threadId: string;
   turnId: string;
+  fenceToken?: number;
   sessionId: string;
   resumed?: boolean;
   contextRestart?: string;
@@ -272,6 +273,7 @@ export interface RuntimeContext {
     ids: string[],
   ): Promise<Map<string, { payload: unknown; expired: boolean }>>;
   task?(input: unknown): Promise<unknown>;
+  crew?(input: { action: 'message'; to: string; text: string }): Promise<unknown>;
   takeMessages?(): Promise<
     Array<{
       id: string;
