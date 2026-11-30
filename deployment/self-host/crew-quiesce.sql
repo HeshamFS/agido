@@ -66,4 +66,27 @@ WHERE EXISTS (
     AND (ct.agent_id IS NOT NULL OR ct.place IN ('group', 'note'))
 );
 
+DO $$
+BEGIN
+  IF to_regclass('schedules') IS NOT NULL
+    AND to_regclass('crew_schedules') IS NOT NULL
+    AND to_regclass('crew_quiesced') IS NOT NULL THEN
+    WITH quiesced AS (
+      UPDATE schedules s
+      SET enabled = false, job_id = NULL, next_run_at = NULL, revision = s.revision + 1
+      FROM crew_schedules cs
+      WHERE cs.owner_id = s.owner_id AND cs.schedule_id = s.id AND s.enabled
+        AND NOT EXISTS (
+          SELECT 1 FROM crew_agents a
+          WHERE a.owner_id = cs.owner_id AND a.id = cs.agent_id AND a.is_primary
+        )
+      RETURNING s.id, s.owner_id
+    )
+    INSERT INTO crew_quiesced(schedule_id, owner_id, at)
+    SELECT id, owner_id, now() FROM quiesced
+    ON CONFLICT (schedule_id) DO UPDATE SET at = EXCLUDED.at;
+  END IF;
+END
+$$;
+
 COMMIT;
