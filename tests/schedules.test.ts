@@ -2522,6 +2522,74 @@ test(
   },
 );
 
+test(
+  'a startup that fails after the job queue started leaves no worker polling',
+  { skip: !process.env.TEST_DATABASE_URL, timeout: 60_000 },
+  async () => {
+    const { runProcess, serviceEnvironment } = await import('../src/providers/process.ts');
+    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+      timeoutMs: 45_000,
+      env: { ...serviceEnvironment(), TEST_DATABASE_URL: process.env.TEST_DATABASE_URL },
+      input: String.raw`
+        import assert from 'node:assert/strict';
+        import { randomUUID } from 'node:crypto';
+        import { mkdtemp, rm } from 'node:fs/promises';
+        import { tmpdir } from 'node:os';
+        import { join } from 'node:path';
+        import pg from 'pg';
+        const repo = process.cwd();
+        const suffix = randomUUID().replaceAll('-', '').slice(0, 16);
+        const schema = 'test_startup_stop_' + suffix;
+        const bossSchema = 'test_startup_stop_boss_' + suffix;
+        const admin = new pg.Pool({ connectionString: process.env.TEST_DATABASE_URL });
+        await admin.query('CREATE SCHEMA ' + schema);
+        const url = new URL(process.env.TEST_DATABASE_URL);
+        url.searchParams.set('options', '-c search_path=' + schema);
+        process.env.DATABASE_URL = url.href;
+        process.env.PGBOSS_SCHEMA = bossSchema;
+        const data = await mkdtemp(join(tmpdir(), 'nod-startup-stop-'));
+        process.env.NOD_DATA_ROOT = data;
+        const { createApplication } = await import(repo + '/src/server/composition.ts');
+        const { pool } = await import(repo + '/src/server/db.ts');
+        const thread = await import(repo + '/src/server/thread.ts');
+        const { fakeComputer, fakeWorkspace } = await import(repo + '/tests/runtime-fixtures.ts');
+        const { createIntegrationFixture } = await import(repo + '/scripts/e2e-fixtures.ts');
+        const queueErrors = [];
+        thread.boss.on('error', (error) => queueErrors.push(error.code));
+        await assert.rejects(
+          createApplication(
+            {
+              agent: { open: async () => { throw new Error('Unused synthetic agent.'); }, dispose() {} },
+              computer: fakeComputer(),
+              workspace: fakeWorkspace(),
+              integrations: createIntegrationFixture('http://localhost:4320').provider,
+              memoryCurator: { id: 'fixture', configured: false, curate: async () => undefined },
+              speech: { id: 'fixture', configured: false, synthesize: async () => { throw new Error('Unused synthetic speech.'); } },
+              keyStore: { id: 'fixture', configured: true, getKey: async () => Buffer.alloc(32, 7) },
+              model: { provider: 'fixture', name: 'fixture', configured: true },
+            },
+            {
+              channels: false,
+              heartbeat: false,
+              starting: (step) => {
+                if (step === 'memory') throw new Error('Synthetic startup failure after the queue started.');
+              },
+            },
+          ),
+          /Synthetic startup failure/,
+        );
+        await pool.end();
+        await admin.query('DROP SCHEMA ' + bossSchema + ' CASCADE; DROP SCHEMA ' + schema + ' CASCADE');
+        await admin.end();
+        await rm(data, { recursive: true, force: true });
+        await new Promise((resolve) => setTimeout(resolve, 3000));
+        assert.deepEqual(queueErrors, []);
+      `,
+    });
+    assert.equal(result.exitCode, 0, result.stderr || result.stdout);
+  },
+);
+
 test('scheduled controls reconcile pause and delete after a client timeout', async (t) => {
   const { JSDOM } = await import('jsdom');
   const dom = new JSDOM('<!doctype html><div id="root"></div>', {

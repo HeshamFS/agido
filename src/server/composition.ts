@@ -766,6 +766,7 @@ export async function createApplication(
       initializeApplication(adapters, options, diagnostics),
     );
   } catch (error) {
+    await stopThreadWorkers().catch(() => {});
     await diagnostics.log?.close().catch(() => {});
     await diagnostics.failures?.close().catch(() => {});
     try {

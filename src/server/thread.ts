@@ -1614,9 +1614,12 @@ export function resumeAfterConnection(turnId: string, service: string) {
   );
 }
 
+const queueFailed = (error: Error) => logFailure('thread_queue_failed', error);
+
 export async function initializeThreads() {
   stopping = false;
-  boss.on('error', (error) => logFailure('thread_queue_failed', error));
+  boss.off('error', queueFailed);
+  boss.on('error', queueFailed);
   await boss.start();
   await boss.createQueue(queue);
 }
