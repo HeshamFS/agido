@@ -1,4 +1,3 @@
-// Modified by Hesham Salama: see MODIFICATIONS.md
 import { createHash } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
@@ -88,6 +87,8 @@ export function registerAudioMessages(app: FastifyInstance, dependencies: AppDep
     const cleanup: Array<() => Promise<void>> = [];
     let submitting = false;
     try {
+      const verificationRequests = (await dependencies.verification?.pending('web')) ?? [];
+      signal.throwIfAborted();
       let recording: { bytes: Buffer; mimeType: string; name: string } | undefined;
       let rawMessage: unknown;
       for await (const part of request.parts({
@@ -131,9 +132,6 @@ export function registerAudioMessages(app: FastifyInstance, dependencies: AppDep
         )
         .parse(rawMessage);
       active.set(controller, input.threadId);
-      const waitingBefore = (await dependencies.verification?.pending('web', input.threadId)) ?? [];
-      const seenBefore = (await dependencies.verification?.eligible(input.threadId)) ?? [];
-      signal.throwIfAborted();
       if (input.text.trim().toLowerCase() === '/clear')
         throw invalid('Send /clear as a text message without a recording.');
       const chatSignal = await messageIntakeSignal(arrival, input);
@@ -188,7 +186,10 @@ export function registerAudioMessages(app: FastifyInstance, dependencies: AppDep
           };
         }
         if (!speech || !speech.transcriptionConfigured) throw new SpeechSetupError();
-        if (!(dependencies.configuration?.() ?? configuration()).llmReady && !waitingBefore.length)
+        if (
+          !(dependencies.configuration?.() ?? configuration()).llmReady &&
+          !verificationRequests.length
+        )
           throw invalid(
             `Connect an AI provider in ${appPages['/settings/models']} before sending a message.`,
           );
@@ -218,16 +219,17 @@ export function registerAudioMessages(app: FastifyInstance, dependencies: AppDep
         throw Object.assign(invalid(messageTooLongError), { code: 'message_too_long' });
       const codeLike =
         classifyVerificationReply(text).kind !== 'ordinary' || Boolean(securityCodeIn(text));
-      const verificationRequestId = input.verificationRequestId;
-      const intakeRequestIds = verificationRequestId
-        ? []
-        : waitingBefore
-            .filter((pending) => !accepted.replyTurnId || pending.turnId === accepted.replyTurnId)
-            .map((pending) => pending.id);
-      if (!verificationRequestId && waitingBefore.length && intakeRequestIds.length !== 1)
-        throw privateConflict(
-          'Reply to the verification request you want to complete and record the code again.',
+      let verificationRequestId = input.verificationRequestId;
+      if (!verificationRequestId && verificationRequests.length) {
+        const eligible = verificationRequests.filter(
+          (pending) => !accepted.replyTurnId || pending.turnId === accepted.replyTurnId,
         );
+        if (eligible.length !== 1)
+          throw privateConflict(
+            'Reply to the verification request you want to complete and record the code again.',
+          );
+        verificationRequestId = eligible[0].id;
+      }
       const persist = async (client: PoolClient, response: SubmitMessageResponse) => {
         signal.throwIfAborted();
         await client.query(
@@ -241,17 +243,14 @@ export function registerAudioMessages(app: FastifyInstance, dependencies: AppDep
       const verification = await dependencies.verification?.accept(text, {
         ...input,
         verificationRequestId,
-        intakeRequestIds,
-        ...(verificationRequestId || input.replyToMessageId ? {} : { seenRequestIds: seenBefore }),
-        ordinaryUnlessWaiting:
-          codeLike && !verificationRequestId && !input.replyToMessageId && !intakeRequestIds.length,
+        receiptOnly: codeLike && !verificationRequestId && !input.replyToMessageId,
         channel: 'web',
         signal,
         persistVerification: persist,
       });
       if (verification) return verification;
       submitting = false;
-      if (verificationRequestId || intakeRequestIds.length)
+      if (verificationRequestId)
         throw privateConflict('This verification request is no longer available.');
       if (!(dependencies.configuration?.() ?? configuration()).llmReady)
         throw invalid(

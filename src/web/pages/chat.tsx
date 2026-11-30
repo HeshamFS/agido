@@ -1399,7 +1399,7 @@ export function Chat({
       classifyVerificationReply(value).kind !== 'ordinary' || Boolean(securityCodeIn(value));
     let privateVerification = Boolean(securityCodeIn(value)) && verificationRequests.length > 0;
     const verificationRequestId =
-      privateVerification && replyId && verificationRequests.length === 1
+      privateVerification && verificationRequests.length === 1
         ? verificationRequests[0].id
         : undefined;
     let verificationStatus: SubmitMessageResponse['verificationStatus'];
