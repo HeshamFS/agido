@@ -49,7 +49,8 @@ This repository is a modified version of [Nod](https://github.com/n8n-io/nod) by
 - `src/web/pages/chat.tsx`: takes an agent: its reads, sends, card choices and Stop use that agent's chat, and it shows only that conversation's activity, without search, voice notes, restart or the first-run welcome; given a group it reads, sends and chooses with the group's id, its Stop stops that group's work, and it has no `/clear`; an archived agent's chat is read-only; its payment forms open with that agent's chat; the main chat shows a delegated task as a row naming its agent with a link to that agent's chat; a note's presentation is never read as a card or choice.
 - `src/shared/contracts.ts`: a message, a task and a turn can name the agent that did the work, and a message can be marked as shown through a delegation; a message's presentation can be a note from another agent.
 - `src/web/components/action-card.tsx`: an approval card of work delegated to an agent shows no buttons in the main chat and links to the agent's chat.
-- `src/web/components/composer.tsx`: voice notes can be switched off and the stop button renamed; only the composer of the visible chat takes a file sent with Add to message.
+- `src/web/components/file-actions.tsx`: Add to message names the chat it started in (main, an agent or a group), so the file reaches only that chat's draft.
+- `src/web/components/composer.tsx`: voice notes can be switched off and the stop button renamed; only the visible chat's composer, and only the one named by the file's chat, takes a file sent with Add to message.
 - `src/server/agent-reactions.ts`: an agent reacts only to owner messages of its own conversation.
 - `src/server/chat-verification.ts`: a security code and the pending payment list reach only payment requests whose work belongs to the chat the code was typed or spoken in.
 - `src/web/pages/payment.tsx`: the payment form sends the chat it was opened from when it reads and submits a request.

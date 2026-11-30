@@ -7366,7 +7366,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
         assert.equal(recorded.track.stopped, false);
         assert.equal(currentText, 'Keep this synthetic draft');
         await act(async () =>
-          window.dispatchEvent(new CustomEvent('nod:attach-artifact', { detail: artifact })),
+          window.dispatchEvent(new CustomEvent('nod:attach-artifact', { detail: { artifact } })),
         );
         result = { sent: false, restoreText: true };
         delayStop = true;
@@ -9411,12 +9411,29 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
         await wait(100);
         assert.equal(files('main'), 0);
         assert.equal(files('group'), 0);
-        const added = reuseFile({ id: artifactId, name: 'synthetic.pdf', mimeType: 'application/pdf', size: 10,
-          url: '/api/artifacts/' + artifactId });
-        assert.equal(added, true);
+        const item = (id) => ({ id, name: 'synthetic.pdf', mimeType: 'application/pdf', size: 10,
+          url: '/api/artifacts/' + id });
+        const groupKey = 'group:' + group.id;
+        assert.equal(reuseFile(item(artifactId), 'message', undefined, groupKey), true);
         await wait(100);
         assert.equal(files('group'), 1, 'the open group draft takes the file');
         assert.equal(files('main'), 0, 'the hidden main chat’s draft stays empty');
+        const other = '00000000-0000-4000-8000-000000000c03';
+        window.dispatchEvent(new CustomEvent('nod:attach-artifact', { detail: { artifact: item(other) } }));
+        await wait(100);
+        assert.equal(files('group'), 1, 'an event without a chat is ignored by a group');
+        const third = '00000000-0000-4000-8000-000000000c04';
+        await act(async () => root.render(createElement('div', null,
+          createElement('section', { 'data-chat': 'main' },
+            createElement(Chat, { ...props, state: state('main'), visible: true })),
+          createElement('section', { 'data-chat': 'group' },
+            createElement(Chat, { ...props, state: state('group'), agent: group, conversationId: 'group',
+              visible: false })))));
+        await wait(100);
+        assert.equal(reuseFile(item(third), 'message', undefined, groupKey), true);
+        await wait(100);
+        assert.equal(files('main'), 0, 'a file from the group never lands in the main chat after a switch');
+        assert.equal(files('group'), 1, 'and the hidden group draft does not take it either');
       } finally {
         await act(async () => root.unmount());
         dom.window.close();

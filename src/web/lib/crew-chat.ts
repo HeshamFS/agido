@@ -17,6 +17,15 @@ export function chatSource(agent?: ChatAgent) {
   return agent.group ? { groupId: agent.id } : { agentId: agent.id };
 }
 
+export function chatKey(agent?: ChatAgent) {
+  if (!agent) return 'main';
+  return `${agent.group ? 'group' : 'agent'}:${agent.id}`;
+}
+
+export function useChatKey() {
+  return chatKey(useContext(ChatAgentContext));
+}
+
 export function useChatAgentSource() {
   return chatSource(useContext(ChatAgentContext));
 }

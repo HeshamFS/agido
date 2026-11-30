@@ -98,11 +98,13 @@ interface ComposerProps {
   stopping?: boolean;
   voiceNotes?: boolean;
   stopLabel?: string;
+  chatKey?: string;
 }
 
 export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Composer(
   {
     active = true,
+    chatKey = 'main',
     ready,
     busy = false,
     text,
@@ -165,8 +167,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const fileInput = useRef<HTMLInputElement>(null);
   const sendButton = useRef<HTMLButtonElement>(null);
   const form = useRef<HTMLFormElement>(null);
-  const attachable = useRef(active);
-  attachable.current = active;
+  const attachable = useRef({ active, chatKey });
+  attachable.current = { active, chatKey };
   const mounted = useRef(true);
   const attachmentValues = useRef<DraftAttachment[]>([]);
   const uploads = useRef(new Set<AbortController>());
@@ -301,8 +303,11 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   }, [draftKey, text, replyTo, attachments, privateReply, editor]);
   useEffect(() => {
     const receive = (event: Event) => {
-      if (!attachable.current) return;
-      const item = (event as CustomEvent<ImagePreview>).detail;
+      const { active: open, chatKey: own } = attachable.current;
+      const { artifact: item, chat } = (
+        event as CustomEvent<{ artifact?: ImagePreview; chat?: string }>
+      ).detail;
+      if (!open || (chat ?? 'main') !== own) return;
       if (!item || !validArtifact(item.url)) return;
       const artifact = artifactFromPreview(item);
       if (
@@ -982,7 +987,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
             event.stopPropagation();
             try {
               const item = JSON.parse(internal);
-              if (item && validArtifact(item.url)) reuseFile(item, 'composer');
+              if (item && validArtifact(item.url)) reuseFile(item, 'composer', undefined, chatKey);
             } catch {}
             return;
           }

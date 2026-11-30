@@ -1,3 +1,4 @@
+// Modified by Hesham Salama: see MODIFICATIONS.md
 import { useEffect, useRef, useState } from 'react';
 import * as Popover from '@radix-ui/react-popover';
 import { Copy, Download, List, Plus } from './icons';
@@ -11,15 +12,17 @@ import { Button } from './ui';
 import { analyticsForCurrentSession } from '../lib/analytics';
 import { attachmentKind } from '../lib/attachment-kind';
 import { actionMenuTabTarget } from './action-menu';
+import { useChatKey } from '../lib/crew-chat';
 
 export function reuseFile(
   item: ImagePreview,
   location: 'message' | 'drawer' | 'commands' | 'composer',
   capture = analyticsForCurrentSession(),
+  chat?: string,
 ) {
   const artifact = artifactFromPreview(item);
   if (!ownedArtifactUrl(artifact.url)) return false;
-  window.dispatchEvent(new CustomEvent('nod:attach-artifact', { detail: artifact }));
+  window.dispatchEvent(new CustomEvent('nod:attach-artifact', { detail: { artifact, chat } }));
   capture('artifact_action', {
     kind: attachmentKind(artifact.mimeType, artifact.name) ?? 'file',
     location,
@@ -55,6 +58,7 @@ export function FileActions({
   item: ImagePreview;
   location?: 'message' | 'drawer';
 }) {
+  const chat = useChatKey();
   const artifact = artifactFromPreview(item);
   const kind = attachmentKind(item.mimeType ?? '', item.name) ?? 'file';
   const actions = useRef<HTMLSpanElement>(null);
@@ -118,7 +122,7 @@ export function FileActions({
   if (!ownedArtifactUrl(artifact.url)) return null;
   async function run(action: string, origin?: HTMLElement, capture = analyticsForCurrentSession()) {
     if (action === 'reuse') {
-      reuseFile(item, location, capture);
+      reuseFile(item, location, capture, chat);
       return;
     }
     focusOrigin.current = origin ?? null;
@@ -170,7 +174,7 @@ export function FileActions({
             size="icon"
             aria-label={`Use ${item.name} in message`}
             title="Add to message"
-            onClick={() => reuseFile(item, location)}
+            onClick={() => reuseFile(item, location, undefined, chat)}
           >
             <Plus size={15} />
           </Button>

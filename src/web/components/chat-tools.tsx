@@ -20,7 +20,7 @@ import { ownedArtifactUrl, type ImagePreview } from './attachment-images';
 import { reuseFile } from './file-actions';
 import { Button, Dialog, DialogContent, DialogTitle, SearchField, Skeleton } from './ui';
 import { ArrowUpRight, Search } from './icons';
-import { chatPath, type ChatAgent } from '../lib/crew-chat';
+import { chatKey, chatPath, type ChatAgent } from '../lib/crew-chat';
 
 const markdown = unified().use(remarkParse);
 
@@ -164,7 +164,7 @@ export function ChatTools({
             id: 'reuse',
             label: 'Use selected file in message',
             action: (capture: ReturnType<typeof analyticsForCurrentSession>) =>
-              reuseFile(selectedFile, 'commands', capture),
+              reuseFile(selectedFile, 'commands', capture, chatKey(chat)),
           },
         ]
       : []),
