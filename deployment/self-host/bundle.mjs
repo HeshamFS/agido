@@ -1,3 +1,4 @@
+// Modified by Hesham Salama: see MODIFICATIONS.md
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
@@ -63,6 +64,7 @@ const files = [
   'backup.sh',
   'restore.sh',
   'install.sh',
+  'crew-quiesce.sql',
 ];
 await Promise.all(files.map((file) => copyFile(join(directory, file), join(bundle, file))));
 await writeFile(join(bundle, 'source-revision'), `${revision}\n`);

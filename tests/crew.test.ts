@@ -13,7 +13,7 @@ import type {
   RuntimeContext,
 } from '../src/ports/agent.ts';
 import { get, type IncomingMessage } from 'node:http';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createAgentRuntime } from '../src/runtime/index.ts';
 import { createSkillLibrary } from '../src/providers/pi/skills.ts';
 import { coreSkills } from '../src/runtime/prompt.ts';
@@ -33,6 +33,52 @@ import { appPagePath } from '../src/shared/app-links.ts';
 import { analyticsRoute } from '../src/web/lib/analytics-privacy.ts';
 
 type Reply = { statusCode: number; json(): any; body: string };
+
+test('a scope edit waits for a reader the last writer woke, whatever the id spelling', async () => {
+  const { exclusiveScope, sharedScope, busyScopeError } =
+    await import('../src/server/crew/scope-gate.ts');
+  const key = randomUUID();
+  let releaseWriter!: () => void;
+  const writer = exclusiveScope(
+    key,
+    () =>
+      new Promise<void>((resolve) => {
+        releaseWriter = resolve;
+      }),
+  );
+  let entered!: () => void;
+  const reading = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  let releaseReader!: () => void;
+  const reader = sharedScope(key, () => {
+    entered();
+    return new Promise<void>((resolve) => {
+      releaseReader = resolve;
+    });
+  });
+  releaseWriter();
+  await writer;
+  await reading;
+  let edited = false;
+  const edit = exclusiveScope(
+    key,
+    async () => {
+      edited = true;
+    },
+    1000,
+  );
+  await delay(50);
+  assert.equal(edited, false);
+  await assert.rejects(
+    exclusiveScope(key.toUpperCase(), async () => 'edited', 50),
+    { message: busyScopeError },
+  );
+  releaseReader();
+  await reader;
+  await edit;
+  assert.equal(edited, true);
+});
 
 test('only the primary agent is offered the desktop, settings and memory-control tools', async () => {
   const offered = async (agent?: RuntimeAgent) => {
@@ -544,11 +590,12 @@ test(
           .replace('  await ensureCrewSchema(pool);\n', '')
           .replace(
             "from 'pg'",
-            `from '${createRequire(join(process.cwd(), 'package.json')).resolve('pg')}'`,
+            `from '${pathToFileURL(createRequire(join(process.cwd(), 'package.json')).resolve('pg')).href}'`,
           )
           .replaceAll(
             /from '\.\/([^']+)'/g,
-            `from '${process.cwd().replaceAll('\\', '/')}/src/server/$1'`,
+            (_match, name) =>
+              `from '${pathToFileURL(join(process.cwd(), 'src', 'server', name)).href}'`,
           );
         assert.doesNotMatch(source, /ensureCrewSchema|crew\//);
         const script = join(root, 'baseline-db.mts');
@@ -2241,6 +2288,29 @@ async function turnBindingCases(
     const primaryTurn = await queued({ agent: null, conversation: threadId });
     const agentApproval = await seedApproval(threadId, agentTurn, 'Agent');
     const primaryApproval = await seedApproval(threadId, primaryTurn, 'Primary');
+    await seedMessage(threadId, agentTurn, 'user', 'You can send the landlord reply now.');
+    const neighbour = `crew-neighbour-${randomUUID()}`;
+    const [quietThread, quietTurn] = [randomUUID(), randomUUID()];
+    await pool.query('INSERT INTO threads(id,owner_id) VALUES($1,$2)', [quietThread, neighbour]);
+    await pool.query(
+      `INSERT INTO turns(id,owner_id,thread_id,session_id,source,prompt,status)
+       VALUES($1,$2,$3,$3,'user','Synthetic main chat','succeeded')`,
+      [quietTurn, neighbour, quietThread],
+    );
+    await pool.query(
+      `INSERT INTO crew_turns(turn_id,owner_id,agent_id,place,conversation_id) VALUES($1,$2,NULL,'chat',$3)`,
+      [quietTurn, neighbour, quietThread],
+    );
+    await pool.query(
+      `INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id) VALUES($1,$2,'user','Synthetic main chat',$3,$4)`,
+      [randomUUID(), neighbour, quietThread, quietTurn],
+    );
+    const boundaries = async (id: string) =>
+      (await pool.query('SELECT chat_cleared_at,chat_restarted_at FROM threads WHERE id=$1', [id]))
+        .rows[0] as { chat_cleared_at: Date | null; chat_restarted_at: Date | null };
+    const runs = async () =>
+      Number((await pool.query('SELECT count(*) FROM crew_quiesce_runs')).rows[0].count);
+    const before = await runs();
     const restore = await refusal('turns', 'UPDATE');
     try {
       await assert.rejects(run());
@@ -2249,12 +2319,25 @@ async function turnBindingCases(
     }
     assert.equal(await approvalStatus(agentApproval), 'pending');
     assert.equal((await statusOf(agentTurn)).status, 'queued');
+    assert.equal(await runs(), before);
+    assert.equal((await boundaries(threadId)).chat_cleared_at, null);
     await run();
+    assert.equal(await runs(), before + 1);
+    const cleared = await boundaries(threadId);
+    assert.ok(cleared.chat_cleared_at && cleared.chat_restarted_at);
+    assert.deepEqual(await boundaries(quietThread), {
+      chat_cleared_at: null,
+      chat_restarted_at: null,
+    });
     assert.equal((await statusOf(agentTurn)).status, 'cancelled');
     assert.equal((await statusOf(groupTurn)).status, 'cancelled');
     assert.equal(await approvalStatus(agentApproval), 'expired');
     assert.equal((await statusOf(primaryTurn)).status, 'queued');
     assert.equal(await approvalStatus(primaryApproval), 'pending');
+    await run();
+    assert.equal(await runs(), before + 2);
+    for (const table of ['messages', 'crew_turns', 'turns', 'threads'])
+      await pool.query(`DELETE FROM ${table} WHERE owner_id=$1`, [neighbour]);
   });
 
   const arrivals = new Map<string, ReturnType<typeof deferred<RuntimeContext>>>();
@@ -4615,6 +4698,34 @@ async function agentChatCases(
       `UPDATE tasks SET wake_check='{"kind":"url_change","target":"https://example.com"}' WHERE id=$1`,
       [task.task.id],
     );
+    const bound = (await taskOf(task.child.session_id)).turn_id;
+    const neighbour = `crew-neighbour-${randomUUID()}`;
+    const [neighbourThread, neighbourTurn, neighbourTask] = [
+      randomUUID(),
+      randomUUID(),
+      randomUUID(),
+    ];
+    await pool.query('INSERT INTO threads(id,owner_id) VALUES($1,$2)', [
+      neighbourThread,
+      neighbour,
+    ]);
+    await pool.query(
+      `INSERT INTO turns(id,owner_id,thread_id,session_id,source,prompt,status)
+       VALUES($1,$2,$3,$4,'task','Synthetic neighbour task','succeeded')`,
+      [neighbourTurn, neighbour, neighbourThread, neighbourTask],
+    );
+    await pool.query(
+      `INSERT INTO crew_turns(turn_id,owner_id,agent_id,place,conversation_id) VALUES($1,$2,$3,'task',$4)`,
+      [neighbourTurn, neighbour, randomUUID(), neighbourThread],
+    );
+    await pool.query(
+      `INSERT INTO tasks(id,owner_id,turn_id,session_id,title,done_when,now_text,state)
+       VALUES($1,$2,$3,$1,'Synthetic neighbour task','Done','Working','done')`,
+      [neighbourTask, neighbour, neighbourTurn],
+    );
+    const neighbourLink = async () =>
+      (await pool.query('SELECT turn_id FROM tasks WHERE id=$1', [neighbourTask])).rows[0]
+        .turn_id as string | null;
     const client = await pool.connect();
     try {
       await client.query(quiesce);
@@ -4628,9 +4739,24 @@ async function agentChatCases(
     assert.equal(closed.state, 'cancelled');
     assert.equal(closed.next_check, null);
     assert.equal(closed.wake_check, null);
+    assert.equal(closed.turn_id, null);
     await wakeDue();
     await delay(200);
     assert.equal(await queuedIn(task.child.session_id), 0);
+    assert.equal(await neighbourLink(), null);
+    const { ensureCrewSchema, initializeCrew } = await import('../src/server/crew/schema.ts');
+    await ensureCrewSchema(pool);
+    assert.equal((await taskOf(task.child.session_id)).turn_id, null);
+    await initializeCrew(pool, ownerId);
+    assert.equal((await taskOf(task.child.session_id)).turn_id, bound);
+    assert.equal(await neighbourLink(), null);
+    await initializeCrew(pool, neighbour);
+    assert.equal(await neighbourLink(), neighbourTurn);
+    await pool.query('DELETE FROM crew_quiesced_tasks WHERE owner_id=$1', [neighbour]);
+    await pool.query('DELETE FROM tasks WHERE owner_id=$1', [neighbour]);
+    await pool.query('DELETE FROM crew_turns WHERE owner_id=$1', [neighbour]);
+    await pool.query('DELETE FROM turns WHERE owner_id=$1', [neighbour]);
+    await pool.query('DELETE FROM threads WHERE owner_id=$1', [neighbour]);
   });
 
   for (const slug of ['gmail', 'googlecalendar']) {

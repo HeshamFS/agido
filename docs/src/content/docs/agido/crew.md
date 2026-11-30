@@ -120,3 +120,44 @@ Each card shows **This month** with what the agent's work cost since the start o
 ## Archive and restore
 
 **Archive** in an agent's editor first stops all of its work, as Stop does, then removes it from the active list and shows it under **Archived**. An archived agent's chat stays readable but takes no new messages, and nothing can start work for it. An archived agent's name can be used again. **Restore** brings it back, unless another active agent now has its name.
+
+## Roll back to a version without crew
+
+Don't point an older version at an upgraded database without these steps. An older version doesn't know about agent work, so it could run an agent's task or approval as if it were yours. The steps below make the upgraded data safe for it. Your messages stay in the database, but the main chat starts with a cleared context, as after `/clear`, and stays cleared if you later upgrade to a version with crew again. They apply only to a self-hosted installation that uses the bundled PostgreSQL service, and the commands run from the folder that holds your `compose.yaml`, `.env` and `crew-quiesce.sql`. Every bundle includes `crew-quiesce.sql`. If your installation sets `DATABASE_URL` to an external database, these steps don't apply: restore the pre-upgrade database and the matching Nod data volumes with your own restore procedure, then start the older revision that matches them. The bundled `restore.sh` command works only with the bundled PostgreSQL service.
+
+1. Back up first. Give the backup a new, absolute folder path, as in [Back up](/deploy/server-operations/#back-up):
+
+   ```sh title="Terminal"
+   sh backup.sh /absolute/path/to/new-backup-directory
+   ```
+
+   Go on only after the command succeeds, and keep the backup folder. If anything goes wrong later, restore it into a fresh installation as described in [Back up and update a server](/deploy/server-operations/).
+
+2. With the new version still installed, stop the server so no new work starts, then run the quiesce script against the database. The script runs in one transaction: it either completes or changes nothing.
+
+   ```sh title="Terminal"
+   docker compose --file compose.yaml --env-file .env stop server \
+     && docker compose --file compose.yaml --env-file .env exec -T postgres \
+       psql -U nod -d nod -v ON_ERROR_STOP=1 -f - < crew-quiesce.sql
+   ```
+
+   Keep the server stopped from here until the previous version is installed. Go on only if this command exits without an error.
+
+   If it reports an error, the script may still have committed, for example when the connection broke after the database finished. Keep the server stopped and check which happened:
+
+   ```sh title="Terminal"
+   docker compose --file compose.yaml --env-file .env exec -T postgres psql -U nod -d nod -c "SELECT CASE WHEN to_regclass('crew_quiesce_runs') IS NULL THEN NULL ELSE (xpath('/row/at/text()', query_to_xml('SELECT max(at) AS at FROM crew_quiesce_runs', false, true, '')))[1]::text END AS last_quiesce"
+   ```
+
+   - If `last_quiesce` shows the time you just ran the script, it committed. Continue with step 3, or, to stay on the current version, restore the backup from step 1 into a fresh installation.
+   - If `last_quiesce` is empty or older, nothing was changed. Start the current version again with `docker compose --file compose.yaml --env-file .env start server` and stop here.
+
+   The script touches only work that belongs to an agent chat, a group chat or a note. It cancels each such task that is still open, expires each approval that is still waiting for your answer, closes each choice card that is still open, and cancels each such reply that is queued, running or waiting. It also unlinks every such task, open or finished, from the work that ran it, so the older version can't reopen it. It records each link in the `crew_quiesced_tasks` table, and a version with crew links the tasks again when it starts. It clears the chat context, as `/clear` does, of every thread that has agent, group or note messages, which is the main chat of each owner who used crew. Words you typed in an agent chat then don't count as instructions in the main chat. The cleared context stays after a later upgrade to a version with crew, and the messages stay in the database. It records the run in the `crew_quiesce_runs` table. It does not delete anything, and it doesn't stop your main-chat work. It applies to the whole installation, so it affects every owner's agent work.
+
+3. Only after the quiesce script succeeded, install the previous version's bundle, as in [Update a bundle](/deploy/server-operations/#update-a-bundle).
+
+4. Open Nod and check what you see:
+   - The main chat starts with a cleared context, as after `/clear`. Earlier messages, from the main chat and from agent chats, are no longer shown there or read as your instructions. They stay in the database.
+   - No agent task or approval can run. The cancelled and expired ones stay in the database.
+   - A reply or reaction to an agent's message starts new work in the main chat. It doesn't reopen the agent's task.
+   - The crew tables stay in the database. If you upgrade to a version with crew again, your agents and their tasks are used again. Each chat, the main chat and agent chats alike, then shows and remembers only the messages from after the rollback.

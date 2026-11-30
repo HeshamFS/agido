@@ -3,7 +3,7 @@ import type { Pool } from 'pg';
 import { createAgentSchema, seenSchema, updateAgentSchema } from '../../shared/crew/contract.ts';
 import { markSeen } from './attention.ts';
 import { createAgentControls, type AgentControlDependencies } from './chats.ts';
-import { createCrewStore, type CrewReaders } from './store.ts';
+import { createCrewStore, isAgentId, type CrewReaders } from './store.ts';
 import { exclusiveScope } from './scope-gate.ts';
 
 export async function registerCrew(
@@ -35,6 +35,8 @@ export async function registerCrew(
   }));
   app.post('/api/crew/agents/:id/archive', async (request) => {
     const id = identifier(request);
+    if (!isAgentId(id))
+      throw Object.assign(new Error('This agent does not exist.'), { statusCode: 404 });
     return {
       agent: controls
         ? await exclusiveScope(id, () =>
