@@ -1259,7 +1259,7 @@ export async function cancelTurns(
     scope.turnIds ?? null,
   ];
   const candidates = await client.query<{ id: string; live: boolean; owned: boolean }>(
-    `SELECT u.id,u.status<>'waiting' OR NOT ${laterSupersedingTurnSql} AS live,u.status<>'queued' AS owned FROM turns u
+    `SELECT u.id,u.status<>'waiting' OR NOT ${withMemberSupersession(laterSupersedingTurnSql, laterSupersedingTurnSql)} AS live,u.status<>'queued' AS owned FROM turns u
      WHERE u.thread_id=$1 AND u.owner_id=$2 AND ($3::uuid IS NULL OR u.session_id=$3) AND (NOT $4 OR u.session_id<>$1) AND ($5::uuid[] IS NULL OR u.id=ANY($5::uuid[])) AND u.status IN ('queued','running','waiting')`,
     values,
   );

@@ -377,6 +377,11 @@ export const actingSeesSql = (owner: string, turn: string, thread: string, actin
          OR (ab.origin_conversation_id IS NOT NULL AND ${visibleInSql(owner, turn, thread, 'ab.origin_conversation_id')})))
    END`;
 
+export const sameGroupMemberSql = (owner: string, turn: string, acting: string) =>
+  `NOT EXISTS (SELECT 1 FROM crew_turns actor WHERE actor.owner_id=${owner} AND actor.turn_id=${acting} AND actor.place='group'
+    AND NOT EXISTS (SELECT 1 FROM crew_turns target WHERE target.owner_id=actor.owner_id AND target.turn_id=${turn}
+      AND target.place='group' AND target.conversation_id=actor.conversation_id AND target.agent_id=actor.agent_id))`;
+
 export const noteTurnSql = (owner: string, turn: string) =>
   `EXISTS (SELECT 1 FROM crew_turns nt WHERE nt.owner_id=${owner} AND nt.turn_id=${turn} AND nt.place='note')`;
 

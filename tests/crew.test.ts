@@ -11640,6 +11640,129 @@ async function noteCases(
       assert.equal((await request('POST', `/api/crew/groups/${named.id}/archive`)).statusCode, 200);
     });
 
+    await groupTest(
+      'Stop withdraws a waiting member’s request after another member’s turn',
+      async () => {
+        behaviours.set('Grp authority ask', async (entry) => {
+          if (entry.place === 'group')
+            await tool(entry, 'ask_user', {
+              question: 'Synthetic question: which landlord address?',
+            });
+        });
+        for (const [label, stop] of [
+          ['group Stop', () => request('POST', `/api/crew/groups/${group.id}/stop`)],
+          ['agent Stop', () => request('POST', `/api/crew/agents/${writer}/stop`)],
+        ] as const) {
+          const text = `@Writer Grp authority ask: send the landlord the ${label} reply`;
+          const asked = await said(text);
+          assert.equal((await settledTurn(asked.turnId)).status, 'waiting', label);
+          await finished((await said(`@Job Hunter Grp later work after ${label}`)).turnId);
+          const stopped = await stop();
+          assert.equal(stopped.statusCode, 200, stopped.body);
+          assert.deepEqual(
+            (await pool.query('SELECT status,withdrawn FROM turns WHERE id=$1', [asked.turnId]))
+              .rows[0],
+            { status: 'cancelled', withdrawn: true },
+            label,
+          );
+          const marker = `Grp authority check after ${label}`;
+          behaviours.set(marker, async (entry) => {
+            if (entry.place === 'group')
+              await outcome(() =>
+                contexts.get(entry.turnId)!.integration('GMAIL_SEND_EMAIL', email),
+              );
+          });
+          const before = reviews.length;
+          await finished((await said(`@Writer ${marker}`)).turnId);
+          assert.ok(reviews.length > before, label);
+          const heard = reviews.at(-1)!.userMessages as Array<{
+            text: string;
+            canAuthorize?: boolean;
+          }>;
+          assert.ok(
+            !heard.some((message) => message.text === text && message.canAuthorize !== false),
+            `${label}: the stopped request still authorizes Writer`,
+          );
+        }
+      },
+    );
+
+    await groupTest('a member reacts only to the messages addressed to it', async () => {
+      const addressed = await said('@Writer Grp reaction target');
+      await finished(addressed.turnId);
+      const reactionOf = async () =>
+        (
+          await pool.query(
+            'SELECT assistant_reaction,assistant_reacted_at FROM messages WHERE id=$1',
+            [addressed.messageId],
+          )
+        ).rows[0] as { assistant_reaction: string | null; assistant_reacted_at: Date | null };
+      behaviours.set('Grp foreign reaction', async (entry) => {
+        if (entry.place === 'group')
+          await tool(entry, 'react_to_message', {
+            messageId: addressed.messageId,
+            reaction: entry.prompt.includes('remove') ? null : '👍',
+          });
+      });
+      behaviours.set('Grp own reaction', async (entry) => {
+        if (entry.place === 'group')
+          await tool(entry, 'react_to_message', {
+            messageId: addressed.messageId,
+            reaction: '👌',
+          });
+      });
+      await finished((await said('@Job Hunter Grp foreign reaction set')).turnId);
+      assert.deepEqual(await reactionOf(), {
+        assistant_reaction: null,
+        assistant_reacted_at: null,
+      });
+      await finished((await said('@Writer Grp own reaction')).turnId);
+      const own = await reactionOf();
+      assert.ok(own.assistant_reaction, 'Writer reacts to its own addressed message');
+      await finished((await said('@Job Hunter Grp foreign reaction remove')).turnId);
+      assert.deepEqual(await reactionOf(), own);
+    });
+
+    await groupTest('a stopped member’s browser is never cleared under its successor', async () => {
+      const hold = await holdIn('Writer', 'Grp browser owner hold');
+      behaviours.set('Grp browser successor', held);
+      const successor = await said('@Job Hunter Grp browser successor');
+      heldTurns.add(successor.turnId);
+      const clearedBefore = clearedBrowsers.length;
+      const blocker = await pool.connect();
+      let stopping: Promise<Reply> | undefined;
+      try {
+        await blocker.query('BEGIN');
+        await lockKey(blocker, `browser:${ownerId}:${room}`);
+        stopping = request('POST', `/api/crew/agents/${writer}/stop`);
+        await running(successor.turnId);
+        await until(
+          async () =>
+            (
+              await pool.query(
+                `SELECT count(*)::int AS n FROM pg_stat_activity
+                 WHERE datname=current_database() AND wait_event_type='Lock' AND query ILIKE '%nod_locks%'`,
+              )
+            ).rows[0].n as number,
+          (waiting) => waiting >= 1,
+          'the browser cleanup waiting',
+        );
+        await blocker.query('COMMIT');
+      } catch (error) {
+        await blocker.query('ROLLBACK');
+        throw error;
+      } finally {
+        blocker.release();
+      }
+      const stopped = await stopping!;
+      assert.equal(stopped.statusCode, 200, stopped.body);
+      assert.equal((await statusOf(hold.turnId)).status, 'cancelled');
+      assert.ok(
+        !clearedBrowsers.slice(clearedBefore).includes(room),
+        'the successor’s browser was cleared',
+      );
+    });
+
     await groupTest('a message waiting on a group change is refused once it closed', async () => {
       const made = await request('POST', '/api/crew/groups', {
         name: 'Grp Race Room',

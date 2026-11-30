@@ -107,6 +107,9 @@ test('the first mentioned member answers, otherwise the replied member or the le
     { id: 'job', name: 'Job' },
     { id: 'inbox', name: 'Inbox' },
     { id: 'sigma', name: 'ΟΣ' },
+    { id: 'sage', name: 'Sage' },
+    { id: 'cafe', name: 'Café' },
+    { id: 'cafe-composed', name: 'Café' },
   ];
   const cases: Array<[string, string[], string | null, string]> = [
     ['@Writer tighten the second paragraph', ['writer', 'hunter'], null, 'writer'],
@@ -123,6 +126,11 @@ test('the first mentioned member answers, otherwise the replied member or the le
     ['@Writers is no member', ['writer', 'hunter'], null, 'lead'],
     ['@οσ please', ['writer', 'sigma'], null, 'sigma'],
     ['@ΟΣ please', ['writer', 'sigma'], null, 'sigma'],
+    ['@ος please', ['writer', 'sigma'], null, 'sigma'],
+    ['@ſage, the long s', ['writer', 'sage'], null, 'sage'],
+    ['@Café opens late', ['cafe', 'cafe-composed'], null, 'lead'],
+    ['@Café opens late', ['cafe', 'cafe-composed'], null, 'lead'],
+    ['@Café opens late, @Writer reads', ['cafe', 'cafe-composed', 'writer'], null, 'writer'],
     ['no mention in this reply', ['writer', 'hunter'], 'writer', 'writer'],
     ['no mention in this reply', ['writer', 'hunter'], 'inbox', 'lead'],
     ['@Job Hunter wins over the reply', ['writer', 'hunter'], 'writer', 'hunter'],
