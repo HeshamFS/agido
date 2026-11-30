@@ -39,6 +39,7 @@ import {
   appConfirmation,
   ContextLimitError,
   ModelRequestError,
+  InvalidToolCallsError,
   OutputLimitError,
   ToolFailureError,
 } from '../ports/agent.ts';
@@ -57,6 +58,7 @@ import {
   systemPrompt,
 } from './prompt.ts';
 import { untrustedBlock } from '../shared/untrusted.ts';
+import { shorten } from '../shared/text.ts';
 import { currentUserTime, localResultTimes } from './time-context.ts';
 import { connectedTools, mcpNamespaces, nodTools, normalizePresentationInput } from './tools.ts';
 import type { ReplyDelivery, Turn } from './turn.ts';
@@ -65,32 +67,62 @@ import type { MemoryBrief } from '../ports/memory-recall.ts';
 import { delimit } from './untrusted.ts';
 
 const imageBytes = (5 * 1024 * 1024 * 3) / 4;
+const invalidToolCall =
+  /^(?:Validation failed for tool |Invalid (?:arguments for tool |[\w ]+ (?:input[.:]|arguments(?: at|[.:])))|Tool \S+ not found)/;
+const repeatedToolFailure =
+  /^(?:This source (?:failed during this check|check has reached its read limit)|Nod could not confirm it was still on the page and control it checked|(?:This connected|The selected) account changed\.|The trust check couldn|The action review model is unavailable|Nod could not write an accurate confirmation|The workspace command did not run)/;
 function toolProgress() {
   const failures = new Map<string, { count: number; error: string }>();
+  const failed = () => [...failures].find(([, failure]) => failure.count >= 5);
   return {
-    get error() {
-      const failed = [...failures].find(([, failure]) => failure.count >= 5);
-      return failed
-        ? `The ${failed[0]} tool failed five times without a successful call. Last failure: ${failed[1].error}`
-        : undefined;
+    rejected(name: string) {
+      const failure = failures.get(name);
+      return Boolean(failure && invalidToolCall.test(failure.error));
+    },
+    failure(redact: (text: string) => string) {
+      const stop = failed();
+      if (!stop) return;
+      const [name, { error }] = stop;
+      const message = redact(
+        `The ${name} tool failed five times without a successful call. Last failure: ${error}`,
+      );
+      return invalidToolCall.test(error)
+        ? new InvalidToolCallsError(message)
+        : new ToolFailureError(message);
     },
     stopped(results: AgentToolOutcome[] = []) {
       for (const result of results) {
         if (result.error === undefined) failures.delete(result.name);
-        else if (
-          /^(?:Validation failed for tool |Invalid (?:arguments for tool |[\w ]+ (?:input[.:]|arguments(?: at|[.:])))|Tool \S+ not found|This source (?:failed during this check|check has reached its read limit)|Nod could not confirm it was still on the page and control it checked|(?:This connected|The selected) account changed\.|The trust check couldn|The action review model is unavailable|Nod could not write an accurate confirmation|The workspace command did not run)/.test(
-            result.error,
-          )
-        ) {
+        else if (invalidToolCall.test(result.error) || repeatedToolFailure.test(result.error)) {
           failures.set(result.name, {
             count: (failures.get(result.name)?.count ?? 0) + 1,
             error: result.error,
           });
         }
       }
-      return [...failures.values()].some((failure) => failure.count >= 5);
+      return failed() !== undefined;
     },
   };
+}
+function withoutCard(error: { path: string; schema: unknown }, params: unknown) {
+  if (
+    error.path !== '/presentation' ||
+    (error.schema as Record<symbol, unknown>)[Kind] !== 'NodPresentation'
+  )
+    return;
+  if (!params || typeof params !== 'object' || Array.isArray(params)) return;
+  const { presentation, ...rest } = params as Record<string, unknown>;
+  if (typeof rest.text !== 'string' || !rest.text.trim()) return;
+  if (!presentation || typeof presentation !== 'object' || Array.isArray(presentation)) return;
+  if ('pick' in presentation) return;
+  return rest;
+}
+function withNote(output: unknown, note: string) {
+  if (isToolResult(output))
+    return { ...output, content: [...output.content, { type: 'text' as const, text: note }] };
+  return output && typeof output === 'object' && !Array.isArray(output)
+    ? { ...output, note }
+    : { result: output, note };
 }
 const inlineChars = 40_000;
 const imageBudget = 16 * 1024 * 1024;
@@ -168,8 +200,7 @@ export function webTarget(name: string, params: unknown, redact: (text: string) 
       .replace(/["“”]/g, '')
       .replace(/\s+/g, ' ')
       .trim();
-    if (!text) return {};
-    return { detail: text.length > 40 ? `${text.slice(0, 39).trimEnd()}…` : text };
+    return text ? { detail: shorten(text, 40) } : {};
   }
   if (name !== 'fetch_content') return {};
   const url = first(input.url, input.urls);
@@ -1045,10 +1076,20 @@ export function createAgentRuntime(dependencies: {
                               : error.value,
                           );
                           const issue = !parsed.success ? parsed.error.issues[0] : undefined;
-                          if (issue)
+                          if (issue) {
+                            const problem = `${[error.path, ...issue.path].join('/')}: ${issue.message}`;
+                            const textOnly = progress.rejected(name)
+                              ? withoutCard(error, params)
+                              : undefined;
+                            if (textOnly && Value.Check(parameters, textOnly))
+                              return withNote(
+                                await execute(textOnly),
+                                `The message was delivered without its card, because the card was still invalid at ${problem}. Do not send it again. Read visual-replies before the next card.`,
+                              );
                             throw new Error(
-                              `Invalid ${name} arguments at ${[error.path, ...issue.path].join('/')}: ${issue.message}${error.schema[Kind] === 'NodPresentation' ? `. Correct the presentation and call ${name} again; read visual-replies for its current schema.` : ''}`,
+                              `Invalid ${name} arguments at ${problem}${error.schema[Kind] === 'NodPresentation' ? `. Correct the presentation and call ${name} again; read visual-replies for its current schema.` : ''}`,
                             );
+                          }
                         }
                         throw new Error(
                           `Invalid ${name} arguments${error ? ` at ${error.path || '/'}: ${error.message}` : ''}.`,
@@ -1213,10 +1254,7 @@ export function createAgentRuntime(dependencies: {
               : JSON.stringify(output);
           const compact = text.trim();
           if (!compact) return;
-          const limit = 1_500;
-          childFindings.push(
-            `${name}: ${compact.length > limit ? `${compact.slice(0, limit)}…` : compact}`,
-          );
+          childFindings.push(`${name}: ${shorten(compact, 1_500)}`);
           if (childFindings.length > maxChildSteps) childFindings.shift();
         };
         const collectedAnswer = () =>
@@ -1348,8 +1386,8 @@ export function createAgentRuntime(dependencies: {
             `${currentUserTime(context.timeZone)}\nYou are a subagent doing one part of the owner's request: ${title}\n${instruction}\nBe fast and focused: you have at most ${maxChildSteps} tool steps and ${Math.round(childTimeoutMs / 1000)} seconds. Use web_search, fetch_content or a few targeted browser steps; if a site blocks you or takes more than 2–3 tries, report what you found so far instead of looping. Your working directory is ${childPath}. Write new files there. The shared workspace is ${workspace.path}. Give complete file paths in your answer. Return any question or browser blocker to the parent agent. Do not hand your browser to the owner. Your final answer goes back to the parent agent, so include every result it needs.`,
             [],
           );
-          if (childProgress.error)
-            throw new ToolFailureError((dependencies.redactError ?? String)(childProgress.error));
+          const childFailure = childProgress.failure(dependencies.redactError ?? String);
+          if (childFailure) throw childFailure;
           if (childTimedOut && !stopped) {
             completed = true;
             return (
@@ -1411,12 +1449,18 @@ export function createAgentRuntime(dependencies: {
             const bytes =
               (session?.readsImages !== false || dependencies.analyzeImages) && limit > 0
                 ? Buffer.from(
-                    await dependencies.workspace.readArtifact(
-                      threadId,
-                      relative(root, path),
-                      limit,
-                      'attachment',
-                    ),
+                    attachment.id && context.readAttachment
+                      ? await context.readAttachment(
+                          { id: attachment.id, mimeType: attachment.mimeType },
+                          limit,
+                          signal,
+                        )
+                      : await dependencies.workspace.readArtifact(
+                          threadId,
+                          relative(root, path),
+                          limit,
+                          'attachment',
+                        ),
                   )
                 : undefined;
             signal.throwIfAborted();
@@ -1726,8 +1770,8 @@ export function createAgentRuntime(dependencies: {
         );
       }
       signal.throwIfAborted();
-      if (progress.error)
-        throw new ToolFailureError((dependencies.redactError ?? String)(progress.error));
+      const toolFailure = progress.failure(dependencies.redactError ?? String);
+      if (toolFailure) throw toolFailure;
       const paused = () =>
         `Paused at the ${dollars(context.checkIn!.budgetUsd)} check-in. Reply to keep going.`;
       if (modelError)

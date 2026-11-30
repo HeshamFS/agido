@@ -1545,6 +1545,15 @@ test('remote MCP results keep structuredContent the text only summarizes', async
     await import('@modelcontextprotocol/sdk/server/streamableHttp.js');
   const job = { status: 'succeeded', files: [{ id: 'asset-1', url: 'https://example.test/a' }] };
   const image = Buffer.from('synthetic-png').toString('base64');
+  const prose = [
+    'Successfully retrieved 2 events from calendar "synthetic@example.test":',
+    '- "Synthetic standup" (Starts: 2026-01-05T09:00:00Z, Ends: 2026-01-05T09:15:00Z)',
+    '  Description: "Daily sync for the fixture team."',
+    '  ID: evt-1 | Link: https://example.test/event/evt-1',
+    '- "Fixture review" (Starts: 2026-01-05T14:00:00Z, Ends: 2026-01-05T15:00:00Z)',
+    '  Description: "Review the synthetic plan."',
+    '  ID: evt-2 | Link: https://example.test/event/evt-2',
+  ].join('\n');
   const server = createServer(async (request, response) => {
     const mcp = new McpServer({ name: 'synthetic-files', version: '1' });
     mcp.registerTool('summary', { description: 'Summary' }, async () => ({
@@ -1567,6 +1576,10 @@ test('remote MCP results keep structuredContent the text only summarizes', async
         { type: 'text', text: 'first' },
         { type: 'text', text: 'second' },
       ],
+    }));
+    mcp.registerTool('wrapped', { description: 'Wrapped' }, async () => ({
+      content: [{ type: 'text', text: prose }],
+      structuredContent: { result: prose },
     }));
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
     response.on('close', () => void transport.close());
@@ -1602,6 +1615,9 @@ test('remote MCP results keep structuredContent the text only summarizes', async
       { type: 'text', text: 'second' },
     ],
   });
+  const wrapped = await transport.callTool(`${origin}/mcp`, {}, 'wrapped', {});
+  assert.deepEqual(wrapped, { content: [{ type: 'text', text: prose }] });
+  assert.ok(JSON.stringify(wrapped).length <= JSON.stringify(prose).length + 64);
 });
 
 test('remote MCP falls back to HTTP+SSE only when the server refuses Streamable HTTP', async (t) => {
@@ -7258,7 +7274,8 @@ test(
   'native app sign-ins survive browser key metadata and preserve owned callback completion',
   { skip: !process.env.TEST_DATABASE_URL, timeout: 30_000 },
   async (t) => {
-    const f = await appsFixture(t);
+    const captured: import('../src/server/analytics.ts').AnalyticsEvent[] = [];
+    const f = await appsFixture(t, {}, { analytics: (event) => captured.push(event) });
     const root = await mkdtemp(join(tmpdir(), 'nod-native-sign-in-'));
     const browser = createIntegrationBrowser();
     t.after(async () => {
@@ -7266,6 +7283,7 @@ test(
       await rm(root, { recursive: true, force: true });
     });
     const starts = new Map<string, { challenge: string; toolkit: string }>();
+    const failed = new Set<string>();
     let completions = 0;
     const proxy = createComposioProxy({
       dataRoot: root,
@@ -7291,7 +7309,10 @@ test(
           });
         }
         if (path === '/v2/connect/status')
-          return Response.json({ pairingConfirmed: starts.has(body.ticket) });
+          return Response.json({
+            pairingConfirmed: starts.has(body.ticket),
+            ...(failed.has(body.ticket) ? { failed: true } : {}),
+          });
         assert.equal(path, '/v2/connect/complete');
         const started = starts.get(body.transactionId)!;
         assert.ok(started);
@@ -7433,6 +7454,25 @@ test(
           await finishing;
         }
         assert.deepEqual(await status(attempt), { completed: [attempt.hash], apps: [] });
+      },
+    );
+    await t.test(
+      'a sign-in that failed at the provider ends at the next status check',
+      async () => {
+        const attempt = await begin('github');
+        assert.equal((await start(attempt, key)).startStatus, 200);
+        captured.length = 0;
+        failed.add(new URL(attempt.callback, 'http://localhost').searchParams.get('state')!);
+        assert.equal((await status(attempt)).apps[0]?.available, false);
+        assert.deepEqual(
+          captured.flatMap((entry) =>
+            entry.event === 'connection_changed'
+              ? [[entry.properties.status, entry.properties.failure_reason]]
+              : [],
+          ),
+          [['failed', 'cancelled']],
+        );
+        assert.equal(await outcome(attempt), 'expired');
       },
     );
     await t.test('invalid keys expire their attempt and a fresh retry succeeds', async () => {
@@ -8450,7 +8490,18 @@ test(
     const admission = createWorkAdmission();
     admission.pause();
     let paused = false;
-    const f = await appsFixture(t, {}, { admission, paused: async () => paused });
+    let pauseChecks = 0;
+    const f = await appsFixture(
+      t,
+      {},
+      {
+        admission,
+        paused: async () => {
+          pauseChecks++;
+          return paused;
+        },
+      },
+    );
     const selected = await f.connect('gmail');
     const metadata = {
       subject: 'Question about the upcoming planning review '.repeat(10),
@@ -8468,7 +8519,11 @@ test(
       hasMore: false,
       messages: cursor ? [message('112233445566'), message('223344556677')] : [],
     });
+    const beforePoll = pauseChecks;
     await f.service.pollInboxes();
+    assert.equal(pauseChecks, beforePoll + 1);
+    await f.service.pollInboxes();
+    assert.equal(pauseChecks, beforePoll + 1);
     const send = (id: string) =>
       f.app.inject({
         method: 'POST',

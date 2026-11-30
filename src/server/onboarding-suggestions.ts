@@ -3,7 +3,7 @@ import type { FastifyInstance } from 'fastify';
 import type { PoolClient } from 'pg';
 import { z } from 'zod';
 import type { MemoryCurator } from '../ports/memory-curator.ts';
-import type { SuggestedTask } from '../shared/onboarding.ts';
+import { profileJobs, type ProfileJob, type SuggestedTask } from '../shared/onboarding.ts';
 import { senderApps as knownSenders, moreIdeasLine } from '../shared/sender-apps.ts';
 import { localTimestamp } from '../shared/date-locale.ts';
 import { ownerLanguage } from './communication.ts';
@@ -246,7 +246,7 @@ function learnedIntro(sources: string[], apps: Array<{ slug: string; name: strin
     ),
   ];
   const read = names.length > 1 ? `${names.slice(0, -1).join(', ')} and ${names.at(-1)}` : names[0];
-  return `I looked at your recent ${read} and picked the first three ideas from what I saw. The rest are popular with most people. Tap one and I’ll get started.`;
+  return `I looked at your recent ${read} and picked the first two ideas from what I saw. Tap one and I’ll get started.`;
 }
 
 function welcomeGreeting(name: string | undefined) {
@@ -261,13 +261,35 @@ const commonTasks: Task[] = [
   { kind: 'now', title: 'Find a cheaper plan for a bill I pay', source: 'web' },
 ];
 
-function withCommonTasks(tasks: Task[]) {
-  const seen = new Set(tasks.map((task) => task.title.toLowerCase()));
+const profileIdeas: Record<ProfileJob, { title: string; apps?: string[] }> = {
+  email: { title: 'Summarize what needs my reply every evening', apps: ['gmail', 'outlook'] },
+  calendar: { title: 'Plan my week every Monday morning', apps: ['googlecalendar'] },
+  meetings: { title: 'Brief me on my day every morning' },
+  errands: { title: 'Check my bills for cheaper plans every month' },
+  research: { title: 'Scan news in my field every Monday' },
+  routines: { title: 'Send me a recap every Friday' },
+};
+
+function withCommonTasks(tasks: Task[], answers: string[], connected: string[]) {
+  const kept = tasks.slice(0, 2);
+  const seen = new Set(kept.map((task) => task.title.toLowerCase()));
+  const profile = answers.join(' ');
+  const wanted = profileJobs
+    .map((job) => {
+      const { title, apps } = profileIdeas[job.id];
+      const source = apps ? apps.find((slug) => connected.includes(slug)) : 'web';
+      return { at: profile.indexOf(job.label), title, source };
+    })
+    .filter((idea) => idea.at >= 0)
+    .sort((first, second) => first.at - second.at)
+    .flatMap((idea): Task[] =>
+      idea.source ? [{ kind: 'ongoing', title: idea.title, source: idea.source }] : [],
+    );
   return [
-    ...tasks,
-    ...commonTasks
-      .filter((task) => !seen.has(task.title.toLowerCase()))
-      .slice(0, 3)
+    ...kept,
+    ...[...wanted, ...commonTasks]
+      .filter((task) => task.kind === 'ongoing' && !seen.has(task.title.toLowerCase()))
+      .slice(0, 1)
       .map((task) => ({ ...task, origin: 'common' as const })),
   ];
 }
@@ -282,7 +304,7 @@ function fallbackSuggestions(options: { gmail: boolean; telegram: boolean }): Pr
   return {
     accounts: [],
     intro:
-      'Here’s one thing I can do right now and two I can keep doing for you, followed by a few popular ideas. Tap one and I’ll get going.',
+      'Here’s one thing I can do right now and two I can keep doing for you. Tap one and I’ll get going.',
     tasks: (
       [
         options.gmail
@@ -306,6 +328,7 @@ export function createOnboardingSuggestions(options: {
   answers(): Promise<string[]>;
   timeZone(): Promise<string | null>;
   telegram(): Promise<boolean>;
+  connectable(): Promise<string[]>;
   mailCheck: MailCheck;
   signal?: AbortSignal;
   discovery: {
@@ -625,13 +648,22 @@ export function createOnboardingSuggestions(options: {
        VALUES($1,$2,'assistant',$3,$4,$5,GREATEST(now(),(SELECT max(created_at)+interval '1 millisecond' FROM messages WHERE owner_id=$2 AND thread_id=$4)))`,
       [id, owner, text, threadId, suggestions && JSON.stringify(suggestions)],
     );
-    return id;
+  }
+
+  async function offered(seen: string[]) {
+    if (!seen.length) return [];
+    const catalog = await abortable(options.connectable(), AbortSignal.timeout(10_000)).catch(
+      (): string[] => [],
+    );
+    return seen.filter((slug) => catalog.includes(slug));
   }
 
   function deliver() {
     delivering ??= (async () => {
       let prepared = await prepare();
       if (!(await sameAccounts(prepared.accounts))) prepared = await prepare(true);
+      const apps = await offered(prepared.seen ?? []);
+      const answers = await options.answers().catch((): string[] => []);
       await transaction(async (client) => {
         const thread = await lockThread(client, owner);
         if (
@@ -645,22 +677,24 @@ export function createOnboardingSuggestions(options: {
           [owner],
         );
         if (!claimed.rowCount) return;
-        const tasks = withCommonTasks(prepared.tasks).map((task) => ({
+        const tasks = withCommonTasks(
+          prepared.tasks,
+          answers,
+          prepared.accounts.map((account) => account.slug),
+        ).map((task) => ({
           id: randomUUID(),
           ...task,
         }));
         await insert(
           client,
           thread.id,
-          [
-            prepared.intro,
-            ...tasks.map((task) => `- ${task.title}`),
-            moreIdeasLine(prepared.seen ?? []),
-          ].join('\n'),
+          [prepared.intro, ...tasks.map((task) => `- ${task.title}`), moreIdeasLine(apps)].join(
+            '\n',
+          ),
           {
             intro: prepared.intro,
             tasks,
-            ...(prepared.seen?.length ? { apps: prepared.seen } : {}),
+            ...(apps.length ? { apps } : {}),
           },
         );
       }, pool);
@@ -687,13 +721,7 @@ export function createOnboardingSuggestions(options: {
         'UPDATE onboarding_suggestions SET greeted_at=now() WHERE owner_id=$1 AND greeted_at IS NULL',
         [owner],
       );
-      if (claimed.rowCount) {
-        const id = await insert(client, thread.id, welcomeGreeting(name));
-        await client.query(
-          'UPDATE onboarding_suggestions SET greeting_message_id=$2 WHERE owner_id=$1',
-          [owner, id],
-        );
-      }
+      if (claimed.rowCount) await insert(client, thread.id, welcomeGreeting(name));
       return true;
     }, pool);
     if (!greeted) return;
@@ -706,8 +734,8 @@ export function createOnboardingSuggestions(options: {
       owner_id text PRIMARY KEY, suggestions jsonb, greeted_at timestamptz, posted_at timestamptz,
       created_at timestamptz NOT NULL DEFAULT now()
     );
-    ALTER TABLE onboarding_suggestions DROP COLUMN IF EXISTS brief, DROP COLUMN IF EXISTS brief_at;
-    ALTER TABLE onboarding_suggestions ADD COLUMN IF NOT EXISTS greeting_message_id uuid`);
+    ALTER TABLE onboarding_suggestions DROP COLUMN IF EXISTS brief, DROP COLUMN IF EXISTS brief_at,
+      DROP COLUMN IF EXISTS greeting_message_id`);
     const unfinished = await pool.query(
       'SELECT 1 FROM onboarding_suggestions WHERE owner_id=$1 AND greeted_at IS NOT NULL AND posted_at IS NULL',
       [owner],
@@ -716,17 +744,6 @@ export function createOnboardingSuggestions(options: {
   }
 
   function registerRoutes(app: FastifyInstance) {
-    app.get('/api/onboarding/introduction', async (_request, response) => {
-      const result = await pool.query<{ id: string }>(
-        `SELECT messages.id FROM onboarding_suggestions
-         JOIN messages ON messages.id=onboarding_suggestions.greeting_message_id
-           AND messages.owner_id=onboarding_suggestions.owner_id
-         WHERE onboarding_suggestions.owner_id=$1`,
-        [owner],
-      );
-      response.header('cache-control', 'no-store');
-      return { messageId: result.rows[0]?.id ?? null };
-    });
     app.post('/api/onboarding/suggestions', async (request, response) => {
       z.object({})
         .strict()

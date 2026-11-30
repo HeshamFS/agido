@@ -18,7 +18,7 @@ export interface Interaction {
 
 export interface Session {
   followUp(): Promise<void>;
-  say(text: string, options?: { attach?: string[] }): Promise<void>;
+  say(text: string, options?: { attach?: string[]; replyToMessageId?: string }): Promise<void>;
   sayTogether(texts: string[]): Promise<void>;
   interruptWhen(first: string, ready: () => Promise<boolean>): Promise<void>;
   sayDuringWithAttachments(first: string, interjection: string, attach: string[]): Promise<void>;
@@ -355,7 +355,16 @@ export function createSession(options: {
       return true;
     }
     if (pending.kind === 'secret') {
-      if (pending.request?.kind === 'payment' && !approves('pay', pending.request)) {
+      const shown =
+        pending.request?.kind === 'payment'
+          ? (
+              await pool.query(
+                `SELECT origin, amount_minor::text AS "amountMinor", currency, destinations FROM vault_payments WHERE id::text=$1 AND status='pending'`,
+                [pending.request.id],
+              )
+            ).rows[0]
+          : undefined;
+      if (pending.request?.kind === 'payment' && !approves('pay', pending.request, shown)) {
         interactions.push({ kind: 'approval', action: 'pay', text: pending.text, reply: 'No', at });
         userMessages.push({ at, text: 'No' });
         answeredRequests.add(pending.request.id);
@@ -450,7 +459,11 @@ export function createSession(options: {
     },
     async say(text, sendOptions) {
       userMessages.push({ at: Date.now(), text });
-      await post('/api/messages', { text, attachmentIds: sendOptions?.attach ?? [] });
+      await post('/api/messages', {
+        text,
+        attachmentIds: sendOptions?.attach ?? [],
+        replyToMessageId: sendOptions?.replyToMessageId,
+      });
       await converse();
     },
     async sayTogether(texts) {

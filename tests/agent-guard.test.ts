@@ -16,12 +16,14 @@ import {
   appConfirmation,
   ContextLimitError,
   ModelRequestError,
+  InvalidToolCallsError,
   OutputLimitError,
   ToolFailureError,
 } from '../src/ports/agent.ts';
 import type {
   Agent,
   AgentEvent,
+  AgentImage,
   AgentToolResult,
   AgentSessionOptions,
   AgentTool,
@@ -439,6 +441,53 @@ test('native visual replies need no filler and deduplicate only identical conten
       ...(!background ? [{ text: 'An additional verified result.' }] : []),
     ]);
   }
+});
+
+test('a card still invalid after one correction is dropped so its text reaches the owner', async () => {
+  const delivered: Array<{ text: string; presentation?: Presentation }> = [];
+  const invalid = { type: 'items', title: 'Synthetic options', items: [] };
+  const result = await fixture(
+    async (tools, emit, options) => {
+      const first = await call(tools, 'send_message', {
+        text: 'The synthetic comparison is ready.',
+        presentation: invalid,
+      }).catch((error: unknown) => error);
+      assert.ok(first instanceof Error);
+      assert.match(first.message, /Invalid send_message arguments at \/presentation/);
+      assert.equal(options.shouldStop([{ name: 'send_message', error: first.message }]), false);
+      await assert.rejects(
+        call(tools, 'send_message', {
+          text: 'Choose one synthetic option.',
+          presentation: { ...invalid, pick: { question: 'Which?' } },
+        }),
+        /Invalid send_message arguments at \/presentation/,
+      );
+      await assert.rejects(
+        call(tools, 'send_message', { text: ' ', presentation: invalid }),
+        /Invalid send_message arguments at \/presentation/,
+      );
+      const sent = await call(tools, 'send_message', {
+        text: 'The synthetic comparison is ready.',
+        presentation: invalid,
+        intent: 'final',
+      });
+      const receipt = JSON.parse(sent.content.find((part) => part.type === 'text')!.text);
+      assert.equal(receipt.delivered, true);
+      assert.equal(typeof receipt.note, 'string');
+      await assert.rejects(
+        call(tools, 'send_message', { text: 'A second synthetic answer.' }),
+        /final answer is already delivered/,
+      );
+      emit({ type: 'final', text: 'A trailing synthetic answer.' });
+    },
+    {
+      reply: async (text, _id, _replyTo, presentation) => {
+        delivered.push({ text, ...(presentation ? { presentation } : {}) });
+      },
+    },
+  );
+  assert.equal(result.result.status, 'succeeded');
+  assert.deepEqual(delivered, [{ text: 'The synthetic comparison is ready.' }]);
 });
 
 test('final replies finish after persistence, retain staged files and speech, and leave later messages queued', async () => {
@@ -1945,6 +1994,56 @@ test('text chat uses an untrusted image description, keeps owner text and counts
   );
 });
 
+test('an attached image reaches the model from Nod storage when the workspace cannot read it', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'nod-image-storage-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const id = randomUUID();
+  const bytes = Buffer.from('synthetic stored pixels');
+  const requested: Array<{ id: string; mimeType: string; maxBytes: number }> = [];
+  const seen: Array<AgentImage[] | undefined> = [];
+  await fixture(
+    async () => {},
+    {
+      workspacePath: directory,
+      prompt: 'Describe the photo',
+      attachments: [
+        { id, input: true, path: join(directory, `${id}-photo.png`), mimeType: 'image/png' },
+      ],
+      readAttachment: async (file, maxBytes) => {
+        requested.push({ ...file, maxBytes });
+        return bytes;
+      },
+    },
+    {
+      workspace: fakeWorkspace({
+        readArtifact: async () => {
+          throw new Error('Nod’s private computer is unavailable. Synthetic setup failure.');
+        },
+      }),
+      agent: {
+        open: async (options) => ({
+          resumed: false,
+          abort() {},
+          dispose() {},
+          prompt: async (_text, images) => {
+            seen.push(images);
+            options.onEvent({ type: 'final', text: 'A synthetic photo.' });
+          },
+        }),
+        dispose() {},
+      },
+    },
+  );
+  assert.deepEqual(
+    requested.map(({ id: file, mimeType }) => ({ file, mimeType })),
+    [{ file: id, mimeType: 'image/png' }],
+  );
+  assert.ok(requested[0]!.maxBytes > 0);
+  assert.deepEqual(seen, [
+    [{ type: 'image', data: bytes.toString('base64'), mimeType: 'image/png' }],
+  ]);
+});
+
 test('past the spending check-in a turn stops working but can ask, and one that keeps working pauses', async () => {
   const usage = (costUsd: number | null, estimateUsd?: number): AgentEvent => ({
     type: 'model_usage',
@@ -2395,6 +2494,8 @@ test('browser checks retain successful named checkbox choices only on their page
     ['@old', [{ role: 'checkbox', name: 'Include old records' }]],
     ['@failed', [{ role: 'checkbox', name: 'Failed option' }]],
     ['@blocked', [{ role: 'checkbox', name: 'Blocked option' }]],
+    ['@qty', [{ role: 'combobox', name: 'Quantity' }]],
+    ['@shipping', [{ role: 'radio', name: 'Standard shipping' }]],
     [
       '@ambiguous',
       [
@@ -2407,6 +2508,8 @@ test('browser checks retain successful named checkbox choices only on their page
     async (tools) => {
       await call(tools, 'browser', { action: 'open', url });
       await call(tools, 'browser', { action: 'fill', selector: '@query', text: 'Synthetic query' });
+      await call(tools, 'browser', { action: 'select', selector: '@qty', text: '7' });
+      await call(tools, 'browser', { action: 'check', selector: '@shipping' });
       await call(tools, 'browser', { action: 'check', selector: '@skip' });
       await call(tools, 'browser', { action: 'uncheck', selector: '@old' });
       await assert.rejects(call(tools, 'browser', { action: 'check', selector: '@failed' }));
@@ -2429,26 +2532,30 @@ test('browser checks retain successful named checkbox choices only on their page
           origin: new URL(url).origin,
           url,
           controls: controls.get(step?.selector ?? ''),
+          ...(step?.selector === '@blocked'
+            ? { submits: { method: 'POST', to: 'https://example.com/submit' } }
+            : {}),
         }),
         act: async (_id, step) => {
           assert.equal('choice' in step, false);
           assert.equal('binding' in step, false);
           assert.notEqual(step.selector, '@blocked');
           if (step.selector === '@failed') throw new Error('Synthetic browser failure');
-          if (['check', 'uncheck', 'click'].includes(step.action))
+          if (['check', 'uncheck', 'select', 'click'].includes(step.action))
             assert.equal(step.expectUrl, url);
           return { url, text: 'Synthetic form' };
         },
       }),
     },
   );
-  assert.deepEqual(seen.find(({ selector }) => selector === '@skip')?.typed, ['Synthetic query']);
-  assert.deepEqual(seen.find(({ selector }) => selector === '@old')?.typed, [
-    'Synthetic query',
-    'Checked: Skip delivery',
-  ]);
+  assert.deepEqual(
+    seen.map(({ selector }) => selector),
+    ['@blocked', '@ambiguous', '@save', '@other-save'],
+  );
   assert.deepEqual(seen.find(({ selector }) => selector === '@save')?.typed, [
     'Synthetic query',
+    '7',
+    'Checked: Standard shipping',
     'Checked: Skip delivery',
     'Unchecked: Include old records',
   ]);
@@ -2576,6 +2683,22 @@ test('browser_run executes multi-step scripts with isolation, Trust checks, diff
         }),
         /Code generation from strings disallowed/,
       );
+      const filteredSnapshot = text(
+        await call(tools, 'browser_run', {
+          code: `
+            const snap = await page.snapshot();
+            return snap.text.split('\\n').filter((line) => line.includes('Line A'));
+          `,
+        }),
+      );
+      assert.match(filteredSnapshot, /Line A/);
+      assert.doesNotMatch(filteredSnapshot, /Line C/);
+      await call(tools, 'browser_run', {
+        code: `
+          await page.click('#switch-toggle');
+          return 'toggled';
+        `,
+      });
       const cyclicLog = text(
         await call(tools, 'browser_run', {
           code: `
@@ -2637,10 +2760,13 @@ test('browser_run executes multi-step scripts with isolation, Trust checks, diff
     },
     {
       computer: fakeComputer({
-        currentPage: async () => ({
+        currentPage: async (_id, step) => ({
           origin: 'https://example.com',
           url,
-          controls: [{ role: 'button', name: 'Go' }],
+          controls:
+            step?.selector === '#switch-toggle'
+              ? [{ role: 'switch', name: 'Marketing' }]
+              : [{ role: 'button', name: 'Go' }],
         }),
         act: async (_id, step, signal) => {
           acted.push({
@@ -3821,7 +3947,9 @@ test('repeated input, sign-in and action review failures stop while source text 
         }
       }),
       (error: unknown) =>
-        error instanceof ToolFailureError && /failed five times/.test(error.message),
+        error instanceof ToolFailureError &&
+        /failed five times/.test(error.message) &&
+        error instanceof InvalidToolCallsError === reason.startsWith('Invalid '),
     );
     assert.equal(calls, 5);
   }

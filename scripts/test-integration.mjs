@@ -1,4 +1,3 @@
-// Modified by Hesham Salama: see MODIFICATIONS.md
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { readdir, writeFile } from 'node:fs/promises';
