@@ -1,6 +1,7 @@
 // Modified by Hesham Salama: see MODIFICATIONS.md
 import { afterCommit, transaction as inTransaction } from './transaction.ts';
-import { scheduleRunBlocked } from './crew/schedules.ts';
+import { retireQuiesced, scheduleAdmission, scheduleRunAdmissible } from './crew/schedules.ts';
+import type { TurnBinding } from './crew/bindings.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { cancellationTransaction } from './db.ts';
@@ -388,6 +389,7 @@ export function createSchedules(dependencies: ScheduleDependencies) {
     scheduledFor: Date,
     note = '',
     missed: Date[] = [],
+    binding?: TurnBinding,
   ) {
     const turnId = await enqueueTurn(
       `Scheduled task: ${row.title}\n${row.prompt}\nDo this run now; the schedule already decided its timing. Deliver what this schedule asks for in this run, even when an earlier message covered the same ground. When it asks for nothing to be sent, message the owner only about a useful result, a problem or a necessary question.${note}`,
@@ -397,6 +399,7 @@ export function createSchedules(dependencies: ScheduleDependencies) {
         channel: (await dependencies.ownerChannel?.(client)) ?? 'web',
         background: true,
         client,
+        ...(binding ? { binding } : {}),
       },
     );
     const paused =
@@ -535,7 +538,9 @@ export function createSchedules(dependencies: ScheduleDependencies) {
       )
     ).rows[0];
     const marker =
-      watched?.kind === 'recurring' && watched.watch?.length
+      watched?.kind === 'recurring' &&
+      watched.watch?.length &&
+      (await scheduleRunAdmissible(pool, ownerId, job.data.scheduleId))
         ? await dependencies.watchState?.(watched.watch).catch(() => null)
         : null;
     job.signal.throwIfAborted();
@@ -576,7 +581,11 @@ export function createSchedules(dependencies: ScheduleDependencies) {
         );
       }
       if (busy) return true;
-      if (row.kind === 'recurring' && dependencies.modelPaused?.(row.model)) {
+      const admitted = await scheduleAdmission(client, ownerId, row.id, () =>
+        lockThread(client, ownerId),
+      );
+      if (admitted.refused) return true;
+      if (row.kind === 'recurring' && dependencies.modelPaused?.(row.model ?? admitted.model)) {
         await client.query(
           `UPDATE schedules SET skipped=(CASE WHEN jsonb_array_length(skipped)>=$4 THEN skipped-0 ELSE skipped END)
              ||jsonb_build_array(jsonb_build_object('at',$3::text,'reason','paused'))
@@ -585,7 +594,6 @@ export function createSchedules(dependencies: ScheduleDependencies) {
         );
         return true;
       }
-      if (await scheduleRunBlocked(client, ownerId, row.id)) return true;
       const unchanged = marker ? `${row.revision}:${marker}` : null;
       if (unchanged) {
         if (
@@ -608,7 +616,15 @@ export function createSchedules(dependencies: ScheduleDependencies) {
       const due = row.kind === 'once' ? row.runAt! : row.nextRun!;
       const started = now();
       const missed = missedFires(row, due, started);
-      await startRun(client, row, job.id, due, lateNote(row, due, started, missed.length), missed);
+      await startRun(
+        client,
+        row,
+        job.id,
+        due,
+        lateNote(row, due, started, missed.length),
+        missed,
+        admitted.binding,
+      );
       job.signal.throwIfAborted();
       return true;
     });
@@ -1279,6 +1295,7 @@ export function createSchedules(dependencies: ScheduleDependencies) {
           ],
         )
       ).rows[0]!;
+      if (saved.enabled) await retireQuiesced(client, ownerId, id);
       const updated = await enqueue(
         client,
         saved,

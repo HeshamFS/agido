@@ -70,6 +70,7 @@ export async function ensureCrewSchema(pool: Pool) {
       agent_id uuid NOT NULL,
       updated_at timestamptz NOT NULL DEFAULT now()
     );
+    ALTER TABLE crew_schedules ADD COLUMN IF NOT EXISTS blocked_reason text;
     CREATE INDEX IF NOT EXISTS crew_schedules_agent ON crew_schedules(owner_id, agent_id);
     CREATE TABLE IF NOT EXISTS crew_quiesced (
       schedule_id uuid PRIMARY KEY,

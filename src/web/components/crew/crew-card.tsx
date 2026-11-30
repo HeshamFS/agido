@@ -126,8 +126,9 @@ export function CrewCard({
         .filter((schedule) => schedule.blocked)
         .map((schedule) => (
           <p key={schedule.id} className="crew-blocked" role="status">
-            Blocked run: '{schedule.title}' cannot run while {agent.name} is archived. Move it to
-            another agent.
+            {schedule.blocked === 'lookup_failed'
+              ? `Blocked run: '${schedule.title}' was skipped because ${agent.name} could not be checked. It tries again at its next time.`
+              : `Blocked run: '${schedule.title}' cannot run while ${agent.name} is archived. Move it to another agent.`}
           </p>
         ))}
       <div className="crew-card-actions">

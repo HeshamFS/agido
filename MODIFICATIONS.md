@@ -50,7 +50,8 @@ This repository is a modified version of [Nod](https://github.com/n8n-io/nod) by
 - `src/web/components/private-entry.tsx`: passes the chat's agent to the payment form.
 - `src/web/components/sidebar.tsx`: lists the crew's agents under Chat and hands the main chat's unread count to that list.
 - `src/web/hooks/use-app-state.ts`: reads one agent's chat state and drops live text from other conversations.
-- `src/server/schedules.ts`: a run whose agent cannot take it (archived, missing, or its lookup failed) is skipped before it starts, with a bounded log line, and the next occurrence is still queued.
+- `src/server/schedules.ts`: a fire admits the schedule's crew agent once, under the thread lock and the agent's row lock, before the model-pause check, and passes that binding to the run; a run whose agent cannot take it (archived, missing, or its lookup failed) is skipped with a bounded log line and the next occurrence is still queued; a watched schedule polls its accounts only for an admitted agent; the model-pause check uses the schedule's model, then the agent's, then the default; re-enabling a schedule retires its rollback marker.
+- `src/web/pages/schedule.tsx`: Needs your input opens the chat of the agent whose run asked.
 - `src/server/channels.ts`: the WhatsApp or Telegram copy of a message from an agent other than the primary starts with the agent's name.
 - `tests/schedules.test.ts`: added the cases for schedules that run as a crew agent, through the production schedule worker.
 - `tests/channel-application.test.ts`: added a WhatsApp case for a crew agent's schedule run: its question names the agent, and WhatsApp answers stay in the main chat.

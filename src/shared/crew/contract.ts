@@ -128,7 +128,7 @@ export interface CrewScheduleItem {
   id: string;
   title: string;
   enabled: boolean;
-  blocked?: 'archived' | 'missing';
+  blocked?: 'archived' | 'missing' | 'lookup_failed';
 }
 
 export interface CrewScheduleChoice {
