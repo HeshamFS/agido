@@ -5314,6 +5314,23 @@ test(
         reactionTurn,
       ]);
       await assert.rejects(react('👍'), /This turn is no longer active/);
+      const holder = await pool.connect();
+      try {
+        await holder.query('BEGIN');
+        await holder.query(
+          "UPDATE turns SET lease_expires_at=clock_timestamp()+interval '300 milliseconds' WHERE id=$1",
+          [reactionTurn],
+        );
+        await holder.query('COMMIT');
+        await holder.query('BEGIN');
+        await holder.query('SELECT id FROM turns WHERE id=$1 FOR NO KEY UPDATE', [reactionTurn]);
+        const waiting = react('👍');
+        await new Promise((resolve) => setTimeout(resolve, 600));
+        await holder.query('COMMIT');
+        await assert.rejects(waiting, /This turn is no longer active/);
+      } finally {
+        holder.release();
+      }
       await pool.query('UPDATE turns SET lease_expires_at=NULL WHERE id=$1', [reactionTurn]);
       assert.equal((await storedReaction()).assistant_reaction, null);
       assert.deepEqual(

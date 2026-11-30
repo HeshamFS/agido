@@ -32,17 +32,23 @@ export function createAgentReactionService(dependencies: {
       let result: AgentReactionResult;
       const thread = await lockThread(client, dependencies.ownerId);
       input.signal?.throwIfAborted();
-      const current =
+      const locked =
         thread.id === input.threadId
           ? await client.query(
-              `SELECT u.channel,u.source FROM turns u
+              `SELECT u.id FROM turns u
                WHERE u.id=$1 AND u.owner_id=$2 AND u.thread_id=$3 AND u.status='running'
-                 AND (u.lease_expires_at IS NULL OR u.lease_expires_at>clock_timestamp())
-                 AND ($4::integer IS NULL OR u.fence_token=$4)
                FOR NO KEY UPDATE`,
-              [input.turnId, dependencies.ownerId, thread.id, input.fenceToken ?? null],
+              [input.turnId, dependencies.ownerId, thread.id],
             )
           : { rowCount: 0, rows: [] };
+      const current = locked.rowCount
+        ? await client.query(
+            `SELECT u.channel,u.source FROM turns u
+             WHERE u.id=$1 AND (u.lease_expires_at IS NULL OR u.lease_expires_at>clock_timestamp())
+               AND ($2::integer IS NULL OR u.fence_token=$2)`,
+            [input.turnId, input.fenceToken ?? null],
+          )
+        : { rowCount: 0, rows: [] };
       if (!current.rowCount) throw new Error('This turn is no longer active.');
       input.signal?.throwIfAborted();
       const turn = current.rows[0];
