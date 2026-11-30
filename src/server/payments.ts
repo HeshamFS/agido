@@ -16,6 +16,7 @@ import type { TurnRef } from './thread.ts';
 import { browserOf, supersededSql } from './turn-chain.ts';
 import { credentialOrigin } from './vault.ts';
 import { lockKey, locksTable } from './locks.ts';
+import { paymentChatRefusal } from './crew/chats.ts';
 
 class PaymentError extends Error {}
 
@@ -464,36 +465,43 @@ export async function createPayments(
         return { status: row.status, ...(row.not_entered ? { notEntered: true } : {}) };
       },
     );
-    app.get<{ Params: { id: string } }>('/api/payment-requests/:id', async (request, reply) => {
-      reply.header('Cache-Control', 'no-store');
-      if (!z.uuid().safeParse(request.params.id).success)
-        return reply.code(404).send({ error: 'This payment request is unavailable.' });
-      const row = await open(request.params.id, {});
-      const card = (await options.cards()).find((item) => item.id === row?.card_id);
-      if (!row || !card || card.version !== row.card_version)
-        return reply.code(409).send({ error: 'This payment request is no longer open.' });
-      return {
-        origin: row.origin,
-        amount: money(row),
-        card: cardName(card),
-        destinations: [...new Set(Object.values(row.destinations))],
-      } satisfies PaymentRequest;
-    });
+    app.get<{ Params: { id: string }; Querystring: { agentId?: string } }>(
+      '/api/payment-requests/:id',
+      async (request, reply) => {
+        reply.header('Cache-Control', 'no-store');
+        if (!z.uuid().safeParse(request.params.id).success)
+          return reply.code(404).send({ error: 'This payment request is unavailable.' });
+        const row = await open(request.params.id, {});
+        const card = (await options.cards()).find((item) => item.id === row?.card_id);
+        if (!row || !card || card.version !== row.card_version)
+          return reply.code(409).send({ error: 'This payment request is no longer open.' });
+        const refused = await paymentChatRefusal(pool, ownerId, row.turn_id, request.query.agentId);
+        if (refused) return reply.code(409).send({ error: refused });
+        return {
+          origin: row.origin,
+          amount: money(row),
+          card: cardName(card),
+          destinations: [...new Set(Object.values(row.destinations))],
+        } satisfies PaymentRequest;
+      },
+    );
     app.post<{ Params: { id: string } }>(
       '/api/payment-requests/:id',
       { bodyLimit: 1024 },
       async (request, reply) => {
         const parsed = z
-          .object({ code: z.string().regex(/^\d{3,4}$/) })
+          .object({ code: z.string().regex(/^\d{3,4}$/), agentId: z.uuid().optional() })
           .strict()
           .safeParse(request.body);
         if (!parsed.success || !z.uuid().safeParse(request.params.id).success)
           return reply.code(400).send({ error: 'Check the payment fields.' });
-        const { code } = parsed.data;
+        const { code, agentId } = parsed.data;
         const row = await open(request.params.id, {});
         const card = (await options.cards()).find((item) => item.id === row?.card_id);
         if (!row || !card)
           return reply.code(409).send({ error: 'This payment needs a fresh secure request.' });
+        const refused = await paymentChatRefusal(pool, ownerId, row.turn_id, agentId);
+        if (refused) return reply.code(409).send({ error: refused });
         try {
           await enter(row, card, code);
           return { ok: true };

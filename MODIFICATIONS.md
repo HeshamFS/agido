@@ -34,7 +34,7 @@ This repository is a modified version of [Nod](https://github.com/n8n-io/nod) by
 - `src/ports/agent.ts`: `RuntimeContext.agent` carries the acting agent's profile, with callbacks that re-read its current scope; a session can be told which provider tools it may register.
 - `src/providers/pi/index.ts`: registers only the sandbox, web and codemode tools the session allows.
 - `src/server/integrations.ts`: tells the crew guard which app an action belongs to, by the same rule that runs it.
-- `src/server/payments.ts`: a payment code is entered only after the crew check of the requesting turn's current scope; a refused request expires without reading the card, and the refusal names the reason.
+- `src/server/payments.ts`: a payment code is entered only after the crew check of the requesting turn's current scope; a refused request expires without reading the card, and the refusal names the reason; the payment form opens and takes a code only from the chat the requesting work belongs to.
 - `src/server/discovered-connections.ts`: the MCP server list and an app tool search can be limited to some connections before their MCP tool catalogs load.
 - `src/runtime/prompt.ts`: the agent's profile follows the fixed rules as untrusted data, and the owner context lists the crew.
 - `src/runtime/index.ts`: the agent goes into the system prompt; an agent other than the primary is offered, in its own tool list and its helpers', only the tools of its scope and place, never the computer, local files, the `nod` tool or the settings actions of `memory`; the skill guides it sees are its scope's; and a sandbox or web tool outside its scope is refused before it runs.
@@ -42,7 +42,8 @@ This repository is a modified version of [Nod](https://github.com/n8n-io/nod) by
 - `src/web/pages/chat.tsx`: takes an agent: its reads, sends, card choices and Stop use that agent's chat, and it shows only that conversation's activity, without search, voice notes, restart or the first-run welcome; an archived agent's chat is read-only.
 - `src/web/components/composer.tsx`: voice notes can be switched off and the stop button renamed.
 - `src/server/agent-reactions.ts`: an agent reacts only to owner messages of its own conversation.
-- `src/server/chat-verification.ts`: a security code and the pending payment list are limited to requests whose work belongs to the conversation the code was typed in, so a delegated task's code is used only in its agent's chat, while a reply to its request in the main chat is told to answer there.
+- `src/server/chat-verification.ts`: a security code and the pending payment list are limited to requests whose work belongs to the conversation the code was typed in, so a delegated task's code is used only in its agent's chat, while a reply to its request in the main chat is told to answer there; a code without a reply goes to the one request that chat shows, and is refused when that request belongs to another chat or more than one could be meant.
+- `src/server/audio-messages.ts`: a voice note is matched to the payment requests of its own chat after transcription, so a payment waiting in another chat neither blocks dictation nor lets a spoken code reach the chat.
 - `src/web/components/sidebar.tsx`: lists the crew's agents under Chat and hands the main chat's unread count to that list.
 - `src/web/hooks/use-app-state.ts`: reads one agent's chat state and drops live text from other conversations.
 

@@ -338,3 +338,30 @@ export async function reactionWakes(
   });
   return true;
 }
+
+export const paymentChatError = (name: string | null) =>
+  `This payment belongs to ${name ? `${name}'s chat` : 'another chat'}: open it there. Nothing was entered.`;
+
+export async function paymentChatRefusal(
+  client: Query,
+  ownerId: string,
+  turnId: string,
+  agentId: string | undefined,
+) {
+  if (agentId !== undefined && !uuidPattern.test(agentId)) return paymentChatError(null);
+  const row = (
+    await client.query<{ shown: boolean; name: string | null }>(
+      `SELECT COALESCE(ct.conversation_id,u.thread_id) IS NOT DISTINCT FROM
+           CASE WHEN $3::uuid IS NULL THEN u.thread_id
+             ELSE (SELECT CASE WHEN a.is_primary THEN u.thread_id ELSE a.session_id END FROM crew_agents a
+               WHERE a.owner_id=u.owner_id AND a.id=$3::uuid AND a.archived_at IS NULL) END AS shown,
+         ca.name
+       FROM turns u
+       LEFT JOIN crew_turns ct ON ct.owner_id=u.owner_id AND ct.turn_id=u.id
+       LEFT JOIN crew_agents ca ON ca.owner_id=ct.owner_id AND ca.id=ct.agent_id AND NOT ca.is_primary
+       WHERE u.owner_id=$1 AND u.id=$2`,
+      [ownerId, turnId, agentId ?? null],
+    )
+  ).rows[0];
+  return row?.shown ? undefined : paymentChatError(row?.name ?? null);
+}

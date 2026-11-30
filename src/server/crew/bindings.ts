@@ -1,6 +1,6 @@
 import type { Pool, PoolClient } from 'pg';
 import { conversationsOf, visibleIn, type CrewPlace } from '../../shared/crew/visibility.ts';
-import { admitAgent, archivedError } from './admission.ts';
+import { admitAgent, archivedError, crewFailure } from './admission.ts';
 
 export interface TurnBinding {
   agentId: string | null;
@@ -10,6 +10,9 @@ export interface TurnBinding {
   chainId?: string | null;
   seq?: number | null;
 }
+
+export const foreignCardError =
+  'This approval belongs to another chat, so this reply approved nothing. Answer it in that chat.';
 
 export const unboundTurnError =
   'This work has no crew record, so it did not run. Nothing was sent or changed.';
@@ -185,14 +188,10 @@ export async function withoutForeignReply<
     cardChoice?: boolean;
     conversationId?: string;
     binding?: TurnBinding;
+    client?: unknown;
   },
 >(client: Query, ownerId: string, options: T): Promise<T> {
-  if (
-    !options.replyToMessageId ||
-    options.approvalAnswer ||
-    options.questionAnswer !== undefined ||
-    options.cardChoice
-  )
+  if (!options.replyToMessageId || options.approvalAnswer || options.questionAnswer !== undefined)
     return options;
   const conversation = options.binding?.conversationId ?? options.conversationId;
   const reader = conversation ? '$3::uuid' : 'm.thread_id';
@@ -207,7 +206,9 @@ export async function withoutForeignReply<
         : [ownerId, options.replyToMessageId],
     )
   ).rows[0];
+  if (target?.foreign_card && !options.client) throw crewFailure(409, foreignCardError);
   if (!target || (target.visible && !target.foreign_card)) return options;
+  if (options.cardChoice && !target.foreign_card) return options;
   return { ...options, replyToMessageId: undefined, replyQuote: undefined };
 }
 

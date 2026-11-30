@@ -32,6 +32,8 @@ export const texts = {
 const unavailableMessage =
   'This payment request is no longer available. Continue the task to request a new one.';
 const securityCodeOnly = 'Send just the card’s security code.';
+const elsewhereMessage =
+  'A payment in another chat is waiting for its security code. Nod did not use this code: answer it in that chat.';
 
 function conflict(message: string) {
   return Object.assign(new Error(message), { statusCode: 409 });
@@ -215,13 +217,14 @@ export async function createChatVerification(
         )
           throw conflict(unavailableMessage);
       }
-      const requests = await client.query<{ id: string; turn_id: string }>(
-        `SELECT r.id,r.turn_id FROM ${codeRequests} r JOIN turns u ON u.id=r.turn_id
+      const requests = await client.query<{ id: string; turn_id: string; bound: boolean }>(
+        `SELECT r.id,r.turn_id,${boundToSql('u.owner_id', 'u.id', 'u.thread_id', '$6::uuid')} AS bound
+         FROM ${codeRequests} r JOIN turns u ON u.id=r.turn_id
          WHERE r.owner_id=$1 AND u.owner_id=$1 AND u.channel=$2 AND r.thread_id=$5
            AND r.status='pending' AND u.channel='web'
            AND ${waitingTurnSql('u', 'credentials')}
            AND ($3::uuid IS NULL OR r.turn_id=$3) AND ($4::text IS NULL OR r.id=$4)
-           AND ${boundToSql('u.owner_id', 'u.id', 'u.thread_id', '$6::uuid')}
+           AND ${visibleInSql('u.owner_id', 'u.id', 'u.thread_id', '$6::uuid')}
            ORDER BY u.created_at,r.id LIMIT 2`,
         [options.ownerId, channel, turnId ?? null, requestId ?? null, thread.id, conversation],
       );
@@ -253,7 +256,7 @@ export async function createChatVerification(
         if (waiting)
           throw conflict(
             waiting.elsewhere
-              ? 'A payment in another chat is waiting for its security code. Nod did not use this code: answer it in that chat.'
+              ? elsewhereMessage
               : waiting.channel !== channel
                 ? 'Open the secure payment link in Nod. Nod did not use this code.'
                 : securityCodeOnly,
@@ -266,6 +269,7 @@ export async function createChatVerification(
           'More than one payment needs a security code. Reply to the payment request you want to complete.',
         );
       const request = requests.rows[0]!;
+      if (!request.bound) throw conflict(elsewhereMessage);
       if (incompatible || !code) throw conflict(securityCodeOnly);
       const codeFingerprint = await fingerprint(code, input);
       input.signal?.throwIfAborted();
