@@ -6,6 +6,8 @@ import {
   sameAdmission,
   scheduleAdmission,
   scheduleRunStarting,
+  scheduleWatchBlocked,
+  scheduleWatchState,
 } from './crew/schedules.ts';
 import { scheduleRunModel } from './crew/runtime.ts';
 import type { TurnBinding } from './crew/bindings.ts';
@@ -567,10 +569,11 @@ export function createSchedules(dependencies: ScheduleDependencies) {
             ),
           )
         : undefined;
-    const marker =
-      watching && !watching.refused
-        ? await dependencies.watchState?.(watched!.watch!).catch(() => null)
-        : null;
+    const watch = watching
+      ? await scheduleWatchState(pool, ownerId, watching, watched!.watch!, async (ids) =>
+          dependencies.watchState?.(ids).catch(() => null),
+        )
+      : { marker: null };
     job.signal.throwIfAborted();
     const capture = snapshotAnalytics(dependencies.analytics);
     let superseded: { ids: string[]; browsers: string[] } = { ids: [], browsers: [] };
@@ -592,9 +595,9 @@ export function createSchedules(dependencies: ScheduleDependencies) {
       const admitted = await scheduleAdmission(client, ownerId, row.id, () =>
         lockThread(client, ownerId),
       );
-      if (row.kind === 'recurring' && !admitted.refused)
-        superseded = await supersedeWaiting(client, row.id, capture);
-      const busy = await activeRun(client, row.id);
+      const active = await activeRun(client, row.id);
+      const busy =
+        row.kind === 'once' ? Boolean(active) : Boolean(active && active.status !== 'waiting');
       if (row.kind === 'once' && busy) {
         await enqueue(client, row, new Date(now().getTime() + 60_000));
         job.signal.throwIfAborted();
@@ -626,8 +629,12 @@ export function createSchedules(dependencies: ScheduleDependencies) {
         );
         return true;
       }
-      const unchanged =
-        marker && sameAdmission(watching, admitted) ? `${row.revision}:${marker}` : null;
+      const current = sameAdmission(watching, admitted);
+      if (current && watch.blocked) {
+        await scheduleWatchBlocked(client, ownerId, row.id, watch.blocked);
+        return true;
+      }
+      const unchanged = current && watch.marker ? `${row.revision}:${watch.marker}` : null;
       if (unchanged) {
         if (
           row.watchMarker === unchanged &&
@@ -649,6 +656,7 @@ export function createSchedules(dependencies: ScheduleDependencies) {
       const due = row.kind === 'once' ? row.runAt! : row.nextRun!;
       const started = now();
       const missed = missedFires(row, due, started);
+      if (row.kind === 'recurring') superseded = await supersedeWaiting(client, row.id, capture);
       await scheduleRunStarting(client, ownerId, row.id);
       await startRun(
         client,

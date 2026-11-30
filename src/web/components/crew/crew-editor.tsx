@@ -229,11 +229,13 @@ function ScheduleSection({
                 <small>
                   {schedule.blocked === 'lookup_failed'
                     ? 'Its last run was skipped: this agent could not be checked'
-                    : schedule.blocked
-                      ? 'Its next run is blocked: this agent is archived'
-                      : schedule.enabled
-                        ? 'On'
-                        : 'Paused'}
+                    : schedule.blocked === 'watch_out_of_scope'
+                      ? 'Its last run was skipped: it watches an app outside this agent’s scope'
+                      : schedule.blocked
+                        ? 'Its next run is blocked: this agent is archived'
+                        : schedule.enabled
+                          ? 'On'
+                          : 'Paused'}
                 </small>
               </span>
               <Button

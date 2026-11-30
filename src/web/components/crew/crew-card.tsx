@@ -128,7 +128,9 @@ export function CrewCard({
           <p key={schedule.id} className="crew-blocked" role="status">
             {schedule.blocked === 'lookup_failed'
               ? `Blocked run: '${schedule.title}' was skipped because ${agent.name} could not be checked. It tries again at its next time.`
-              : `Blocked run: '${schedule.title}' cannot run while ${agent.name} is archived. Move it to another agent.`}
+              : schedule.blocked === 'watch_out_of_scope'
+                ? `Blocked run: '${schedule.title}' watches an app outside ${agent.name}'s scope. Add the app to its scope or move the schedule.`
+                : `Blocked run: '${schedule.title}' cannot run while ${agent.name} is archived. Move it to another agent.`}
           </p>
         ))}
       <div className="crew-card-actions">

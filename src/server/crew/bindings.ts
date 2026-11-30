@@ -10,6 +10,7 @@ export interface TurnBinding {
   originConversationId?: string | null;
   chainId?: string | null;
   seq?: number | null;
+  generation?: { assignment: string; revision: string };
 }
 
 export const foreignCardError =
@@ -115,6 +116,18 @@ export async function bindTurn(
       binding.seq ?? null,
     ],
   );
+  if (binding.place === 'schedule' && binding.generation)
+    await client.query(
+      `INSERT INTO crew_run_generations(turn_id,owner_id,agent_id,assignment_generation,agent_revision)
+       VALUES($1,$2,$3,$4,$5) ON CONFLICT (turn_id) DO NOTHING`,
+      [
+        turnId,
+        ownerId,
+        binding.agentId,
+        binding.generation.assignment,
+        binding.generation.revision,
+      ],
+    );
   return binding;
 }
 

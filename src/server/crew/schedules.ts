@@ -13,22 +13,37 @@ import { archivedError, crewFailure, missingAgentError, uuidPattern } from './ad
 import { ensureChatSession } from './chats.ts';
 import type { TurnBinding } from './bindings.ts';
 import type { ModelSelection } from '../../shared/models.ts';
+import { groupAllowed, listed, readScope, type CrewScope } from '../../shared/crew/scope.ts';
+import { sharedScope } from './scope-gate.ts';
 
 type Query = Pick<PoolClient, 'query'>;
 
+export interface RunGeneration {
+  assignment: string;
+  revision: string;
+}
+
 export type ScheduleAgent =
-  | { kind: 'primary'; model: ModelSelection | null; token: string }
+  | { kind: 'primary'; model: ModelSelection | null; token: string; generation: RunGeneration }
   | {
       kind: 'agent';
       agentId: string;
       conversationId: string;
       model: ModelSelection | null;
+      scope: CrewScope;
       token: string;
+      generation: RunGeneration;
     }
   | { kind: 'refused'; reason: 'archived' | 'missing'; name?: string };
 
 export type ScheduleAdmission =
-  | { refused: false; binding: TurnBinding; model: ModelSelection | null; token: string }
+  | {
+      refused: false;
+      binding: TurnBinding;
+      model: ModelSelection | null;
+      token: string;
+      agentId: string | null;
+    }
   | { refused: true };
 
 export const missingScheduleError = 'This schedule does not exist.';
@@ -48,15 +63,19 @@ async function schedulesReady(client: Query) {
 const assignmentSql =
   'SELECT agent_id,updated_at FROM crew_schedules WHERE owner_id=$1 AND schedule_id=$2';
 
-async function primaryModel(client: Query, ownerId: string) {
-  return (
-    (
-      await client.query<{ model: ModelSelection | null }>(
-        'SELECT model FROM crew_agents WHERE owner_id=$1 AND is_primary AND archived_at IS NULL',
-        [ownerId],
-      )
-    ).rows[0]?.model ?? null
-  );
+async function primaryAgent(client: Query, ownerId: string) {
+  const row = (
+    await client.query<{ model: ModelSelection | null; updated_at: Date }>(
+      'SELECT model,updated_at FROM crew_agents WHERE owner_id=$1 AND is_primary AND archived_at IS NULL',
+      [ownerId],
+    )
+  ).rows[0];
+  return {
+    kind: 'primary' as const,
+    model: row?.model ?? null,
+    token: 'primary',
+    generation: { assignment: 'primary', revision: row?.updated_at.toISOString() ?? 'none' },
+  };
 }
 
 async function scheduleAgent(
@@ -67,8 +86,7 @@ async function scheduleAgent(
   const assigned = (
     await client.query<{ agent_id: string; updated_at: Date }>(assignmentSql, [ownerId, scheduleId])
   ).rows[0];
-  if (!assigned)
-    return { kind: 'primary', model: await primaryModel(client, ownerId), token: 'primary' };
+  if (!assigned) return primaryAgent(client, ownerId);
   const token = `${assigned.agent_id}:${assigned.updated_at.toISOString()}`;
   const agent = (
     await client.query<{
@@ -76,28 +94,43 @@ async function scheduleAgent(
       is_primary: boolean;
       archived_at: Date | null;
       model: ModelSelection | null;
+      scope: unknown;
+      updated_at: Date;
     }>(
-      'SELECT name,is_primary,archived_at,model FROM crew_agents WHERE owner_id=$1 AND id=$2 FOR UPDATE',
+      'SELECT name,is_primary,archived_at,model,scope,updated_at FROM crew_agents WHERE owner_id=$1 AND id=$2 FOR UPDATE',
       [ownerId, assigned.agent_id],
     )
   ).rows[0];
   if (!agent) return { kind: 'refused', reason: 'missing' };
   if (agent.archived_at) return { kind: 'refused', reason: 'archived', name: agent.name };
-  if (agent.is_primary) return { kind: 'primary', model: agent.model, token };
+  const generation = {
+    assignment: assigned.updated_at.toISOString(),
+    revision: agent.updated_at.toISOString(),
+  };
+  if (agent.is_primary) return { kind: 'primary', model: agent.model, token, generation };
   const chat = await ensureChatSession(client, ownerId, assigned.agent_id);
   return {
     kind: 'agent',
     agentId: assigned.agent_id,
     conversationId: chat.session_id!,
     model: agent.model,
+    scope: readScope(agent.scope),
     token,
+    generation,
   };
 }
 
 function bindingOf(found: ScheduleAgent, threadId: string): TurnBinding {
   return found.kind === 'agent'
-    ? { agentId: found.agentId, place: 'schedule', conversationId: found.conversationId }
-    : { agentId: null, place: 'schedule', conversationId: threadId };
+    ? {
+        agentId: found.agentId,
+        place: 'schedule',
+        conversationId: found.conversationId,
+        generation: found.generation,
+      }
+    : found.kind === 'primary'
+      ? { agentId: null, place: 'schedule', conversationId: threadId, generation: found.generation }
+      : { agentId: null, place: 'schedule', conversationId: threadId };
 }
 
 export async function scheduleBinding(
@@ -109,12 +142,48 @@ export async function scheduleBinding(
   const scheduleId = scheduleSourceId(sourceId);
   const found = scheduleId
     ? await scheduleAgent(client, ownerId, scheduleId)
-    : ({ kind: 'refused', reason: 'missing' } as const);
+    : await primaryAgent(client, ownerId);
   if (found.kind === 'refused')
     throw found.reason === 'archived'
       ? crewFailure(409, `${archivedError(found.name!)} Its schedule did not run.`)
       : crewFailure(404, `${missingAgentError} Its schedule did not run.`);
   return bindingOf(found, threadId);
+}
+
+export type WatchBlock = 'watch_out_of_scope';
+
+export async function scheduleWatchState(
+  pool: Pool,
+  ownerId: string,
+  admission: ScheduleAdmission,
+  connectionIds: string[],
+  poll: (connectionIds: string[]) => Promise<string | null | undefined>,
+): Promise<{ marker: string | null; blocked?: WatchBlock }> {
+  if (admission.refused) return { marker: null };
+  if (!admission.agentId) return { marker: (await poll(connectionIds)) ?? null };
+  const agentId = admission.agentId;
+  return sharedScope(agentId, async () => {
+    const agent = (
+      await pool.query<{ scope: unknown; archived_at: Date | null }>(
+        'SELECT scope,archived_at FROM crew_agents WHERE owner_id=$1 AND id=$2',
+        [ownerId, agentId],
+      )
+    ).rows[0];
+    const apps = (
+      await pool.query<{ id: string; slug: string }>(
+        'SELECT id::text AS id,slug FROM app_connections WHERE owner_id=$1 AND id::text=ANY($2::text[])',
+        [ownerId, connectionIds],
+      )
+    ).rows;
+    const scope = agent && !agent.archived_at ? readScope(agent.scope) : undefined;
+    const allowed =
+      scope &&
+      new Set(apps.map((app) => app.id)).size === new Set(connectionIds).size &&
+      groupAllowed(scope, 'apps') &&
+      apps.every((app) => listed(scope.apps, app.slug));
+    if (!allowed) return { marker: null, blocked: 'watch_out_of_scope' as const };
+    return { marker: (await poll(connectionIds)) ?? null };
+  });
 }
 
 const lookupCode = (error: unknown) => {
@@ -168,7 +237,21 @@ export async function scheduleAdmission(
     binding: bindingOf(found, threadId),
     model: found.model,
     token: found.token,
+    agentId: found.kind === 'agent' ? found.agentId : null,
   };
+}
+
+export async function scheduleWatchBlocked(
+  client: Query,
+  ownerId: string,
+  scheduleId: string,
+  reason: WatchBlock,
+) {
+  await client.query(
+    'UPDATE crew_schedules SET blocked_reason=$3 WHERE owner_id=$1 AND schedule_id=$2',
+    [ownerId, scheduleId, reason],
+  );
+  logFailure('crew_schedule_run_blocked', { name: 'CrewScheduleRunBlocked', code: reason });
 }
 
 export const sameAdmission = (earlier: ScheduleAdmission | undefined, current: ScheduleAdmission) =>
@@ -182,10 +265,13 @@ export async function scheduleRunStarting(client: Query, ownerId: string, schedu
 }
 
 export const observationPeerSql = (run: string, turn: string) =>
-  `(SELECT ct.agent_id FROM crew_turns ct WHERE ct.owner_id=${run}.owner_id AND ct.turn_id=${run}.turn_id)
-     IS NOT DISTINCT FROM (SELECT ct.agent_id FROM crew_turns ct WHERE ct.owner_id=${run}.owner_id AND ct.turn_id=${turn})
-   AND NOT EXISTS (SELECT 1 FROM crew_turns ct JOIN crew_agents a ON a.owner_id=ct.owner_id AND a.id=ct.agent_id
-     WHERE ct.owner_id=${run}.owner_id AND ct.turn_id=${turn} AND NOT a.is_primary AND ${run}.observed_at<a.updated_at)`;
+  `EXISTS (SELECT 1 FROM crew_run_generations theirs
+     JOIN turns current ON current.owner_id=theirs.owner_id AND current.id=${turn}
+     JOIN crew_run_generations mine ON mine.owner_id=current.owner_id AND mine.turn_id=current.session_id
+     WHERE theirs.owner_id=${run}.owner_id AND theirs.turn_id=${run}.turn_id
+       AND theirs.agent_id IS NOT DISTINCT FROM mine.agent_id
+       AND theirs.assignment_generation=mine.assignment_generation
+       AND theirs.agent_revision=mine.agent_revision)`;
 
 export async function retireQuiesced(client: Query, ownerId: string, scheduleId: string) {
   await client.query('DELETE FROM crew_quiesced WHERE owner_id=$1 AND schedule_id=$2', [
@@ -248,7 +334,7 @@ export async function readSchedules(pool: Pool, ownerId: string) {
       title: string;
       enabled: boolean;
       agent_id: string | null;
-      blocked: 'archived' | 'missing' | 'lookup_failed' | null;
+      blocked: 'archived' | 'missing' | 'lookup_failed' | 'watch_out_of_scope' | null;
     }>(
       `SELECT s.id,s.title,s.enabled,cs.agent_id,
          CASE WHEN cs.agent_id IS NULL THEN NULL WHEN a.id IS NULL THEN 'missing'
