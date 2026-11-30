@@ -7004,44 +7004,6 @@ async function delegationCases(
           const threadId = (await thread.activeThread()).id;
           const schedule = randomUUID();
           const job = randomUUID();
-          await pool.query(
-            `INSERT INTO turns(id,owner_id,thread_id,session_id,source,source_id,prompt,status,channel,background)
-           VALUES($1,$2,$3,$1,$4,$5,$6,'queued','web',true)`,
-            [
-              id,
-              ownerId,
-              threadId,
-              source,
-              source === 'schedule' ? `schedule:${schedule}:${job}` : null,
-              marker,
-            ],
-          );
-          if (source === 'schedule') {
-            await pool.query(
-              `INSERT INTO schedules(id,owner_id,title,prompt,cron,time_zone,kind)
-               VALUES($1,$2,$3,$3,'0 9 * * 1','UTC','recurring')`,
-              [schedule, ownerId, marker],
-            );
-            await pool.query(
-              `INSERT INTO schedule_runs(id,owner_id,schedule_id,schedule_revision,job_id,title,turn_id,scheduled_for,time_zone,authority)
-               VALUES($1,$2,$3,0,$4,$5,$6,now(),'UTC',$7)`,
-              [
-                randomUUID(),
-                ownerId,
-                schedule,
-                job,
-                marker,
-                id,
-                JSON.stringify({
-                  messages: [{ text: 'Run the synthetic schedule.', at: new Date().toISOString() }],
-                }),
-              ],
-            );
-          }
-          await pool.query(
-            'INSERT INTO crew_turns(turn_id,owner_id,agent_id,place,conversation_id) VALUES($1,$2,NULL,$3,$4)',
-            [id, ownerId, source, threadId],
-          );
           const seen: { before?: unknown; after?: unknown; result?: Result } = {};
           behaviours.set(marker, async (entry) => {
             seen.before = await counts();
@@ -7053,6 +7015,48 @@ async function delegationCases(
             });
             seen.after = await counts();
           });
+          await transaction(async (client) => {
+            await client.query(
+              `INSERT INTO turns(id,owner_id,thread_id,session_id,source,source_id,prompt,status,channel,background)
+           VALUES($1,$2,$3,$1,$4,$5,$6,'queued','web',true)`,
+              [
+                id,
+                ownerId,
+                threadId,
+                source,
+                source === 'schedule' ? `schedule:${schedule}:${job}` : null,
+                marker,
+              ],
+            );
+            if (source === 'schedule') {
+              await client.query(
+                `INSERT INTO schedules(id,owner_id,title,prompt,cron,time_zone,kind)
+               VALUES($1,$2,$3,$3,'0 9 * * 1','UTC','recurring')`,
+                [schedule, ownerId, marker],
+              );
+              await client.query(
+                `INSERT INTO schedule_runs(id,owner_id,schedule_id,schedule_revision,job_id,title,turn_id,scheduled_for,time_zone,authority)
+               VALUES($1,$2,$3,0,$4,$5,$6,now(),'UTC',$7)`,
+                [
+                  randomUUID(),
+                  ownerId,
+                  schedule,
+                  job,
+                  marker,
+                  id,
+                  JSON.stringify({
+                    messages: [
+                      { text: 'Run the synthetic schedule.', at: new Date().toISOString() },
+                    ],
+                  }),
+                ],
+              );
+            }
+            await client.query(
+              'INSERT INTO crew_turns(turn_id,owner_id,agent_id,place,conversation_id) VALUES($1,$2,NULL,$3,$4)',
+              [id, ownerId, source, threadId],
+            );
+          }, pool);
           await transaction((client) => thread.wakeThreadAt(client, new Date()), pool);
           await finished(id, marker);
           assert.ok(
