@@ -4492,6 +4492,263 @@ async function crewScheduleCases(
     assert.equal((await request('POST', `/api/crew/agents/${jobHunter}/restore`)).statusCode, 200);
   });
 
+  type Intercept = {
+    match: string;
+    count: number;
+    replace?: string;
+    hold?: Promise<void>;
+    entered?: (pid: number) => void;
+  };
+  const intercepts: Intercept[] = [];
+  const clientQuery = pg.Client.prototype.query as (...args: unknown[]) => unknown;
+  t.mock.method(pg.Client.prototype, 'query', function (this: pg.Client, ...args: unknown[]) {
+    const first = args[0] as string | { text?: string } | undefined;
+    const text = typeof first === 'string' ? first : first?.text;
+    const hit =
+      typeof text === 'string' ? intercepts.find((entry) => text.includes(entry.match)) : undefined;
+    if (hit) {
+      hit.count++;
+      if (hit.replace) {
+        args = [hit.replace, []];
+        hit.replace = undefined;
+      }
+    }
+    const result = clientQuery.apply(this, args);
+    const hold = hit?.hold;
+    if (!hit || !hold || !(result instanceof Promise)) return result;
+    hit.hold = undefined;
+    return result.then(async (value) => {
+      hit.entered?.((this as unknown as { processID: number }).processID);
+      await hold;
+      return value;
+    });
+  });
+  const intercept = (match: string, extra: Partial<Intercept> = {}) => {
+    const entry: Intercept = { match, count: 0, ...extra };
+    intercepts.push(entry);
+    return entry;
+  };
+  const assignmentLookup = intercept(
+    'SELECT agent_id FROM crew_schedules WHERE owner_id=$1 AND schedule_id=$2',
+  );
+
+  await t.test('a fire and the agent’s Start fresh interleave without a deadlock', async () => {
+    const interleaved = await schedule('Synthetic interleaved search');
+    await assigned(interleaved.id, writer);
+    const before = await jobOf(interleaved.id);
+    let entered!: (pid: number) => void;
+    const inside = new Promise<number>((resolve) => {
+      entered = resolve;
+    });
+    let release!: () => void;
+    const hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    intercept('SELECT name,is_primary,archived_at,model FROM crew_agents', { hold, entered });
+    const firing = fire(interleaved.id);
+    const pid = await inside;
+    const resetting = request('POST', `/api/crew/agents/${writer}/reset`);
+    await until(
+      async () =>
+        (
+          await pool.query(
+            'SELECT count(*)::int AS n FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid))',
+            [pid],
+          )
+        ).rows[0].n as number,
+      (n) => n > 0,
+      'Start fresh waiting behind the fire',
+    );
+    release();
+    const [run, reset] = await Promise.all([firing, resetting]);
+    assert.ok(run, 'the fire started its run');
+    assert.equal(reset.statusCode, 200, reset.body);
+    const after = await jobOf(interleaved.id);
+    assert.ok(after.job_id && after.job_id !== before.job_id);
+    await settled(run);
+    await request('DELETE', `/api/schedules/${interleaved.id}`);
+  });
+
+  await t.test('a fire looks up its agent once and a failed lookup is a blocked run', async () => {
+    const looked = await schedule('Synthetic looked-up search');
+    await assigned(looked.id, jobHunter);
+    behaviours.set('Synthetic looked-up search', async () => 'Synthetic looked-up report.');
+    const lookups = assignmentLookup.count;
+    const first = (await fire(looked.id))!;
+    assert.ok(first);
+    assert.equal(assignmentLookup.count - lookups, 1);
+    await settled(first);
+    const before = await jobOf(looked.id);
+    assignmentLookup.replace = 'SELECT 1/0';
+    const skipped = await fire(looked.id);
+    assert.equal(skipped, undefined);
+    assert.equal((await runRows(looked.id)).length, 1);
+    const after = await jobOf(looked.id);
+    assert.ok(after.job_id && after.job_id !== before.job_id);
+    const blocked = async () =>
+      (
+        (await view()).schedules[jobHunter].assigned as Array<{ id: string; blocked?: string }>
+      ).find((item) => item.id === looked.id)?.blocked;
+    assert.equal(await blocked(), 'lookup_failed');
+    const recovered = (await fire(looked.id))!;
+    assert.ok(recovered);
+    await settled(recovered);
+    assert.equal(await blocked(), undefined);
+    assignmentLookup.replace = 'SELECT 1/0';
+    assert.equal(await fire(looked.id), undefined);
+    assert.equal(await blocked(), 'lookup_failed');
+    await assigned(looked.id, fundingScout);
+    await assigned(looked.id, jobHunter);
+    assert.equal(await blocked(), undefined);
+    await request('DELETE', `/api/schedules/${looked.id}`);
+  });
+
+  await t.test('a paused model is checked as the run would choose it', async () => {
+    const pausedModel = mainModel;
+    const pausing = t.mock.method(
+      models,
+      'paused',
+      (origin: { schedule?: { modelId?: string } | null }) =>
+        (origin.schedule?.modelId ?? mainModel) === pausedModel,
+    );
+    try {
+      const hunting = await schedule('Synthetic agent model search');
+      const scouting = await schedule('Synthetic default model scout');
+      await assigned(hunting.id, jobHunter);
+      await assigned(scouting.id, fundingScout);
+      behaviours.set('Synthetic agent model search', async () => 'Synthetic agent model report.');
+      const run = (await fire(hunting.id))!;
+      assert.ok(run, 'the agent’s healthy model runs');
+      await settled(run);
+      assert.equal((await started(run)).model, agentModel);
+      assert.equal(await fire(scouting.id), undefined);
+      assert.equal(
+        (
+          await pool.query("SELECT skipped->0->>'reason' AS reason FROM schedules WHERE id=$1", [
+            scouting.id,
+          ])
+        ).rows[0].reason,
+        'paused',
+      );
+      for (const id of [hunting.id, scouting.id]) await request('DELETE', `/api/schedules/${id}`);
+    } finally {
+      pausing.mock.restore();
+    }
+  });
+
+  await t.test('a watched schedule polls accounts only for an admitted agent', async () => {
+    let polls = 0;
+    const polling = t.mock.method(application.integrations, 'watchState', async () => {
+      polls++;
+      return 'synthetic-marker';
+    });
+    try {
+      const watched = await schedule('Synthetic watched search');
+      await pool.query('UPDATE schedules SET watch=$2::jsonb WHERE id=$1', [
+        watched.id,
+        JSON.stringify([gmail]),
+      ]);
+      const retired = await create({ name: 'Synthetic Retired Watcher', role: 'Synthetic' });
+      assert.equal((await request('POST', `/api/crew/agents/${retired}/archive`)).statusCode, 200);
+      await pool.query(
+        'INSERT INTO crew_schedules(schedule_id,owner_id,agent_id) VALUES($1,$2,$3)',
+        [watched.id, ownerId, retired],
+      );
+      const before = await jobOf(watched.id);
+      assert.equal(await fire(watched.id), undefined);
+      assert.equal(polls, 0);
+      assert.deepEqual(await runRows(watched.id), []);
+      const after = await jobOf(watched.id);
+      assert.ok(after.job_id && after.job_id !== before.job_id);
+      await assigned(watched.id, jobHunter);
+      behaviours.set('Synthetic watched search', async () => 'Synthetic watched report.');
+      const run = (await fire(watched.id))!;
+      assert.ok(run);
+      assert.equal(polls, 1);
+      await settled(run);
+      await request('DELETE', `/api/schedules/${watched.id}`);
+    } finally {
+      polling.mock.restore();
+    }
+  });
+
+  await t.test('Needs your input opens the chat of the agent whose run asked', async () => {
+    const asking = await schedule('Synthetic focus question run');
+    await assigned(asking.id, jobHunter);
+    behaviours.set('Synthetic focus question run', async (entry) => {
+      await tool(entry, 'ask_user', { question: 'Synthetic: which deadline matters?' });
+    });
+    const run = (await fire(asking.id))!;
+    assert.equal((await settled(run)).status, 'waiting');
+    const listed = (
+      (await request('GET', '/api/schedules')).json() as Array<{
+        id: string;
+        activeRun: { questionMessageId: string | null } | null;
+      }>
+    ).find((item) => item.id === asking.id)!;
+    const questionMessageId = listed.activeRun!.questionMessageId!;
+    assert.ok(questionMessageId);
+    await assigned(asking.id, fundingScout);
+    const chatOf = (id: string, requestHeaders: Record<string, string> = headers) =>
+      request('GET', `/api/crew/messages/${id}/chat`, undefined, requestHeaders);
+    assert.deepEqual((await chatOf(questionMessageId)).json(), { agentId: jobHunter });
+    assert.equal(
+      (await chatOf(questionMessageId, { host: headers.host, origin: headers.origin })).statusCode,
+      401,
+    );
+    assert.equal((await chatOf(randomUUID())).statusCode, 404);
+    const mainMessage = (
+      await pool.query(
+        `SELECT m.id FROM messages m JOIN crew_turns ct ON ct.turn_id=m.turn_id
+         WHERE ct.agent_id IS NULL AND m.owner_id=$1 LIMIT 1`,
+        [ownerId],
+      )
+    ).rows[0].id as string;
+    assert.deepEqual((await chatOf(mainMessage)).json(), { agentId: null });
+    const { JSDOM } = await import('jsdom');
+    const dom = new JSDOM('<!doctype html><div id="root"></div>', {
+      url: 'https://nod.example.test/schedule',
+    });
+    const globals = {
+      window: dom.window,
+      document: dom.window.document,
+      CustomEvent: dom.window.CustomEvent,
+      PopStateEvent: dom.window.PopStateEvent,
+    };
+    const originals = new Map(
+      Object.keys(globals).map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]),
+    );
+    for (const [key, value] of Object.entries(globals))
+      Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+    const fetching = t.mock.method(globalThis, 'fetch', async (path: RequestInfo | URL) => {
+      const reply = await request('GET', String(path));
+      return new Response(reply.body, { status: reply.statusCode });
+    });
+    try {
+      const { focusMessageInItsChat } = await import('../src/web/lib/crew-focus.ts');
+      await focusMessageInItsChat(questionMessageId);
+      assert.equal(dom.window.location.pathname, `/crew/${jobHunter}`);
+      assert.equal(
+        new URLSearchParams(dom.window.location.search).get('message'),
+        questionMessageId,
+      );
+      const focused: string[] = [];
+      dom.window.addEventListener('nod:focus-message', (event) =>
+        focused.push((event as CustomEvent<{ messageId: string }>).detail.messageId),
+      );
+      await focusMessageInItsChat(mainMessage);
+      assert.deepEqual(focused, [mainMessage]);
+    } finally {
+      fetching.mock.restore();
+      for (const [key, descriptor] of originals)
+        if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+        else delete (globalThis as Record<string, unknown>)[key];
+      dom.window.close();
+    }
+    await retire(run);
+    await request('DELETE', `/api/schedules/${asking.id}`);
+  });
+
   await t.test('the quiesce script pauses agents’ schedules until they are handled', async () => {
     const quiesce = await readFile('deployment/self-host/crew-quiesce.sql', 'utf8');
     const moved = await schedule('Synthetic quiesced moved');
@@ -4527,6 +4784,11 @@ async function crewScheduleCases(
     assert.ok(!(await listed()).includes(moved.id));
     assert.equal(
       (await request('PATCH', `/api/schedules/${enabledAgain.id}`, { enabled: true })).statusCode,
+      200,
+    );
+    assert.ok(!(await listed()).includes(enabledAgain.id));
+    assert.equal(
+      (await request('PATCH', `/api/schedules/${enabledAgain.id}`, { enabled: false })).statusCode,
       200,
     );
     assert.ok(!(await listed()).includes(enabledAgain.id));
