@@ -2288,6 +2288,29 @@ async function turnBindingCases(
     const primaryTurn = await queued({ agent: null, conversation: threadId });
     const agentApproval = await seedApproval(threadId, agentTurn, 'Agent');
     const primaryApproval = await seedApproval(threadId, primaryTurn, 'Primary');
+    await seedMessage(threadId, agentTurn, 'user', 'You can send the landlord reply now.');
+    const neighbour = `crew-neighbour-${randomUUID()}`;
+    const [quietThread, quietTurn] = [randomUUID(), randomUUID()];
+    await pool.query('INSERT INTO threads(id,owner_id) VALUES($1,$2)', [quietThread, neighbour]);
+    await pool.query(
+      `INSERT INTO turns(id,owner_id,thread_id,session_id,source,prompt,status)
+       VALUES($1,$2,$3,$3,'user','Synthetic main chat','succeeded')`,
+      [quietTurn, neighbour, quietThread],
+    );
+    await pool.query(
+      `INSERT INTO crew_turns(turn_id,owner_id,agent_id,place,conversation_id) VALUES($1,$2,NULL,'chat',$3)`,
+      [quietTurn, neighbour, quietThread],
+    );
+    await pool.query(
+      `INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id) VALUES($1,$2,'user','Synthetic main chat',$3,$4)`,
+      [randomUUID(), neighbour, quietThread, quietTurn],
+    );
+    const boundaries = async (id: string) =>
+      (await pool.query('SELECT chat_cleared_at,chat_restarted_at FROM threads WHERE id=$1', [id]))
+        .rows[0] as { chat_cleared_at: Date | null; chat_restarted_at: Date | null };
+    const runs = async () =>
+      Number((await pool.query('SELECT count(*) FROM crew_quiesce_runs')).rows[0].count);
+    const before = await runs();
     const restore = await refusal('turns', 'UPDATE');
     try {
       await assert.rejects(run());
@@ -2296,12 +2319,25 @@ async function turnBindingCases(
     }
     assert.equal(await approvalStatus(agentApproval), 'pending');
     assert.equal((await statusOf(agentTurn)).status, 'queued');
+    assert.equal(await runs(), before);
+    assert.equal((await boundaries(threadId)).chat_cleared_at, null);
     await run();
+    assert.equal(await runs(), before + 1);
+    const cleared = await boundaries(threadId);
+    assert.ok(cleared.chat_cleared_at && cleared.chat_restarted_at);
+    assert.deepEqual(await boundaries(quietThread), {
+      chat_cleared_at: null,
+      chat_restarted_at: null,
+    });
     assert.equal((await statusOf(agentTurn)).status, 'cancelled');
     assert.equal((await statusOf(groupTurn)).status, 'cancelled');
     assert.equal(await approvalStatus(agentApproval), 'expired');
     assert.equal((await statusOf(primaryTurn)).status, 'queued');
     assert.equal(await approvalStatus(primaryApproval), 'pending');
+    await run();
+    assert.equal(await runs(), before + 2);
+    for (const table of ['messages', 'crew_turns', 'turns', 'threads'])
+      await pool.query(`DELETE FROM ${table} WHERE owner_id=$1`, [neighbour]);
   });
 
   const arrivals = new Map<string, ReturnType<typeof deferred<RuntimeContext>>>();
