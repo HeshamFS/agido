@@ -123,7 +123,7 @@ Each card shows **This month** with what the agent's work cost since the start o
 
 ## Roll back to a version without crew
 
-Don't point an older version at an upgraded database without these steps. An older version doesn't know about agent work, so it could run an agent's task or approval as if it were yours. The steps below make the upgraded data safe for it, and you keep your history. They apply only to a self-hosted installation that uses the bundled PostgreSQL service, and the commands run from the folder that holds your `compose.yaml`, `.env` and `crew-quiesce.sql`. Every bundle includes `crew-quiesce.sql`. If your installation sets `DATABASE_URL` to an external database, these steps don't apply: to roll back, restore your pre-update backup into a fresh installation as described in [Back up and update a server](/deploy/server-operations/).
+Don't point an older version at an upgraded database without these steps. An older version doesn't know about agent work, so it could run an agent's task or approval as if it were yours. The steps below make the upgraded data safe for it, and you keep your history. They apply only to a self-hosted installation that uses the bundled PostgreSQL service, and the commands run from the folder that holds your `compose.yaml`, `.env` and `crew-quiesce.sql`. Every bundle includes `crew-quiesce.sql`. If your installation sets `DATABASE_URL` to an external database, these steps don't apply: restore the pre-upgrade database and the matching Nod data volumes with your own restore procedure, then start the older revision that matches them. The bundled `restore.sh` command works only with the bundled PostgreSQL service.
 
 1. Back up first. Give the backup a new, absolute folder path, as in [Back up](/deploy/server-operations/#back-up):
 
@@ -136,13 +136,16 @@ Don't point an older version at an upgraded database without these steps. An old
 2. With the new version still installed, stop the server so no new work starts, then run the quiesce script against the database. The script runs in one transaction: it either completes or changes nothing.
 
    ```sh title="Terminal"
-   docker compose --file compose.yaml --env-file .env stop server
-   docker compose --file compose.yaml --env-file .env exec -T postgres psql -U nod -d nod -v ON_ERROR_STOP=1 -f - < crew-quiesce.sql
+   docker compose --file compose.yaml --env-file .env stop server \
+     && docker compose --file compose.yaml --env-file .env exec -T postgres \
+       psql -U nod -d nod -v ON_ERROR_STOP=1 -f - < crew-quiesce.sql
    ```
+
+   Go on only if this command exits without an error. If it reports an error, nothing was changed: start the current version again with `docker compose --file compose.yaml --env-file .env start server` and stop here. After a successful run, keep the server stopped until the previous version is installed.
 
    The script touches only work that belongs to an agent chat, a group chat or a note. It cancels each such task that is still open, expires each approval that is still waiting for your answer, closes each choice card that is still open, and cancels each such reply that is queued, running or waiting. It also unlinks every such task, open or finished, from the work that ran it, so the older version can't reopen it. It records each link in the `crew_quiesced_tasks` table, and a version with crew links the tasks again when it starts. It does not delete anything, and it leaves your main-chat work alone. It applies to the whole installation, so it affects every owner's agent work.
 
-3. Install the previous version's bundle, as in [Update a bundle](/deploy/server-operations/#update-a-bundle).
+3. Only after the quiesce script succeeded, install the previous version's bundle, as in [Update a bundle](/deploy/server-operations/#update-a-bundle).
 
 4. Open Nod and check what you see:
    - The messages from agent chats appear in the main chat.
