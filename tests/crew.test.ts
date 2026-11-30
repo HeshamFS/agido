@@ -1087,12 +1087,14 @@ async function turnBindingCases(
   const { createTrust } = await import('../src/server/trust.ts');
   const { validateInstructionRevision } = await import('../src/server/owner-instructions.ts');
   const { initializeCrew } = await import('../src/server/crew/schema.ts');
-  const { unboundTurnError } = await import('../src/server/crew/bindings.ts');
+  const { groupBindingError, unboundTurnError } = await import('../src/server/crew/bindings.ts');
   const { actingTrust } = await import('../src/server/crew/evidence.ts');
   const { pendingAnswerChoicesSql } = await import('../src/server/answer-choices.ts');
   const { appConfirmation } = await import('../src/ports/agent.ts');
   const { ownerId } = await import('../src/server/config.ts');
   const pool = db.pool;
+  const turnCount = async () =>
+    (await pool.query('SELECT count(*)::int AS n FROM turns')).rows[0].n as number;
   const { createTasks } = await import('../src/server/tasks.ts');
   await createTasks({ pool, ownerId }).initialize();
   await thread.initializeThreads();
@@ -2078,15 +2080,19 @@ async function turnBindingCases(
     assert.equal(await parentOf(sent.turnId), null);
     assert.equal((await bindingOf(sent.turnId))?.agent_id, jobHunter);
     const own = await waitingIn();
-    const answered = await thread.submitUserMessage('@Writer warm and short.', [], {
-      ...addressed(writer, own.group),
-      replyToMessageId: own.question,
-    });
-    assert.equal(await parentOf(answered.turnId), own.asking);
-    assert.equal((await bindingOf(answered.turnId))?.agent_id, writer);
+    const turnsBefore = await turnCount();
+    await assert.rejects(
+      thread.submitUserMessage('@Writer warm and short.', [], {
+        ...addressed(writer, own.group),
+        replyToMessageId: own.question,
+      }),
+      (error: Error) => error.message === groupBindingError,
+    );
+    assert.equal(await turnCount(), turnsBefore);
+    assert.equal((await statusOf(own.asking)).status, 'waiting');
   });
 
-  await t.test('in a group another member’s newer turn leaves a question answerable', async () => {
+  await t.test('in a group another member’s newer turn leaves a question open', async () => {
     const threadId = await fresh();
     const group = await session(null, 'group');
     const dbNow = async () =>
@@ -2106,16 +2112,22 @@ async function turnBindingCases(
       });
       return { turnId, messageId: await seedMessage(threadId, turnId, 'assistant', text) };
     };
-    const parentOf = async (turnId: string) =>
-      (await pool.query('SELECT parent_turn_id FROM turns WHERE id=$1', [turnId])).rows[0]
-        .parent_turn_id as string | null;
+    const refused = async (text: string, options: Record<string, unknown>) => {
+      const turnsBefore = await turnCount();
+      await assert.rejects(
+        thread.submitUserMessage(text, [], options),
+        (error: Error) => error.message === groupBindingError,
+        text,
+      );
+      assert.equal(await turnCount(), turnsBefore);
+    };
     const question = await asks(writer, 'Which tone?');
     await thread.submitUserMessage('@Job Hunter find two postings.', [], member(jobHunter));
-    const answered = await thread.submitUserMessage('@Writer warm and short.', [], {
+    assert.equal((await statusOf(question.turnId)).status, 'waiting');
+    await refused('@Writer warm and short.', {
       ...member(writer),
       replyToMessageId: question.messageId,
     });
-    assert.equal(await parentOf(answered.turnId), question.turnId);
     const choice = await asks(writer, 'Which day?');
     await pool.query('UPDATE messages SET answer_choices=$1 WHERE id=$2', [
       JSON.stringify({ options: [{ id: randomUUID(), label: 'Monday' }], multiple: false }),
@@ -2131,16 +2143,14 @@ async function turnBindingCases(
       ).rows[0].pending,
       true,
     );
-    const chosen = await thread.submitUserMessage('Tuesday instead.', [], {
+    await refused('Tuesday instead.', {
       ...member(writer),
       replyToMessageId: choice.messageId,
       questionAnswer: { custom: true },
     });
-    assert.equal(await parentOf(chosen.turnId), choice.turnId);
-    const older = await asks(writer, 'Formal or casual?');
+    await asks(writer, 'Formal or casual?');
     await asks(jobHunter, 'Which city?');
-    const implicit = await thread.submitUserMessage('@Writer casual.', [], member(writer));
-    assert.equal(await parentOf(implicit.turnId), older.turnId);
+    await refused('@Writer casual.', member(writer));
   });
 
   await t.test('in a group only the acting member’s words can authorize it', async () => {
@@ -5273,10 +5283,33 @@ async function agentChatCases(
           (error: Error) => error.message === groupBindingError,
           label,
         );
+      const question = randomUUID();
+      await pool.query(
+        `INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id)
+         VALUES($1,$2,'assistant','Synthetic which tone?',$3,$4)`,
+        [question, ownerId, threadId, parent.id],
+      );
+      const messagesBefore = (await pool.query('SELECT count(*)::int AS n FROM messages')).rows[0]
+        .n;
+      await assert.rejects(
+        thread.submitUserMessage('Synthetic warm and short.', [], {
+          sessionId: room.sessionId,
+          conversationId: room.sessionId,
+          binding: { agentId: two, place: 'group', conversationId: room.sessionId },
+          replyToMessageId: question,
+        }),
+        (error: Error) => error.message === groupBindingError,
+        'an answer to a member’s question',
+      );
       assert.equal(
         (await pool.query('SELECT count(*)::int AS n FROM turns')).rows[0].n,
         turnsBefore,
       );
+      assert.equal(
+        (await pool.query('SELECT count(*)::int AS n FROM messages')).rows[0].n,
+        messagesBefore,
+      );
+      assert.equal((await statusOf(parent.id)).status, 'waiting');
       assert.equal((await call('POST', `/api/crew/groups/${room.id}/archive`)).statusCode, 200);
     });
   });
