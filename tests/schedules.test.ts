@@ -3989,8 +3989,11 @@ async function crewScheduleCases(
       [undefined, { replyToMessageId: card!.confirmation_message_id }],
     ] as const) {
       const sent = await send('yes', agentId, extra);
-      assert.equal(sent.statusCode, 200, sent.body);
-      await settled(sent.json().turnId);
+      if ('replyToMessageId' in extra) assert.equal(sent.statusCode, 409, sent.body);
+      else {
+        assert.equal(sent.statusCode, 200, sent.body);
+        await settled(sent.json().turnId);
+      }
       assert.equal((await approvalsOf(run))[0]!.status, 'pending');
       assert.equal(await children(), 0);
     }
@@ -4110,8 +4113,11 @@ async function crewScheduleCases(
         [jobHunter, {}],
       ] as const) {
         const sent = await send('yes', agentId, extra);
-        assert.equal(sent.statusCode, 200, sent.body);
-        await settled(sent.json().turnId);
+        if ('replyToMessageId' in extra) assert.equal(sent.statusCode, 409, sent.body);
+        else {
+          assert.equal(sent.statusCode, 200, sent.body);
+          await settled(sent.json().turnId);
+        }
         assert.equal((await approvalsOf(first.run))[0]!.status, 'pending');
         assert.equal(await children(first.run), 0);
       }
