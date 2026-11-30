@@ -11795,6 +11795,39 @@ async function noteCases(
       assert.equal((await statusOf(hold.turnId)).status, 'cancelled');
     });
 
+    await groupTest(
+      'a browser with a running or waiting turn in its session is not cleared',
+      async () => {
+        const cleared: string[] = [];
+        const clear = async (id: string) => {
+          cleared.push(id);
+        };
+        const hold = await holdIn('Job Hunter', 'Grp browser keeper hold');
+        assert.equal(await thread.clearStoppedBrowser(room, clear), false);
+        await releaseHeld(hold.turnId);
+        const waiting = randomUUID();
+        await pool.query(
+          `INSERT INTO turns(id,owner_id,thread_id,session_id,source,prompt,status,waiting_reason,channel,started_at)
+         VALUES($1,$2,$3,$4,'user','Synthetic waiting keeper','waiting','question','web',now())`,
+          [waiting, ownerId, threadId, room],
+        );
+        await pool.query(
+          "INSERT INTO crew_turns(turn_id,owner_id,agent_id,place,conversation_id) VALUES($1,$2,$3,'group',$4)",
+          [waiting, ownerId, writer, room],
+        );
+        try {
+          assert.equal(await thread.clearStoppedBrowser(room, clear), false);
+        } finally {
+          await pool.query("UPDATE turns SET status='cancelled',finished_at=now() WHERE id=$1", [
+            waiting,
+          ]);
+        }
+        assert.deepEqual(cleared, []);
+        assert.equal(await thread.clearStoppedBrowser(room, clear), true);
+        assert.deepEqual(cleared, [room]);
+      },
+    );
+
     await groupTest('another chat keeps working while a stopped browser clears', async () => {
       await holdIn('Writer', 'Grp browser stalled hold');
       const clear = clearing();
