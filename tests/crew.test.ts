@@ -8968,7 +8968,7 @@ async function noteCases(
   const { createModelService } = await import('../src/server/models.ts');
   const { createPiModelBackend } = await import('../src/providers/pi/models.ts');
   const { createTrust } = await import('../src/server/trust.ts');
-  const { noteTurnError, noteReplyError, approvalPlaceError, groupPlaceError } =
+  const { noteTurnError, noteReplyError, approvalPlaceError, groupPlaceError, groupTurnError } =
     await import('../src/server/crew/guard.ts');
   const { unknownReceiverError, selfNoteError } = await import('../src/server/crew/notes.ts');
   const { ModelRequestError, appConfirmation } = await import('../src/ports/agent.ts');
@@ -9025,6 +9025,7 @@ async function noteCases(
     },
   };
   const clearedBrowsers: string[] = [];
+  let clearHold: ((id: string) => Promise<void>) | undefined;
   const reviews: Array<Record<string, unknown>> = [];
   let confirmations = 0;
   let repeats = 0;
@@ -9128,6 +9129,7 @@ async function noteCases(
       computer: fakeComputer({
         clear: async (id) => {
           clearedBrowsers.push(id);
+          await clearHold?.(id);
         },
         act: async () => {
           computerCalls.push('act');
@@ -11439,10 +11441,10 @@ async function noteCases(
         memory: { view: async () => ({ notes: [] }), find: async () => [] } as never,
         curator: { id: 'fixture', configured: false, curate: async () => ({}) } as never,
       });
-      const prepared = (turnId: string) =>
+      const prepared = (turnId: string, prompt = 'zebrafinch?') =>
         recall.prepare({
-          prompt: 'zebrafinch?',
-          history: [{ role: 'user', text: 'zebrafinch?' }],
+          prompt,
+          history: [{ role: 'user', text: prompt }],
           turnId,
           signal: new AbortController().signal,
           background: false,
@@ -11452,6 +11454,22 @@ async function noteCases(
         !JSON.stringify((await prepared(randomUUID())) ?? null).includes('quillgroupsecret'),
         'an unknown acting turn recalled the group',
       );
+      const primaryNote = randomUUID();
+      await pool.query(
+        `INSERT INTO turns(id,owner_id,thread_id,session_id,source,prompt,status,background,channel)
+         VALUES($1,$2,$3,$1,'note','Synthetic note to the primary','succeeded',true,'web')`,
+        [primaryNote, ownerId, threadId],
+      );
+      await pool.query(
+        "INSERT INTO crew_turns(turn_id,owner_id,agent_id,place,conversation_id) VALUES($1,$2,NULL,'note',$3)",
+        [primaryNote, ownerId, threadId],
+      );
+      const all = 'zebrafinch lyrebird cassowary?';
+      const fromMainChat = JSON.stringify((await prepared(mainTurn, all)) ?? null);
+      const noted = JSON.stringify((await prepared(primaryNote, all)) ?? null);
+      assert.ok(fromMainChat.includes('quillgroupsecret'), fromMainChat);
+      for (const secret of ['quillgroupsecret', 'quillwritersecret', 'quillhuntersecret'])
+        assert.ok(!noted.includes(secret), `a primary note turn recalled ${secret}`);
     });
     await groupTest('another member never closes or fulfills a member’s card', async () => {
       behaviours.set('Grp month question', async (entry) => {
@@ -11723,45 +11741,151 @@ async function noteCases(
       assert.deepEqual(await reactionOf(), own);
     });
 
+    const clearing = () => {
+      const entered = deferred<void>();
+      const gate = deferred<void>();
+      clearHold = async (id) => {
+        if (id !== room) return;
+        entered.resolve();
+        await gate.promise;
+      };
+      return { entered: entered.promise, release: () => gate.resolve() };
+    };
+
     await groupTest('a stopped member’s browser is never cleared under its successor', async () => {
       const hold = await holdIn('Writer', 'Grp browser owner hold');
+      const blocker = randomUUID();
+      await pool.query(
+        `INSERT INTO turns(id,owner_id,thread_id,session_id,source,prompt,status,channel,start_after)
+         VALUES($1,$2,$3,$4,'user','Synthetic group blocker','queued','web',now()+interval '1 hour')`,
+        [blocker, ownerId, threadId, room],
+      );
+      await pool.query(
+        "INSERT INTO crew_turns(turn_id,owner_id,agent_id,place,conversation_id) VALUES($1,$2,$3,'group',$4)",
+        [blocker, ownerId, jobHunter, room],
+      );
       behaviours.set('Grp browser successor', held);
       const successor = await said('@Job Hunter Grp browser successor');
       heldTurns.add(successor.turnId);
-      const clearedBefore = clearedBrowsers.length;
-      const blocker = await pool.connect();
+      const clear = clearing();
       let stopping: Promise<Reply> | undefined;
       try {
-        await blocker.query('BEGIN');
-        await lockKey(blocker, `browser:${ownerId}:${room}`);
         stopping = request('POST', `/api/crew/agents/${writer}/stop`);
-        await running(successor.turnId);
-        await until(
-          async () =>
-            (
-              await pool.query(
-                `SELECT count(*)::int AS n FROM pg_stat_activity
-                 WHERE datname=current_database() AND wait_event_type='Lock' AND query ILIKE '%nod_locks%'`,
-              )
-            ).rows[0].n as number,
-          (waiting) => waiting >= 1,
-          'the browser cleanup waiting',
+        await clear.entered;
+        await pool.query("UPDATE turns SET status='cancelled',finished_at=now() WHERE id=$1", [
+          blocker,
+        ]);
+        assert.equal((await send('Grp wake while clearing', inboxAgent)).statusCode, 200);
+        await delay(800);
+        assert.ok(
+          !opened.some((entry) => entry.turnId === successor.turnId),
+          'the successor started while its browser was cleared',
         );
-        await blocker.query('COMMIT');
-      } catch (error) {
-        await blocker.query('ROLLBACK');
-        throw error;
+        assert.equal((await statusOf(successor.turnId)).status, 'queued');
       } finally {
-        blocker.release();
+        clear.release();
+        clearHold = undefined;
+        await pool.query(
+          "UPDATE turns SET status='cancelled',finished_at=now() WHERE id=$1 AND status='queued'",
+          [blocker],
+        );
       }
-      const stopped = await stopping!;
-      assert.equal(stopped.statusCode, 200, stopped.body);
+      assert.equal((await stopping!).statusCode, 200);
+      await running(successor.turnId);
       assert.equal((await statusOf(hold.turnId)).status, 'cancelled');
-      assert.ok(
-        !clearedBrowsers.slice(clearedBefore).includes(room),
-        'the successor’s browser was cleared',
-      );
     });
+
+    await groupTest('another chat keeps working while a stopped browser clears', async () => {
+      await holdIn('Writer', 'Grp browser stalled hold');
+      const clear = clearing();
+      let stopping: Promise<Reply> | undefined;
+      try {
+        stopping = request('POST', `/api/crew/agents/${writer}/stop`);
+        await clear.entered;
+        const elsewhere = await Promise.race([
+          send('Grp other chat while clearing', inboxAgent),
+          delay(5000).then(() => undefined),
+        ]);
+        assert.ok(elsewhere, 'the other chat waited for the browser clear');
+        assert.equal(elsewhere.statusCode, 200, elsewhere.body);
+        const ran = await Promise.race([
+          finished(elsewhere.json().turnId),
+          delay(5000).then(() => undefined),
+        ]);
+        assert.equal(ran?.status, 'succeeded', 'the other chat did not run while clearing');
+      } finally {
+        clear.release();
+        clearHold = undefined;
+      }
+      assert.equal((await stopping!).statusCode, 200);
+    });
+
+    await groupTest(
+      'a group turn bound to the primary is refused by the worker and every dispatcher',
+      async () => {
+        const lead = (
+          await pool.query(
+            'SELECT id,name FROM crew_agents WHERE owner_id=$1 AND is_primary AND archived_at IS NULL',
+            [ownerId],
+          )
+        ).rows[0] as { id: string; name: string };
+        const queued = randomUUID();
+        await pool.query(
+          `INSERT INTO turns(id,owner_id,thread_id,session_id,source,prompt,status,channel)
+           VALUES($1,$2,$3,$4,'user','Synthetic primary group turn','queued','web')`,
+          [queued, ownerId, threadId, room],
+        );
+        await pool.query(
+          "INSERT INTO crew_turns(turn_id,owner_id,agent_id,place,conversation_id) VALUES($1,$2,$3,'group',$4)",
+          [queued, ownerId, lead.id, room],
+        );
+        await finished(await ask('Grp wake for the primary group turn', inboxAgent));
+        const left = await finished(queued);
+        assert.equal(left.status, 'failed');
+        assert.ok(
+          String(left.error).includes(`${lead.name} is no longer in the group`),
+          left.error ?? '',
+        );
+        assert.ok(!opened.some((entry) => entry.turnId === queued));
+        const hold = await holdIn('Job Hunter', 'Grp primary dispatcher hold');
+        const context = contexts.get(hold.turnId)!;
+        const before = await counts();
+        const calls = { service: serviceCalls.length, computer: computerCalls.length };
+        await pool.query('UPDATE crew_turns SET agent_id=$2 WHERE turn_id=$1', [
+          hold.turnId,
+          lead.id,
+        ]);
+        try {
+          const tried: Array<[string, string | undefined]> = [];
+          const attempt = async (label: string, run: () => Promise<unknown>) => {
+            tried.push([label, ((await outcome(run)) as { error?: string }).error]);
+          };
+          await attempt('task list', () => context.task!({ action: 'list' }));
+          await attempt('task start', () =>
+            context.task!({ action: 'start', title: 'Synthetic primary task', doneWhen: 'Done.' }),
+          );
+          await attempt('sign-in', () =>
+            context.requestCredential({ origin: 'https://example.com' }),
+          );
+          await attempt('payment', () =>
+            context.requestPayment!({ merchant: 'Synthetic shop', amount: 5, currency: 'EUR' }),
+          );
+          await attempt('computer', () => context.integration('COMPUTER_SCREENSHOT', {}));
+          await attempt('local files', () =>
+            context.integration('LOCAL_FILES_LIST', { path: '.' }),
+          );
+          await attempt('app', () => context.integration('GMAIL_SEND_EMAIL', email));
+          for (const [label, error] of tried) assert.equal(error, groupTurnError, label);
+        } finally {
+          await pool.query('UPDATE crew_turns SET agent_id=$2 WHERE turn_id=$1', [
+            hold.turnId,
+            jobHunter,
+          ]);
+        }
+        assert.deepEqual(await counts(), before);
+        assert.deepEqual({ service: serviceCalls.length, computer: computerCalls.length }, calls);
+      },
+    );
 
     await groupTest('a message waiting on a group change is refused once it closed', async () => {
       const made = await request('POST', '/api/crew/groups', {

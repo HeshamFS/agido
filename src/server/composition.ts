@@ -144,7 +144,7 @@ import {
   type AppAccount,
   type AppTool,
 } from './app-reads.ts';
-import { lockKey, lockProactivity } from './locks.ts';
+import { lockProactivity } from './locks.ts';
 import { createObservationSources } from './observation-sources.ts';
 import { createTaskObservations } from './task-observations.ts';
 import type { TrustBasis } from './trust-basis.ts';
@@ -223,6 +223,7 @@ import {
   activeThread,
   boss,
   cancelTurns,
+  clearStoppedBrowser,
   createUserMessageService,
   enqueueTurn,
   initializeThreads,
@@ -3487,15 +3488,7 @@ async function initializeApplication(
         abortTurns(ids);
         await Promise.allSettled(
           browsers.map((id) =>
-            transaction(async (client) => {
-              await lockKey(client, `browser:${ownerId}:${id}`);
-              await lockThread(client);
-              const owned = await client.query(
-                `SELECT 1 FROM turns WHERE owner_id=$1 AND session_id=$2 AND status IN ('running','waiting')`,
-                [ownerId, id],
-              );
-              if (!owned.rowCount) await adapters.computer.clear(id);
-            }, pool),
+            clearStoppedBrowser(id, (session) => adapters.computer.clear(session)),
           ),
         );
         refresh();

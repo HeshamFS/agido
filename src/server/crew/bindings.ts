@@ -372,7 +372,7 @@ export const actingSeesSql = (owner: string, turn: string, thread: string, actin
      THEN NOT EXISTS (SELECT 1 FROM crew_activation av WHERE av.owner_id=${owner})
      ELSE EXISTS (SELECT 1 FROM crew_turns ab LEFT JOIN crew_agents aa ON aa.owner_id=ab.owner_id AND aa.id=ab.agent_id
        WHERE ab.owner_id=${owner} AND ab.turn_id=${acting} AND (
-         ((ab.agent_id IS NULL OR aa.is_primary) AND ab.conversation_id=${thread})
+         ((ab.agent_id IS NULL OR aa.is_primary) AND ab.place IN ('chat','legacy') AND ab.conversation_id=${thread})
          OR ${visibleInSql(owner, turn, thread, 'ab.conversation_id')}
          OR (ab.origin_conversation_id IS NOT NULL AND ${visibleInSql(owner, turn, thread, 'ab.origin_conversation_id')})))
    END`;

@@ -2032,6 +2032,70 @@ export async function startThreadWorkers(dependencies: ThreadDependencies) {
   else await start();
 }
 
+const browserCleanupKey = (sessionId: string) => `browser:${ownerId}:${sessionId}`;
+const browserClearLimitMs = 10_000;
+
+async function clearingBrowsers(client: PoolClient, sessionIds: string[]) {
+  const unique = [...new Set(sessionIds)];
+  if (!unique.length) return new Set<string>();
+  const { rows } = await client.query<{ session_id: string }>(
+    `SELECT s AS session_id FROM unnest($1::text[]) AS s
+     WHERE NOT pg_try_advisory_xact_lock(hashtextextended($2 || s, 0))`,
+    [unique, browserCleanupKey('')],
+  );
+  return new Set(rows.map((row) => row.session_id));
+}
+
+export async function clearStoppedBrowser(
+  sessionId: string,
+  clear: (sessionId: string) => Promise<unknown>,
+) {
+  const client = await pool.connect();
+  const key = browserCleanupKey(sessionId);
+  let held = false;
+  try {
+    await client.query('BEGIN');
+    try {
+      await lockThread(client);
+      const owned = await client.query(
+        "SELECT 1 FROM turns WHERE owner_id=$1 AND session_id=$2 AND status IN ('running','waiting')",
+        [ownerId, sessionId],
+      );
+      if (!owned.rowCount)
+        held = (
+          await client.query<{ held: boolean }>(
+            'SELECT pg_try_advisory_lock(hashtextextended($1, 0)) AS held',
+            [key],
+          )
+        ).rows[0]!.held;
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    }
+    if (!held) return false;
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([
+      clear(sessionId),
+      new Promise((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`The browser did not clear within ${browserClearLimitMs} ms.`)),
+          browserClearLimitMs,
+        );
+      }),
+    ])
+      .catch((error: unknown) => logFailure('crew_browser_clear', error))
+      .finally(() => clearTimeout(timer));
+    return true;
+  } finally {
+    if (held)
+      await client
+        .query('SELECT pg_advisory_unlock(hashtextextended($1, 0))', [key])
+        .catch(() => undefined);
+    client.release();
+  }
+}
+
 async function claimTurns(threadId: string) {
   return transaction(async (client) => {
     if ((await lockThread(client)).id !== threadId) return [];
@@ -2069,9 +2133,14 @@ async function claimTurns(threadId: string) {
       afterCommit(client, refresh);
     }
     const sessions = new Set(busy.rows.map((row) => row.session_id as string));
+    const clearing = await clearingBrowsers(
+      client,
+      rows.filter((row) => !refused.has(row.id)).map((row) => row.session_id as string),
+    );
+    if (clearing.size) await sendDrain(client, threadId, new Date(Date.now() + 1000));
     const claimed = rows.filter((row) => {
       if (refused.has(row.id)) return false;
-      if (sessions.has(row.session_id)) return false;
+      if (sessions.has(row.session_id) || clearing.has(row.session_id)) return false;
       sessions.add(row.session_id);
       return true;
     });
