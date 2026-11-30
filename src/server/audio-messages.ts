@@ -217,20 +217,16 @@ export function registerAudioMessages(app: FastifyInstance, dependencies: AppDep
         throw Object.assign(invalid(messageTooLongError), { code: 'message_too_long' });
       const codeLike =
         classifyVerificationReply(text).kind !== 'ordinary' || Boolean(securityCodeIn(text));
-      const verificationRequests =
-        (await dependencies.verification?.pending('web', input.threadId)) ?? [];
-      signal.throwIfAborted();
-      let verificationRequestId = input.verificationRequestId;
-      if (!verificationRequestId && verificationRequests.length) {
-        const eligible = verificationRequests.filter(
-          (pending) => !accepted.replyTurnId || pending.turnId === accepted.replyTurnId,
+      const verificationRequestId = input.verificationRequestId;
+      const intakeRequestIds = verificationRequestId
+        ? []
+        : waitingBefore
+            .filter((pending) => !accepted.replyTurnId || pending.turnId === accepted.replyTurnId)
+            .map((pending) => pending.id);
+      if (!verificationRequestId && waitingBefore.length && intakeRequestIds.length !== 1)
+        throw privateConflict(
+          'Reply to the verification request you want to complete and record the code again.',
         );
-        if (eligible.length !== 1)
-          throw privateConflict(
-            'Reply to the verification request you want to complete and record the code again.',
-          );
-        verificationRequestId = eligible[0].id;
-      }
       const persist = async (client: PoolClient, response: SubmitMessageResponse) => {
         signal.throwIfAborted();
         await client.query(
@@ -244,18 +240,16 @@ export function registerAudioMessages(app: FastifyInstance, dependencies: AppDep
       const verification = await dependencies.verification?.accept(text, {
         ...input,
         verificationRequestId,
-        receiptOnly:
-          codeLike &&
-          !verificationRequestId &&
-          !input.replyToMessageId &&
-          !(await dependencies.verification?.pending('web'))?.length,
+        intakeRequestIds,
+        ordinaryUnlessWaiting:
+          codeLike && !verificationRequestId && !input.replyToMessageId && !intakeRequestIds.length,
         channel: 'web',
         signal,
         persistVerification: persist,
       });
       if (verification) return verification;
       submitting = false;
-      if (verificationRequestId)
+      if (verificationRequestId || intakeRequestIds.length)
         throw privateConflict('This verification request is no longer available.');
       if (!(dependencies.configuration?.() ?? configuration()).llmReady)
         throw invalid(

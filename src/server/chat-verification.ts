@@ -16,6 +16,8 @@ interface VerificationInput {
   conversationId?: string;
   replyToMessageId?: string;
   verificationRequestId?: string;
+  intakeRequestIds?: string[];
+  ordinaryUnlessWaiting?: boolean;
   receiptOnly?: boolean;
   attachmentIds?: string[];
   signal?: AbortSignal;
@@ -134,10 +136,11 @@ export async function createChatVerification(
     const bareCode = classifyVerificationReply(text).kind === 'code';
     const code = securityCodeIn(text);
     const codeLike = Boolean(code) || codeBearingPaymentReply(text);
-    if (!bareCode && !codeLike && !input.verificationRequestId) return;
-    if (!code && input.verificationRequestId) throw conflict(securityCodeOnly);
+    const targeted = Boolean(input.verificationRequestId || input.intakeRequestIds?.length);
+    if (!bareCode && !codeLike && !targeted) return;
+    if (!code && targeted) throw conflict(securityCodeOnly);
     const incompatible = Boolean(input.attachmentIds?.length);
-    if (incompatible && input.verificationRequestId) throw conflict(securityCodeOnly);
+    if (incompatible && targeted) throw conflict(securityCodeOnly);
     const channel = input.channel ?? 'web';
     const reserve = async (client: PoolClient) => {
       const thread = await lockThread(client, options.ownerId);
@@ -156,6 +159,19 @@ export async function createChatVerification(
       if (input.receiptOnly && !previous?.request_id) {
         return;
       }
+      if (
+        input.ordinaryUnlessWaiting &&
+        !previous &&
+        !(
+          await client.query(
+            `SELECT 1 FROM ${codeRequests} r JOIN turns u ON u.id=r.turn_id
+             WHERE r.owner_id=$1 AND u.owner_id=$1 AND r.thread_id=$2 AND r.status='pending'
+               AND ${waitingTurnSql('u', 'credentials')} LIMIT 1`,
+            [options.ownerId, thread.id],
+          )
+        ).rowCount
+      )
+        return;
       if (previous) {
         if (!previous.request_id) {
           await input.persistOrdinary?.(client);
@@ -252,7 +268,8 @@ export async function createChatVerification(
             ],
           )
         ).rows[0];
-        if (requestId && !waiting?.elsewhere) throw conflict(unavailableMessage);
+        if ((requestId || input.intakeRequestIds?.length) && !waiting?.elsewhere)
+          throw conflict(unavailableMessage);
         if (waiting)
           throw conflict(
             waiting.elsewhere
@@ -270,6 +287,8 @@ export async function createChatVerification(
         );
       const request = requests.rows[0]!;
       if (!request.bound) throw conflict(elsewhereMessage);
+      if (input.intakeRequestIds?.length && !input.intakeRequestIds.includes(request.id))
+        throw conflict(unavailableMessage);
       if (incompatible || !code) throw conflict(securityCodeOnly);
       const codeFingerprint = await fingerprint(code, input);
       input.signal?.throwIfAborted();

@@ -1,3 +1,4 @@
+// Modified by Hesham Salama: see MODIFICATIONS.md
 import { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { Check, X } from './icons';
 import type { VaultListEntry } from '../../shared/contracts';
@@ -67,9 +68,11 @@ function NewPaymentCard({ onClose }: { onClose(): void }) {
 
 export function PrivateEntryWorkspace({
   active = true,
+  agentId,
   children,
 }: {
   active?: boolean;
+  agentId?: string;
   children: React.ReactNode;
 }) {
   const [entry, setEntry] = useState<Entry | null>(null);
@@ -182,7 +185,7 @@ export function PrivateEntryWorkspace({
             {entry.kind === 'card' ? (
               <NewPaymentCard onClose={close} />
             ) : (
-              <Payment id={entry.id} embedded onClose={close} />
+              <Payment id={entry.id} embedded agentId={agentId} onClose={close} />
             )}
           </aside>
         )}

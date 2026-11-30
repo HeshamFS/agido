@@ -1,6 +1,8 @@
+// Modified by Hesham Salama: see MODIFICATIONS.md
 import { useEffect, useRef, useState } from 'react';
 import type { PaymentRequest } from '../../shared/contracts';
 import { api } from '../lib/api';
+import { agentPath } from '../lib/crew-chat';
 import { originLabel } from '../lib/vault-name';
 import { returnToChat } from '../lib/navigation';
 import { subscribeAppEvents } from '../lib/app-events';
@@ -10,6 +12,7 @@ import { BrandMark } from '../components/brand';
 type PrivateFormProps = {
   id: string;
   embedded?: boolean;
+  agentId?: string;
   onClose?(): void;
 };
 
@@ -58,7 +61,7 @@ export function Payment(props: PrivateFormProps) {
 
 type PaymentStatus = 'pending' | 'entering' | 'submitted' | 'uncertain' | 'expired';
 
-function PaymentForm({ id, embedded, onClose }: PrivateFormProps) {
+function PaymentForm({ id, embedded, agentId, onClose }: PrivateFormProps) {
   const card = useRef<HTMLDivElement>(null);
   const [request, setRequest] = useState<PaymentRequest>();
   const [status, setStatus] = useState<PaymentStatus>();
@@ -86,7 +89,7 @@ function PaymentForm({ id, embedded, onClose }: PrivateFormProps) {
         setNotEntered(result.notEntered === true);
         if (result.status !== 'pending') setError('');
         if (result.status === 'pending') {
-          const value = await api<PaymentRequest>(path, {
+          const value = await api<PaymentRequest>(agentPath(path, agentId), {
             signal: controller.signal,
             cache: 'no-store',
           });
@@ -113,7 +116,7 @@ function PaymentForm({ id, embedded, onClose }: PrivateFormProps) {
       unsubscribe();
       window.removeEventListener('focus', onFocus);
     };
-  }, [path]);
+  }, [path, agentId]);
   async function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!request || action.current || status !== 'pending') return;
@@ -129,7 +132,7 @@ function PaymentForm({ id, embedded, onClose }: PrivateFormProps) {
     try {
       const result = await api<{ ok: boolean }>(path, {
         method: 'POST',
-        body: JSON.stringify({ code }),
+        body: JSON.stringify({ code, ...(agentId ? { agentId } : {}) }),
         cache: 'no-store',
         signal: controller.signal,
       });

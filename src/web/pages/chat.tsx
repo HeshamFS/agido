@@ -2288,7 +2288,7 @@ export function Chat({
     </>
   );
   return (
-    <PrivateEntryWorkspace key={`${ownerId}.${threadId}`} active={visible}>
+    <PrivateEntryWorkspace key={`${ownerId}.${threadId}`} active={visible} agentId={agent?.id}>
       <ArtifactWorkspace
         className="chat-page"
         files={files}
