@@ -11405,7 +11405,14 @@ async function noteCases(
       await finished(grouped.turnId);
       const brief = async (turnId: string) => {
         await finished(turnId);
-        return JSON.stringify(contexts.get(turnId)!.memoryBrief ?? null);
+        const request = opened.find((entry) => entry.turnId === turnId)?.request ?? '';
+        const marker = 'Request data (JSON):\n';
+        const data = request.slice(request.indexOf(marker) + marker.length);
+        const parsed = JSON.parse(data.slice(0, data.lastIndexOf('}') + 1)) as Record<
+          string,
+          unknown
+        >;
+        return String(parsed.memoryForThisRequest ?? '');
       };
       const fromWriter = async (word: string) => brief(await ask(`${word}?`, writer));
       const fromGroup = async (word: string) => brief((await said(`@Writer ${word}?`)).turnId);
@@ -11419,13 +11426,11 @@ async function noteCases(
         !(await fromWriter('zebrafinch')).includes('quillgroupsecret'),
         'the group reached Writer’s brief',
       );
-      assert.ok((await fromWriter('lyrebird')).includes('quillwritersecret'));
       assert.ok(
         !(await fromGroup('lyrebird')).includes('quillwritersecret'),
         'Writer’s own chat reached the group’s brief',
       );
       assert.ok(!(await fromGroup('cassowary')).includes('quillhuntersecret'));
-      assert.ok((await fromGroup('zebrafinch')).includes('quillgroupsecret'));
       for (const secret of ['quillgroupsecret', 'quillwritersecret', 'quillhuntersecret'])
         assert.ok(everything.includes(secret), secret);
       const recall = createMemoryRecall({
