@@ -1,5 +1,8 @@
 import type { FastifyInstance } from 'fastify';
-import type { Pool } from 'pg';
+import type { Pool, PoolClient } from 'pg';
+import { transaction } from '../transaction.ts';
+import { uuidPattern } from './admission.ts';
+import { ArchiveBlocked, assertNoBlockers, registerScheduleRoutes } from './schedules.ts';
 import { createAgentSchema, seenSchema, updateAgentSchema } from '../../shared/crew/contract.ts';
 import { markSeen } from './attention.ts';
 import { createAgentControls, type AgentControlDependencies } from './chats.ts';
@@ -33,18 +36,31 @@ export async function registerCrew(
   app.patch('/api/crew/agents/:id', { bodyLimit }, async (request) => ({
     agent: await store.update(identifier(request), updateAgentSchema.parse(request.body ?? {})),
   }));
-  app.post('/api/crew/agents/:id/archive', async (request) => {
+  app.post('/api/crew/agents/:id/archive', async (request, reply) => {
     const id = identifier(request);
     if (!isAgentId(id))
       throw Object.assign(new Error('This agent does not exist.'), { statusCode: 404 });
-    return {
-      agent: controls
-        ? await exclusiveScope(id, () =>
-            controls.archive(id, (client) => store.markArchived(client, id)),
-          )
-        : await exclusiveScope(id, () => store.archive(id)),
-    };
+    const blocked = (client: Pick<PoolClient, 'query'>, agent: { id: string }) =>
+      assertNoBlockers(client, options.ownerId, agent.id);
+    try {
+      return {
+        agent: controls
+          ? await exclusiveScope(id, () =>
+              controls.archive(id, (client) => store.markArchived(client, id), blocked),
+            )
+          : await exclusiveScope(id, () =>
+              transaction(async (client) => {
+                if (uuidPattern.test(id)) await blocked(client, { id });
+                return store.markArchived(client, id);
+              }, options.pool),
+            ),
+      };
+    } catch (error) {
+      if (!(error instanceof ArchiveBlocked)) throw error;
+      return reply.code(409).send({ error: error.message, blockers: error.blockers });
+    }
   });
+  registerScheduleRoutes(app, options.pool, options.ownerId);
   app.post('/api/crew/agents/:id/restore', async (request) => ({
     agent: await store.restore(identifier(request)),
   }));

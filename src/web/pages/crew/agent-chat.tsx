@@ -18,6 +18,7 @@ import { usePageData } from '../../hooks/use-page-data';
 import { errorMessage, post } from '../../lib/api';
 import { navigate } from '../../lib/navigation';
 import { ChatAgentContext } from '../../lib/crew-chat';
+import { focusParameter } from '../../lib/crew-focus';
 import { Chat } from '../chat';
 
 export function AgentChat({ id, ownerId }: { id: string; ownerId: string }) {
@@ -136,6 +137,16 @@ export function AgentChat({ id, ownerId }: { id: string; ownerId: string }) {
         <CrewEditor
           target={{ kind: 'edit', agent }}
           options={options.data}
+          schedules={data?.schedules[agent.id]}
+          names={
+            new Map(
+              [...(data?.agents ?? []), ...(data?.archived ?? [])].map((item) => [
+                item.id,
+                item.name,
+              ]),
+            )
+          }
+          onSchedulesChanged={() => crew.refresh()}
           onClose={() => setEditing(false)}
           onSaved={() => {
             setEditing(false);
@@ -165,6 +176,9 @@ function AgentConversation({
     agent.id,
   );
   const [actions, setActions] = useState<HTMLDivElement | null>(null);
+  const [focusMessageId] = useState(
+    () => new URLSearchParams(window.location.search).get(focusParameter) ?? undefined,
+  );
   const chatAgent = useMemo(() => ({ id: agent.id, name: agent.name }), [agent.id, agent.name]);
   useEffect(() => onRefresh(refresh), [refresh]);
   const latest = (state as { readAnchorId?: string } | null)?.readAnchorId;
@@ -233,6 +247,7 @@ function AgentConversation({
             refresh={refresh}
             toolbarActions={actions}
             readOnly={readOnly}
+            initialFocusMessageId={focusMessageId}
           />
         </ChatAgentContext.Provider>
       ) : error ? (

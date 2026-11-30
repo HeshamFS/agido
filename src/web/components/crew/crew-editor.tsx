@@ -7,14 +7,17 @@ import {
   roleLimit,
   type Accent,
   type CrewAgent,
+  type CrewArchiveBlocker,
+  type CrewArchiveRefusal,
   type CrewOptionsResponse,
+  type CrewResponse,
 } from '../../../shared/crew/contract';
 import { allScope, toolGroups, type CrewScope, type ToolGroup } from '../../../shared/crew/scope';
 import type { CrewTemplate } from '../../../shared/crew/templates';
 import type { ModelRoute, ModelSelection } from '../../../shared/models';
 import { speechVoices } from '../../../shared/speech';
 import { useModels } from '../../hooks/use-models';
-import { api, errorMessage } from '../../lib/api';
+import { api, apiResponse, errorMessage, responseError } from '../../lib/api';
 import { ModelPicker } from '../models';
 import {
   Button,
@@ -177,6 +180,114 @@ function ScopeEditor({
   );
 }
 
+type AgentSchedules = CrewResponse['schedules'][string];
+
+function ScheduleSection({
+  agentId,
+  schedules,
+  names,
+  archived,
+  onChanged,
+}: {
+  agentId: string;
+  archived: boolean;
+  schedules: AgentSchedules;
+  names: Map<string, string>;
+  onChanged(): Promise<unknown>;
+}) {
+  const [adding, setAdding] = useState('');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  async function assign(scheduleId: string, target: string | null) {
+    setBusy(true);
+    setError('');
+    try {
+      await api(`/api/crew/schedules/${scheduleId}/agent`, {
+        method: 'PUT',
+        body: JSON.stringify({ agentId: target }),
+      });
+      setAdding('');
+      await onChanged();
+    } catch (cause) {
+      setError(errorMessage(cause));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section id={`schedules-${agentId}`} className="field crew-schedules">
+      <span className="field-label">Schedules</span>
+      {error && <Notice>{error}</Notice>}
+      {schedules.assigned.length ? (
+        <ul className="crew-schedule-list">
+          {schedules.assigned.map((schedule) => (
+            <li key={schedule.id}>
+              <span>
+                {schedule.title}
+                <small>
+                  {schedule.blocked === 'lookup_failed'
+                    ? 'Its last run was skipped: this agent could not be checked'
+                    : schedule.blocked === 'watch_out_of_scope'
+                      ? 'Its last run was skipped: it watches an app outside this agent’s scope'
+                      : schedule.blocked
+                        ? 'Its next run is blocked: this agent is archived'
+                        : schedule.enabled
+                          ? 'On'
+                          : 'Paused'}
+                </small>
+              </span>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={busy}
+                onClick={() => void assign(schedule.id, null)}
+              >
+                Remove
+              </Button>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="crew-fixed">
+          No schedule runs as this agent. Unassigned schedules run in the main chat.
+        </p>
+      )}
+      {!archived && schedules.available.length > 0 && (
+        <div className="crew-schedule-add">
+          <select
+            className="input"
+            aria-label="Schedule to add"
+            value={adding}
+            onChange={(event) => setAdding(event.target.value)}
+          >
+            <option value="">Choose a schedule</option>
+            {schedules.available.map((schedule) => (
+              <option key={schedule.id} value={schedule.id}>
+                {schedule.title} (
+                {schedule.agentId
+                  ? `moves from ${names.get(schedule.agentId) ?? 'another agent'}`
+                  : 'main chat'}
+                )
+              </option>
+            ))}
+          </select>
+          <Button
+            type="button"
+            size="sm"
+            disabled={busy || !adding}
+            onClick={() => void assign(adding, agentId)}
+          >
+            Add
+          </Button>
+        </div>
+      )}
+    </section>
+  );
+}
+
 function isPrimaryOnly(id: string) {
   return toolGroups.some((group) => group.id === id && group.primaryOnly);
 }
@@ -184,14 +295,21 @@ function isPrimaryOnly(id: string) {
 export function CrewEditor({
   target,
   options,
+  schedules,
+  names,
   onClose,
   onSaved,
+  onSchedulesChanged,
 }: {
   target: EditorTarget;
   options: CrewOptionsResponse | null;
+  schedules?: AgentSchedules;
+  names: Map<string, string>;
   onClose(): void;
   onSaved(): void;
+  onSchedulesChanged(): Promise<unknown>;
 }) {
+  const [refusal, setRefusal] = useState<CrewArchiveRefusal | null>(null);
   const editing = target.kind === 'edit' ? target.agent : null;
   const template = target.kind === 'create' ? target.template : null;
   const primary = editing ? editing.isPrimary : target.kind === 'create' && target.primary;
@@ -263,6 +381,34 @@ export function CrewEditor({
             }),
           }),
     );
+  }
+
+  async function archive(id: string) {
+    setBusy(true);
+    setError('');
+    setRefusal(null);
+    try {
+      const response = await apiResponse(`/api/crew/agents/${id}/archive`, { method: 'POST' });
+      if (response.status === 409) {
+        const body = (await response
+          .clone()
+          .json()
+          .catch(() => null)) as Partial<CrewArchiveRefusal> | null;
+        if (Array.isArray(body?.blockers) && body.blockers.length) {
+          setRefusal({
+            error: body.error ?? '',
+            blockers: body.blockers as CrewArchiveBlocker[],
+          });
+          return;
+        }
+      }
+      if (!response.ok) throw await responseError(response);
+      onSaved();
+    } catch (cause) {
+      setError(errorMessage(cause));
+    } finally {
+      setBusy(false);
+    }
   }
 
   const over =
@@ -378,6 +524,42 @@ export function CrewEditor({
               />
             )}
           </div>
+          {editing && !primary && schedules && (
+            <ScheduleSection
+              agentId={editing.id}
+              schedules={schedules}
+              names={names}
+              archived={Boolean(editing.archivedAt)}
+              onChanged={async () => {
+                setRefusal(null);
+                setError('');
+                await onSchedulesChanged();
+              }}
+            />
+          )}
+          {refusal && (
+            <div className="crew-refusal" role="alert">
+              <p>{refusal.error}</p>
+              <ul className="crew-blockers" aria-label="Before archiving">
+                {refusal.blockers.map((blocker) => (
+                  <li key={`${blocker.kind}:${blocker.id}`}>
+                    <span>{blocker.fix}</span>
+                    <a
+                      href={blocker.href}
+                      onClick={(event) => {
+                        const section = document.getElementById(blocker.href.split('#')[1] ?? '');
+                        if (!section) return;
+                        event.preventDefault();
+                        section.scrollIntoView({ block: 'start' });
+                      }}
+                    >
+                      {blocker.kind === 'schedule' ? 'Go to Schedules' : 'Fix it'}
+                    </a>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
           <div className="crew-panel-actions">
             <Button type="submit" disabled={busy || over || !name.trim()}>
               {editing ? 'Save' : 'Create agent'}
@@ -388,12 +570,9 @@ export function CrewEditor({
                 variant="outline"
                 disabled={busy}
                 onClick={() =>
-                  run(() =>
-                    api(
-                      `/api/crew/agents/${editing.id}/${editing.archivedAt ? 'restore' : 'archive'}`,
-                      { method: 'POST' },
-                    ),
-                  )
+                  editing.archivedAt
+                    ? run(() => api(`/api/crew/agents/${editing.id}/restore`, { method: 'POST' }))
+                    : archive(editing.id)
                 }
               >
                 {editing.archivedAt ? 'Restore' : 'Archive'}
