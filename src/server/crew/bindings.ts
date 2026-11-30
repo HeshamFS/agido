@@ -304,7 +304,7 @@ export const noteTurnSql = (owner: string, turn: string) =>
 export const noteShownSql = (owner: string, turn: string, acting: string) =>
   `NOT EXISTS (SELECT 1 FROM crew_turns nt WHERE nt.owner_id=${owner} AND nt.turn_id=${turn} AND nt.place='note'
     AND NOT EXISTS (SELECT 1 FROM crew_turns b WHERE b.owner_id=${owner} AND b.turn_id=${acting}
-      AND (b.conversation_id=nt.conversation_id OR b.origin_conversation_id IS NOT DISTINCT FROM nt.conversation_id)))`;
+      AND b.conversation_id=nt.conversation_id))`;
 
 export async function conversationNoteTurns(
   client: Query,

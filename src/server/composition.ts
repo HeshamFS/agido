@@ -2679,10 +2679,10 @@ async function initializeApplication(
       connectedApps: integrations.connectedApps,
       mcpServers: crewGuard.mcpServers(discovered.servers),
       memoryContext: memory.context,
-      recall: async (prompt, before, sourceMessageId) =>
+      recall: async (prompt, before, sourceMessageId, turnId) =>
         crewRuntime.relatedIn(
           sourceMessageId,
-          await personal.recall(prompt, before, sourceMessageId),
+          await personal.recall(prompt, before, sourceMessageId, turnId),
         ),
       learnedSkills: learnedSkills.index,
       taskContext: tasks.context,

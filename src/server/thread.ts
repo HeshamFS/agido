@@ -355,6 +355,7 @@ export interface ThreadDependencies {
     text: string,
     before: Date | undefined,
     exclude: string | null,
+    turnId?: string,
   ) => Promise<NonNullable<RuntimeContext['relatedConversation']>>;
   learnedSkills?: () => Promise<RuntimeContext['learnedSkills']>;
   task?: (
@@ -2301,7 +2302,7 @@ async function loadTurnContext(turn: any, dependencies: ThreadDependencies) {
   const related =
     !turn.background && sourceMessageId && dependencies.recall
       ? await dependencies
-          .recall(String(turn.prompt ?? ''), history.rows[0]?.createdAt, sourceMessageId)
+          .recall(String(turn.prompt ?? ''), history.rows[0]?.createdAt, sourceMessageId, turn.id)
           .catch(() => [])
       : [];
   const timeZone: string | undefined = preference?.time_zone || undefined;

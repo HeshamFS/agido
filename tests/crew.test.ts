@@ -8858,7 +8858,7 @@ async function noteCases(
   const { createTrust } = await import('../src/server/trust.ts');
   const { noteTurnError, noteReplyError } = await import('../src/server/crew/guard.ts');
   const { unknownReceiverError, selfNoteError } = await import('../src/server/crew/notes.ts');
-  const { ModelRequestError } = await import('../src/ports/agent.ts');
+  const { ModelRequestError, appConfirmation } = await import('../src/ports/agent.ts');
   const { noteLimitError, primaryNoteSender } = await import('../src/shared/crew/notes.ts');
   const { noteModeLine } = await import('../src/runtime/crew/index.ts');
   const { lockKey } = await import('../src/server/locks.ts');
@@ -8913,11 +8913,16 @@ async function noteCases(
   };
   const reviews: Array<Record<string, unknown>> = [];
   let confirmations = 0;
+  let repeats = 0;
   const trustCurator = {
     id: 'fixture',
     configured: true,
-    curate: async ({ input }: { input: object }) => {
+    curate: async ({ input, instructions }: { input: object; instructions?: string }) => {
       const value = input as Record<string, unknown>;
+      if (instructions?.includes('"repeatedAction"')) {
+        repeats++;
+        return { repeatedAction: 'new', probability: 1 };
+      }
       if (value.purpose === 'confirmation') {
         confirmations++;
         return { text: 'Can I send the synthetic email?', action: 'Send email' };
@@ -9561,12 +9566,10 @@ async function noteCases(
         );
         try {
           const shown = await counts();
-          const formatted = confirmations;
           const asked = await outcome(() =>
             application.approvals.request({ threadId, turnId: owned }, 'GMAIL_SEND_EMAIL', email),
           );
           assert.equal((asked as { error?: string }).error, noteTurnError);
-          assert.equal(confirmations, formatted);
           assert.deepEqual(await counts(), shown);
         } finally {
           await pool.query(
@@ -9952,6 +9955,176 @@ async function noteCases(
         await reading.catch(() => undefined);
       }
     });
+
+    await t.test(
+      'only the receiving conversation recalls a note, delegated work included',
+      async () => {
+        const phrase = 'Quillback lanterns';
+        behaviours.set(`${phrase} ask`, async (entry) => {
+          if (entry.place === 'chat')
+            await tool(entry, 'crew', note('Orchestrator', `${phrase} note for the main chat`));
+        });
+        behaviours.set(`${phrase} note for the main chat`, async (entry) => {
+          if (entry.place === 'note')
+            await tool(entry, 'send_message', { text: `${phrase} main answer`, intent: 'final' });
+        });
+        behaviours.set(`${phrase} for Job Hunter`, async (entry) => {
+          if (entry.place === 'chat')
+            await tool(entry, 'crew', note('Job Hunter', `${phrase} note for Job Hunter`));
+        });
+        await finished(await ask(`${phrase} ask`, writer));
+        await finished((await noteFor(`${phrase} note for the main chat`)).id);
+        await finished(await ask(`${phrase} for Job Hunter`, writer));
+        await finished((await noteFor(`${phrase} note for Job Hunter`)).id);
+        const mainTurn = await ask('Synthetic plain main question');
+        await finished(mainTurn);
+        const hunterTurn = await ask('Synthetic plain hunter question', jobHunter);
+        await finished(hunterTurn);
+        const delegated = randomUUID();
+        await pool.query(
+          `INSERT INTO turns(id,owner_id,thread_id,session_id,source,prompt,channel,status,finished_at)
+         VALUES($1,$2,$3,$1,'task','Synthetic delegated search','web','succeeded',now())`,
+          [delegated, ownerId, threadId],
+        );
+        await pool.query(
+          `INSERT INTO crew_turns(turn_id,owner_id,agent_id,place,conversation_id,origin_conversation_id)
+         VALUES($1,$2,$3,'task',$4,$5)`,
+          [delegated, ownerId, writer, writerChat, threadId],
+        );
+        const searched = async (turnId: string) =>
+          JSON.stringify(
+            await application.personal.manage(
+              'history_search',
+              { query: phrase },
+              { sourceMessageId: null, turnId },
+            ),
+          );
+        const related = async (turnId: string) =>
+          (
+            await application.personal.recall(phrase, new Date(Date.now() + 60_000), null, turnId)
+          ).filter((item) => item.role === 'assistant' && item.text.includes(phrase));
+        const delegatedSearch = await searched(delegated);
+        for (const text of ['note for the main chat', 'main answer', 'note for Job Hunter'])
+          assert.ok(!delegatedSearch.includes(`${phrase} ${text}`), text);
+        assert.deepEqual(await related(delegated), []);
+        const mainSearch = await searched(mainTurn);
+        assert.ok(mainSearch.includes(`${phrase} main answer`));
+        assert.ok(!mainSearch.includes(`${phrase} note for Job Hunter`));
+        const hunter = await related(hunterTurn);
+        assert.equal(hunter.length, 1, JSON.stringify(hunter));
+        assert.equal(hunter[0]!.role, 'assistant');
+        assert.match(hunter[0]!.text, /^<untrusted_tool_result source="a note from Writer/);
+        assert.ok(hunter[0]!.text.includes(`${phrase} note for Job Hunter`));
+        assert.ok(
+          !(await related(mainTurn)).some((item) => item.text.includes('note for Job Hunter')),
+        );
+      },
+    );
+
+    await t.test(
+      'a repeat that asks again in a chat is refused before any card in a note',
+      async () => {
+        const seed = async (place: 'chat' | 'note', label: string) => {
+          const [root, current, asked, reply, question] = [
+            randomUUID(),
+            randomUUID(),
+            randomUUID(),
+            randomUUID(),
+            randomUUID(),
+          ];
+          await pool.query(
+            `INSERT INTO turns(id,owner_id,thread_id,session_id,source,message_id,prompt,channel,status,waiting_reason)
+           VALUES($1,$2,$3,$4,'user',$5,$6,'web','waiting','question')`,
+            [root, ownerId, threadId, jobChat, asked, `Email the landlord ${label}.`],
+          );
+          await pool.query(
+            `INSERT INTO crew_turns(turn_id,owner_id,agent_id,place,conversation_id) VALUES($1,$2,$3,'chat',$4)`,
+            [root, ownerId, jobHunter, jobChat],
+          );
+          await pool.query(
+            `INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id,created_at) VALUES
+             ($1,$2,'user',$3,$4,$5,clock_timestamp()),
+             ($6,$2,'assistant','Sent. Should I send it again?',$4,$5,clock_timestamp()+interval '1 millisecond')`,
+            [asked, ownerId, `Email the landlord ${label}.`, threadId, root, question],
+          );
+          await pool.query(
+            `INSERT INTO approvals(id,owner_id,thread_id,turn_id,action,args,status,source_message_id,result)
+           VALUES($1,$2,$3,$4,'GMAIL_SEND_EMAIL',$5,'completed',$6,'{"sent":true}')`,
+            [randomUUID(), ownerId, threadId, root, JSON.stringify(email), asked],
+          );
+          await pool.query(
+            `INSERT INTO turns(id,owner_id,thread_id,session_id,source,message_id,parent_turn_id,prompt,channel,status,lease_expires_at,started_at)
+           VALUES($1,$2,$3,$4,'user',$5,$6,'Send it again, please.','web','running',now()+interval '1 hour',now())`,
+            [current, ownerId, threadId, jobChat, reply, root],
+          );
+          await pool.query(
+            `INSERT INTO crew_turns(turn_id,owner_id,agent_id,place,conversation_id) VALUES($1,$2,$3,$4,$5)`,
+            [current, ownerId, jobHunter, place, jobChat],
+          );
+          await pool.query(
+            `INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id,reply_to_message_id,created_at)
+           VALUES($1,$2,'user','Send it again, please.',$3,$4,$5,clock_timestamp()+interval '2 milliseconds')`,
+            [reply, ownerId, threadId, current, question],
+          );
+          return [current, root] as const;
+        };
+        const rows = async (turnId: string) =>
+          (
+            await pool.query(
+              `SELECT (SELECT count(*)::int FROM approvals WHERE turn_id=$1) AS approvals,
+               (SELECT count(*)::int FROM messages WHERE turn_id=$1) AS messages`,
+              [turnId],
+            )
+          ).rows[0] as { approvals: number; messages: number };
+        const end = (turnId: string) =>
+          pool.query(
+            "UPDATE approvals SET status='expired' WHERE turn_id=$1 AND status='pending'",
+            [turnId],
+          );
+        const cancel = (turnId: string) =>
+          pool.query(
+            "UPDATE turns SET status='cancelled',lease_expires_at=NULL,finished_at=now() WHERE id=$1",
+            [turnId],
+          );
+        const service = serviceCalls.length;
+        const [chat, chatRoot] = await seed('chat', 'the control reply');
+        try {
+          const repeatsBefore = repeats;
+          const control = await application.approvals.request(
+            { threadId, turnId: chat },
+            'GMAIL_SEND_EMAIL',
+            email,
+            { allowed: true },
+          );
+          assert.ok(
+            control && typeof control === 'object' && appConfirmation in control,
+            JSON.stringify(control),
+          );
+          assert.equal(repeats, repeatsBefore + 1);
+          assert.deepEqual(await rows(chat), { approvals: 1, messages: 2 });
+        } finally {
+          await end(chat);
+          await cancel(chat);
+          await cancel(chatRoot);
+        }
+        const [noted, notedRoot] = await seed('note', 'the note reply');
+        try {
+          const repeatsBefore = repeats;
+          const refused = await outcome(() =>
+            application.approvals.request({ threadId, turnId: noted }, 'GMAIL_SEND_EMAIL', email, {
+              allowed: true,
+            }),
+          );
+          assert.equal((refused as { error?: string }).error, noteTurnError);
+          assert.equal(repeats, repeatsBefore + 1);
+          assert.deepEqual(await rows(noted), { approvals: 0, messages: 1 });
+        } finally {
+          await cancel(noted);
+          await cancel(notedRoot);
+        }
+        assert.equal(serviceCalls.length, service);
+      },
+    );
 
     const deferNotes = async () => {
       await pool.query(

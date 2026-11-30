@@ -634,6 +634,7 @@
 .crew-refusal p {
   margin: 0;
   overflow-wrap: anywhere;
+}
 .message-note-from {
   margin: 0 0 4px;
   color: var(--text-secondary);
