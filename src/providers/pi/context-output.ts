@@ -1,3 +1,4 @@
+// Modified by Hesham Salama: see MODIFICATIONS.md
 import { createHash } from 'node:crypto';
 import { estimateTokens } from '@earendil-works/pi-coding-agent';
 import type { ImageContent, TextContent } from '@earendil-works/pi-ai';
@@ -13,6 +14,33 @@ const imageExtensions: Record<string, string> = {
   'image/gif': 'gif',
   'image/bmp': 'bmp',
 };
+
+export const memoryTools = new Set(['memory']);
+
+export const carriesMemory = (text: string) =>
+  /"(memoryForThisRequest|relatedConversation)"\s*:/.test(text);
+
+const textsOf = (content: unknown) =>
+  typeof content === 'string'
+    ? [content]
+    : Array.isArray(content)
+      ? content.flatMap((part: { type?: string; text?: unknown }) =>
+          part?.type === 'text' && typeof part.text === 'string' ? [part.text] : [],
+        )
+      : [];
+
+const emptyMemory = untrustedBlock('saved memory', '(empty)');
+const savedMemory = untrustedParts('saved memory').open;
+
+export const ownerCarriesMemory = (text: string) =>
+  text.includes(savedMemory) && !text.includes(emptyMemory);
+
+export const memoryBearing = (message: { role: string; content?: unknown; toolName?: string }) =>
+  (message.role === 'toolResult' && memoryTools.has(message.toolName ?? '')) ||
+  textsOf(message.content).some((text) => carriesMemory(text) || ownerCarriesMemory(text));
+
+const memoryKept =
+  'This content came from memory, so it is not kept in the workspace. Read it again with the memory tool if needed.';
 
 export function toolOutputReference(
   name: string,
@@ -31,7 +59,11 @@ export function toolOutputReference(
   );
 }
 
-export function createContextOutput(workspace: WorkspaceSession, ownerHeader?: string) {
+export function createContextOutput(
+  workspace: WorkspaceSession,
+  ownerHeader?: string,
+  carried: () => boolean = () => false,
+) {
   const files = new Map<string, string>();
   const save = async (
     content: Array<TextContent | ImageContent>,
@@ -39,12 +71,15 @@ export function createContextOutput(workspace: WorkspaceSession, ownerHeader?: s
     signal?: AbortSignal,
   ) => {
     signal?.throwIfAborted();
+    const memory = carried();
     const text = content.flatMap((part) => (part.type === 'text' ? [part.text] : [])).join('\n');
     const key = createHash('sha256').update(JSON.stringify(content)).digest('hex');
     const tail = Math.floor(previewCharacters / 2);
     const preview =
       text.length > previewCharacters ? text.slice(0, previewCharacters - tail) : text;
     const ending = tail && text.length > previewCharacters ? { tail: text.slice(-tail) } : {};
+    if (memory)
+      return JSON.stringify({ characters: text.length, preview, ...ending, message: memoryKept });
     if (!files.has(key) && workspace.available?.() === false)
       return JSON.stringify({
         characters: text.length,

@@ -15,6 +15,7 @@ export const changelog: ChangelogEntry[] = [
       'The Crew page makes groups of 2 to 6 agents with a lead, renames them, changes their members or lead and archives them. An agent that leads a group cannot be archived until you pick a new lead, and archiving any other member takes it out of its groups.',
       'Agents can pass notes to each other: a note shows as “From Writer” in the receiving agent’s chat, carries no permission, can only be answered with a note or a message to you, and an exchange stops after 4 notes.',
       'Groups answer by mention: the first member you mention with @Name answers, otherwise the lead, one message at a time in the order you wrote. Nothing in a group asks for approval, signs in or pays: such work is refused with a pointer to the agent’s own chat, and words to one member never let another act. The group chat page comes next.',
+      'An agent without the Memory group no longer gets your saved notes, memory picked for the request or related past messages automatically, in any of its chats, tasks, schedules, notes or groups, and after Memory is removed its next reply starts a fresh session from the chat’s saved messages.',
     ],
   },
   {

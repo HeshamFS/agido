@@ -36,20 +36,27 @@ import {
   type ResourceLoader,
   type ToolDefinition,
 } from '@earendil-works/pi-coding-agent';
-import { createPiModelRuntime } from './models.ts';
+import { createPiModelRuntime, requestNotStarted } from './models.ts';
 import { createTurnFallback, modelKey } from './fallback.ts';
 import { modelContext } from './context.ts';
-import { createContextOutput, toolOutputReference } from './context-output.ts';
+import {
+  createContextOutput,
+  memoryTools,
+  ownerCarriesMemory,
+  toolOutputReference,
+} from './context-output.ts';
 import { audioContext, audioEntries, audioMessage, readsNativeAudio } from './audio.ts';
 import { modelFailure, piModelTrace, recordPiModelCall } from './traces.ts';
 import type { ModelTraces } from '../../ports/traces.ts';
 import type { ModelAccess } from '../../ports/models.ts';
 import type { Agent, AgentEvent, AgentToolResult } from '../../ports/agent.ts';
 import {
+  carriedMemory,
   closeInterruptedCalls,
   completeAssistantMessage,
   dropFailedInput,
   keptImages,
+  memoryType,
   openLocalSession,
   removedImage,
   recoveryContext,
@@ -534,8 +541,12 @@ export function createPiAgent(options: {
       await warming.get(directory)?.();
       await mkdir(directory, { recursive: true, mode: 0o700 });
       const traces = options.traces;
+      const requestStarted = input.requestStarted;
+      let dispatched: boolean | undefined;
+      const dispatch = requestStarted && (() => (dispatched ??= requestStarted()));
       const runtimeOptions: Parameters<typeof createPiModelRuntime>[1] = {
         automatic: input.automatic,
+        ...(dispatch ? { dispatch } : {}),
         trace:
           traces &&
           ((call) =>
@@ -606,7 +617,12 @@ export function createPiAgent(options: {
       );
       if (budget.compact && input.compactInstructions)
         input = { ...input, ...input.compactInstructions };
-      const output = createContextOutput(input.workspace, input.ownerContext?.split('\n', 1)[0]);
+      let carried = false;
+      const output = createContextOutput(
+        input.workspace,
+        input.ownerContext?.split('\n', 1)[0],
+        () => carried,
+      );
       let toolCallCount = 1;
       let contextUsed = 0;
       const boundedOutput = async (
@@ -656,10 +672,17 @@ export function createPiAgent(options: {
       const early = new Map<string, Promise<AgentToolResult>>();
       const manager = ephemeral
         ? SessionManager.inMemory(directory)
-        : openLocalSession(directory, input.contextRestart);
+        : openLocalSession(directory, input.contextRestart, input.withoutMemory);
       dropFailedInput(manager);
       closeInterruptedCalls(manager);
       const prior = manager.buildSessionContext().messages;
+      const carry = () => {
+        if (carried) return;
+        carried = true;
+        manager.appendCustomEntry(memoryType, true);
+      };
+      carried = carriedMemory(manager);
+      if (input.memory || ownerCarriesMemory(input.ownerContext ?? '')) carry();
       const last = prior.findLast((message) => message.role === 'assistant');
       const cachedAt = Math.max(
         last?.timestamp ?? 0,
@@ -737,7 +760,7 @@ export function createPiAgent(options: {
         );
       if (input.newRequest && cold) startRequest(manager);
       const sandboxTools = (
-        input.restricted ? [] : createSandbox(input.workspace, input.timeZone)
+        input.restricted ? [] : createSandbox(input.workspace, input.timeZone, () => !carried)
       ).filter((tool) => input.allowTool?.(tool.name) !== false);
       const compactTools = [
         ...sandboxTools.map((tool) => tool.name),
@@ -806,6 +829,7 @@ export function createPiAgent(options: {
             : { exposure: 'direct' as const }),
           executionMode: tool.parallel ? 'parallel' : 'sequential',
           execute: async (id, args, signal) => {
+            if (memoryTools.has(tool.name)) carry();
             const started = early.get(id);
             early.delete(id);
             const active = activation?.getActiveTools() ?? [];
@@ -1081,6 +1105,7 @@ export function createPiAgent(options: {
                               : registered.definition.execute(id, args, signal, onUpdate, context),
                           input.workspace,
                           signal,
+                          () => !carried,
                         ),
                       signal,
                       id.includes('/'),
@@ -1197,6 +1222,18 @@ export function createPiAgent(options: {
         throw new Error('The agent service has stopped.');
       }
 
+      if (dispatch && !connection) {
+        const stream = session.agent.streamFunction;
+        session.agent.streamFunction = (target, context, options) =>
+          stream(target, context, {
+            ...options,
+            onPayload: async (payload, model) => {
+              const changed = await options?.onPayload?.(payload, model);
+              if (!dispatch()) throw new Error(requestNotStarted);
+              return changed;
+            },
+          });
+      }
       const prepare = session.agent.prepareRequest;
       session.agent.prepareRequest = async (request, signal) => {
         for (const { sourceEntry, messages } of manager.buildSessionProjection().entries) {
@@ -1495,6 +1532,8 @@ export function createPiAgent(options: {
         readsImages: model.input.includes('image'),
         readsAudio: readsNativeAudio(model) && Boolean(input.readAudio),
         compactContext: budget.compact,
+        carriesMemory: () => carried,
+        markMemoryCarried: carry,
         async prompt(text, images, audio, stablePrefixes) {
           cached.stable = stablePrefixes;
           const owner = input.ownerContext;

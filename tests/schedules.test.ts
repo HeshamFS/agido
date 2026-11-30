@@ -3567,6 +3567,8 @@ async function crewScheduleCases(
             },
             dispose() {},
             async prompt() {
+              if (options.requestStarted && !options.requestStarted())
+                throw new Error('Synthetic model request was not admitted.');
               const row = (
                 await pool.query('SELECT prompt,source FROM turns WHERE id=$1 AND owner_id=$2', [
                   options.turnId,
