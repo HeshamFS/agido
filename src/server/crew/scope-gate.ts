@@ -1,43 +1,75 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+
 interface Gate {
   readers: number;
-  writer?: Promise<void>;
-  idle: Array<() => void>;
+  writers: number;
+  writing: boolean;
+  changed: Array<() => void>;
 }
 
 const gates = new Map<string, Gate>();
+const holding = new AsyncLocalStorage<ReadonlySet<string>>();
+
+export const mcpAllowance = new AsyncLocalStorage<(connectionId: string) => boolean>();
+
+export const busyScopeError =
+  'This agent is in the middle of an action, so its scope was not changed. Try again in a moment.';
 
 function gateFor(key: string) {
   let gate = gates.get(key);
-  if (!gate) gates.set(key, (gate = { readers: 0, idle: [] }));
+  if (!gate) gates.set(key, (gate = { readers: 0, writers: 0, writing: false, changed: [] }));
   return gate;
 }
 
+const changed = (gate: Gate, waitMs?: number) =>
+  new Promise<boolean>((resolve) => {
+    const timer = waitMs === undefined ? undefined : setTimeout(() => resolve(false), waitMs);
+    gate.changed.push(() => {
+      if (timer) clearTimeout(timer);
+      resolve(true);
+    });
+  });
+
+const notify = (gate: Gate) => {
+  for (const wake of gate.changed.splice(0)) wake();
+};
+
 export async function sharedScope<T>(key: string, run: () => Promise<T>): Promise<T> {
+  const held = holding.getStore();
+  if (held?.has(key)) return run();
   const gate = gateFor(key);
-  while (gate.writer) await gate.writer;
+  while (gate.writing || gate.writers) await changed(gate);
   gate.readers++;
   try {
-    return await run();
+    return await holding.run(new Set([...(held ?? []), key]), run);
   } finally {
-    if (--gate.readers === 0) for (const wake of gate.idle.splice(0)) wake();
+    gate.readers--;
+    notify(gate);
   }
 }
 
-export async function exclusiveScope<T>(key: string, run: () => Promise<T>): Promise<T> {
+export async function exclusiveScope<T>(
+  key: string,
+  run: () => Promise<T>,
+  waitMs = 15_000,
+): Promise<T> {
   const gate = gateFor(key);
-  for (;;) {
-    while (gate.writer) await gate.writer;
-    if (!gate.readers) break;
-    await new Promise<void>((resolve) => gate.idle.push(resolve));
-  }
-  let finish!: () => void;
-  gate.writer = new Promise((resolve) => {
-    finish = resolve;
-  });
+  const deadline = Date.now() + waitMs;
+  gate.writers++;
   try {
-    return await run();
+    while (gate.writing || gate.readers) {
+      const left = deadline - Date.now();
+      if (left <= 0 || !(await changed(gate, left)))
+        throw Object.assign(new Error(busyScopeError), { statusCode: 409 });
+    }
+    gate.writing = true;
+    try {
+      return await run();
+    } finally {
+      gate.writing = false;
+    }
   } finally {
-    gate.writer = undefined;
-    finish();
+    gate.writers--;
+    notify(gate);
   }
 }

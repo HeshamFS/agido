@@ -1,7 +1,7 @@
 // Modified by Hesham Salama: see MODIFICATIONS.md
 import { isEnterKey } from '../shared/browser-keys.ts';
-import { outOfScope } from '../shared/crew/scope.ts';
-import { skillAllowed } from './crew/index.ts';
+import { listed, outOfScope } from '../shared/crew/scope.ts';
+import { currentAgent, skillAllowed } from './crew/index.ts';
 import {
   Kind,
   Type,
@@ -1385,12 +1385,18 @@ export function nodTools(
       : []),
     {
       ...bind(toolDefinitions.skills, async (p) => {
-        if (p.action === 'list') return skills?.catalog ?? [];
+        const acting = await currentAgent(context);
+        if (p.action === 'list')
+          return (skills?.catalog ?? []).filter((skill) =>
+            skillAllowed(acting, skill.name, skills?.core),
+          );
         if (p.action === 'read') {
           const guide = mcpNamespaces(context.mcpServers ?? []).find(
             ({ namespace }) => p.name === `mcp__${namespace}`,
           );
           if (guide) {
+            if (acting && !acting.primary && !listed(acting.scope.mcp, guide.server.connectionId))
+              throw new Error(outOfScope(guide.server.name, acting.name));
             if (p.file) throw new Error('An MCP server guide has no reference files.');
             return mcpGuide(guide.namespace, guide.server.instructions);
           }
@@ -1418,8 +1424,8 @@ export function nodTools(
               : enriched;
           }
           if (p.file) throw new Error('A learned skill has no reference files.');
-          if (!skillAllowed(context.agent, p.name, skills?.core))
-            throw new Error(outOfScope(`the ${p.name} skill`, context.agent!.name));
+          if (!skillAllowed(acting, p.name, skills?.core))
+            throw new Error(outOfScope(`the ${p.name} skill`, acting!.name));
           return untrustedBlock(
             'learned skill',
             JSON.stringify(await context.manage('skill_read', { name: p.name })),

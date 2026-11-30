@@ -347,7 +347,7 @@ export interface ThreadDependencies {
   localFiles?: boolean;
   computerUse?: boolean;
   mcpServers?: (turnId?: string) => Promise<NonNullable<RuntimeContext['mcpServers']>>;
-  replyFiles?: (turnId: string) => Promise<string | undefined>;
+  replyFiles?: (turnId: string, client: Pick<PoolClient, 'query'>) => Promise<string | undefined>;
   memoryContext?: () => Promise<RuntimeContext['memory']>;
   recall?: (
     text: string,
@@ -2593,7 +2593,7 @@ async function executeTurn(turn: any, dependencies: ThreadDependencies) {
           const path = posix.resolve(`/workspace/${threadId}`, reference.path);
           let artifact = created.get(path) ?? published.get(path);
           if (!artifact) {
-            withheld ??= await dependencies.replyFiles?.(turnId);
+            withheld ??= await dependencies.replyFiles?.(turnId, client);
             if (withheld) continue;
             const read = dependencies.readArtifact;
             if (!read) throw new Error('Workspace file delivery is unavailable.');

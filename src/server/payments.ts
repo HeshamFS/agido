@@ -188,7 +188,7 @@ export async function createPayments(
           "UPDATE vault_payments SET status='expired' WHERE id=$1 AND owner_id=$2 AND status='pending'",
           [row.id, ownerId],
         );
-        throw new PaymentError((error as Error).message);
+        throw error;
       });
   }
 
@@ -273,6 +273,7 @@ export async function createPayments(
 
   async function fail(row: Row, error: unknown) {
     if (error instanceof VaultUseError && error.notEntered) return error.message;
+    if ((error as { scopeRefusal?: boolean } | null)?.scopeRefusal) return (error as Error).message;
     if (!(error instanceof VaultUseError) || error.statusCode !== 502)
       return 'This payment request is no longer open. Check the order or payment state before a new attempt.';
     await record(

@@ -868,6 +868,10 @@ async function initializeApplication(
     apps: () => integrations.connectedApps(),
     coreSkills: () => skillLibrary.core ?? [],
     appOf: (action, connectionId) => integrations.actionApp(action, connectionId),
+    account: async (connectionId) =>
+      (await integrations.list(ownerId, { refresh: false })).find(
+        (item) => item.connectionId === connectionId && !item.savedLogin,
+      ),
   });
   await adapters.initialize?.();
   options.starting?.('threads');

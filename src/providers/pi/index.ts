@@ -1027,7 +1027,7 @@ export function createPiAgent(options: {
       for (const extension of extensions.extensions) {
         const web = extension.path === webExtension;
         for (const [name, registered] of extension.tools) {
-          if (input.allowTool?.(name === 'nod_tool_search' ? 'tool_search' : name) === false) {
+          if (input.allowTool?.(name) === false) {
             extension.tools.delete(name);
             continue;
           }

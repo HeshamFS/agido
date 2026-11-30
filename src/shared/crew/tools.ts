@@ -51,7 +51,10 @@ const placeTools: Partial<Record<CrewPlace, (name: string) => boolean>> = {
 export const archivedRefusal = (name: string, action: string) =>
   `${name} is archived, so it cannot run ${action}. Nothing was opened or sent.`;
 
-export function toolRefusal(agent: ScopedAgent | undefined, name: string) {
+export const toolName = (name: string) => (name === 'nod_tool_search' ? 'tool_search' : name);
+
+export function toolRefusal(agent: ScopedAgent | undefined, raw: string) {
+  const name = toolName(raw);
   if (!agent || agent.primary) return undefined;
   if (agent.archived) return archivedRefusal(agent.name, name);
   if (placeTools[agent.place]?.(name) === false)

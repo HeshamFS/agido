@@ -108,7 +108,7 @@ export interface RuntimeContext {
   };
   agent?: import('../shared/crew/runtime.ts').RuntimeAgent;
   currentAgent?(): Promise<import('../shared/crew/runtime.ts').RuntimeAgent | undefined>;
-  authorizeTool?(name: string, params: unknown): Promise<void>;
+  withScope?<T>(name: string, params: unknown, run: () => Promise<T>): Promise<T>;
   threadId: string;
   turnId: string;
   sessionId: string;

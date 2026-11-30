@@ -1,8 +1,8 @@
 import { Type, type TSchema } from '@sinclair/typebox';
-import type { SkillLibrary } from '../../ports/agent.ts';
+import type { RuntimeContext, SkillLibrary } from '../../ports/agent.ts';
 import type { RuntimeAgent } from '../../shared/crew/runtime.ts';
-import { outOfScope } from '../../shared/crew/scope.ts';
-import { skillAllowed, toolRefusal } from '../../shared/crew/tools.ts';
+import { groupAllowed, listed, outOfScope } from '../../shared/crew/scope.ts';
+import { skillAllowed, toolName, toolRefusal } from '../../shared/crew/tools.ts';
 import { untrustedBlock } from '../../shared/untrusted.ts';
 
 export const personaLine =
@@ -15,7 +15,42 @@ export const agentMemoryActions = [
   'history_search',
 ] as const;
 
-export { skillAllowed, toolRefusal };
+export { skillAllowed, toolName, toolRefusal };
+
+export function scopedLists(
+  context: Pick<RuntimeContext, 'connectedApps' | 'mcpServers' | 'learnedSkills'>,
+  agent: RuntimeAgent | undefined,
+): Partial<Pick<RuntimeContext, 'connectedApps' | 'mcpServers' | 'learnedSkills'>> {
+  if (!agent || agent.primary) return {};
+  const { scope } = agent;
+  return {
+    connectedApps:
+      !agent.archived && groupAllowed(scope, 'apps')
+        ? context.connectedApps?.filter((app) => listed(scope.apps, app.slug))
+        : [],
+    mcpServers: agent.archived
+      ? []
+      : context.mcpServers?.filter((server) => listed(scope.mcp, server.connectionId)),
+    learnedSkills: agent.archived
+      ? []
+      : context.learnedSkills?.filter((skill) => listed(scope.skills, skill.name)),
+  };
+}
+
+export async function currentAgent(context: Pick<RuntimeContext, 'agent' | 'currentAgent'>) {
+  return context.agent && context.currentAgent ? await context.currentAgent() : context.agent;
+}
+
+export async function revokedServer(
+  context: Pick<RuntimeContext, 'agent' | 'currentAgent' | 'mcpServers'>,
+) {
+  const now = await currentAgent(context);
+  if (!now || now.primary) return undefined;
+  const server = (context.mcpServers ?? []).find(
+    (entry) => now.archived || !listed(now.scope.mcp, entry.connectionId),
+  );
+  return server && outOfScope(server.name, now.name);
+}
 
 export function scopedSkills(
   library: SkillLibrary | undefined,

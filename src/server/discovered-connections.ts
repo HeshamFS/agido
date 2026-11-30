@@ -1,4 +1,5 @@
 // Modified by Hesham Salama: see MODIFICATIONS.md
+import { mcpAllowance } from './crew/scope-gate.ts';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { bundledApps, appAccessPath, type BundledApp } from './app-catalog.ts';
 import { appRequestUrl, appRequestHeaders } from './app-requests.ts';
@@ -1438,60 +1439,63 @@ export async function createDiscoveredConnections(
         [owner, connectionId ?? null],
       )
     ).rows;
+    const allowMcp = mcpAllowance.getStore();
     const accounts = await Promise.all(
       rows.map(async (row) => {
         const paths = await Promise.all(
-          row.paths.map(async (path) => {
-            if (path.kind !== 'mcp')
-              return {
-                id: path.id,
-                kind: path.kind,
-                endpoint: path.kind === 'cli' ? path.command : path.endpoint,
-                ...(path.kind === 'http'
-                  ? {
-                      readCheck: {
-                        method: path.testMethod ?? 'GET',
-                        path: path.testPath,
-                        ...(path.testBody !== undefined ? { body: path.testBody } : {}),
-                      },
-                    }
-                  : path.testArgv
-                    ? { readCheck: { argv: path.testArgv } }
+          row.paths
+            .filter((path) => path.kind !== 'mcp' || !allowMcp || allowMcp(row.id))
+            .map(async (path) => {
+              if (path.kind !== 'mcp')
+                return {
+                  id: path.id,
+                  kind: path.kind,
+                  endpoint: path.kind === 'cli' ? path.command : path.endpoint,
+                  ...(path.kind === 'http'
+                    ? {
+                        readCheck: {
+                          method: path.testMethod ?? 'GET',
+                          path: path.testPath,
+                          ...(path.testBody !== undefined ? { body: path.testBody } : {}),
+                        },
+                      }
+                    : path.testArgv
+                      ? { readCheck: { argv: path.testArgv } }
+                      : {}),
+                };
+              try {
+                const { tools: available, instructions } = await catalog(row, path, signal);
+                const accountMatch =
+                  score(row.service) || score(row.name) || score(row.display_name ?? '');
+                const matching = available
+                  .map((tool) => ({ tool, score: score(`${tool.name} ${tool.description ?? ''}`) }))
+                  .filter((entry) => entry.score)
+                  .sort((left, right) => right.score - left.score)
+                  .map(({ tool }) => tool);
+                const tools =
+                  matching.length || !connectionId || !accountMatch ? matching : available;
+                return {
+                  id: path.id,
+                  kind: path.kind,
+                  endpoint: path.endpoint,
+                  ...(instructions ? { instructions } : {}),
+                  ...(accountMatch
+                    ? {
+                        toolNames: available.slice(0, 200).map((tool) => tool.name),
+                        toolCount: available.length,
+                      }
                     : {}),
-              };
-            try {
-              const { tools: available, instructions } = await catalog(row, path, signal);
-              const accountMatch =
-                score(row.service) || score(row.name) || score(row.display_name ?? '');
-              const matching = available
-                .map((tool) => ({ tool, score: score(`${tool.name} ${tool.description ?? ''}`) }))
-                .filter((entry) => entry.score)
-                .sort((left, right) => right.score - left.score)
-                .map(({ tool }) => tool);
-              const tools =
-                matching.length || !connectionId || !accountMatch ? matching : available;
-              return {
-                id: path.id,
-                kind: path.kind,
-                endpoint: path.endpoint,
-                ...(instructions ? { instructions } : {}),
-                ...(accountMatch
-                  ? {
-                      toolNames: available.slice(0, 200).map((tool) => tool.name),
-                      toolCount: available.length,
-                    }
-                  : {}),
-                tools: tools.slice(0, 25).map((tool) => ({
-                  name: tool.name,
-                  description: tool.description,
-                  inputSchema: tool.inputSchema,
-                })),
-              };
-            } catch {
-              signal?.throwIfAborted();
-              return { id: path.id, kind: path.kind, endpoint: path.endpoint, unavailable: true };
-            }
-          }),
+                  tools: tools.slice(0, 25).map((tool) => ({
+                    name: tool.name,
+                    description: tool.description,
+                    inputSchema: tool.inputSchema,
+                  })),
+                };
+              } catch {
+                signal?.throwIfAborted();
+                return { id: path.id, kind: path.kind, endpoint: path.endpoint, unavailable: true };
+              }
+            }),
         );
         const app = apps.get(row.service);
         return {

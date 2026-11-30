@@ -33,8 +33,8 @@ This repository is a modified version of [Nod](https://github.com/n8n-io/nod) by
 - `src/ports/agent.ts`: `RuntimeContext.agent` carries the acting agent's profile, with callbacks that re-read its current scope; a session can be told which provider tools it may register.
 - `src/providers/pi/index.ts`: registers only the sandbox, web and codemode tools the session allows.
 - `src/server/integrations.ts`: tells the crew guard which app an action belongs to, by the same rule that runs it.
-- `src/server/payments.ts`: a payment code is entered only after the crew check of the requesting turn's current scope; a refused request expires without reading the card.
-- `src/server/discovered-connections.ts`: the MCP server list can be limited to some connections before their tool catalogs load.
+- `src/server/payments.ts`: a payment code is entered only after the crew check of the requesting turn's current scope; a refused request expires without reading the card, and the refusal names the reason.
+- `src/server/discovered-connections.ts`: the MCP server list and an app tool search can be limited to some connections before their MCP tool catalogs load.
 - `src/runtime/prompt.ts`: the agent's profile follows the fixed rules as untrusted data, and the owner context lists the crew.
 - `src/runtime/index.ts`: the agent goes into the system prompt; an agent other than the primary is offered, in its own tool list and its helpers', only the tools of its scope and place, never the computer, local files, the `nod` tool or the settings actions of `memory`; the skill guides it sees are its scope's; and a sandbox or web tool outside its scope is refused before it runs.
 - `src/runtime/tools.ts`: the skills tool reads a learned skill only when it is in the agent's scope.
