@@ -211,7 +211,7 @@ export async function cardInChat(client: Query, ownerId: string, chat: CrewChat,
   );
 }
 
-export async function messageInChat(
+export async function messageBoundToChat(
   client: Query,
   ownerId: string,
   chat: CrewChat,
@@ -222,11 +222,26 @@ export async function messageInChat(
     (
       await client.query(
         `SELECT 1 FROM messages m WHERE m.owner_id=$1 AND m.id=$2
-           AND ${visibleInSql('m.owner_id', 'm.turn_id', 'm.thread_id', '$3::uuid')}`,
+           AND ${boundToSql('m.owner_id', 'm.turn_id', 'm.thread_id', '$3::uuid')}`,
         [ownerId, messageId, chat.conversationId],
       )
     ).rowCount,
   );
+}
+
+export async function cardBoundToChat(
+  client: Query,
+  ownerId: string,
+  chat: CrewChat,
+  cardId: string,
+) {
+  const card = (
+    await client.query<{ message_id: string }>(
+      'SELECT message_id FROM card_interactions WHERE owner_id=$1 AND id=$2',
+      [ownerId, cardId],
+    )
+  ).rows[0];
+  return Boolean(card && (await messageBoundToChat(client, ownerId, chat, card.message_id)));
 }
 
 export async function dismissedTurns(

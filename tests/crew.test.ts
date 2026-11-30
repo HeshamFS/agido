@@ -8751,6 +8751,87 @@ async function delegationCases(
       },
     );
 
+    await t.test('only the agent’s own chat dismisses a delegated question', async () => {
+      const threadId = (await thread.activeThread()).id;
+      await request('GET', `/api/messages?agentId=${writer}`);
+      const writerChat = (await sessionOf(writer))!;
+      const asked = async () => {
+        const [turnId, messageId, card, approval, session] = [
+          randomUUID(),
+          randomUUID(),
+          randomUUID(),
+          randomUUID(),
+          randomUUID(),
+        ];
+        await pool.query(
+          `INSERT INTO turns(id,owner_id,thread_id,session_id,source,prompt,status,waiting_reason,channel,started_at)
+           VALUES($1,$2,$3,$4,'user','Synthetic delegated question','waiting','question','web',now())`,
+          [turnId, ownerId, threadId, session],
+        );
+        await pool.query(
+          `INSERT INTO crew_turns(turn_id,owner_id,agent_id,place,conversation_id,origin_conversation_id)
+           VALUES($1,$2,$3,'task',$4,$5)`,
+          [turnId, ownerId, writer, writerChat, threadId],
+        );
+        await pool.query(
+          `INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id,answer_choices)
+           VALUES($1,$2,'assistant','Which city?',$3,$4,$5)`,
+          [
+            messageId,
+            ownerId,
+            threadId,
+            turnId,
+            JSON.stringify({ options: [{ id: randomUUID(), label: 'Leiden' }], multiple: false }),
+          ],
+        );
+        await pool.query(
+          `INSERT INTO card_interactions(id,owner_id,thread_id,message_id,turn_id,session_id,options,status)
+           VALUES($1,$2,$3,$4,$5,$6,'[{"id":"a","label":"A"}]','open')`,
+          [card, ownerId, threadId, messageId, turnId, session],
+        );
+        await pool.query(
+          `INSERT INTO approvals(id,owner_id,thread_id,turn_id,action,args,status,title)
+           VALUES($1,$2,$3,$4,'GMAIL_SEND_EMAIL','{}','pending','Synthetic delegated send')`,
+          [approval, ownerId, threadId, turnId],
+        );
+        return { turnId, messageId, card, approval };
+      };
+      const stateOf = async (seeded: Awaited<ReturnType<typeof asked>>) => ({
+        turn: (await statusOf(seeded.turnId)).status,
+        card: (await pool.query('SELECT status FROM card_interactions WHERE id=$1', [seeded.card]))
+          .rows[0].status,
+        approval: (await pool.query('SELECT status FROM approvals WHERE id=$1', [seeded.approval]))
+          .rows[0].status,
+      });
+      const viaMessage = await asked();
+      const viaCard = await asked();
+      for (const seeded of [viaMessage, viaCard]) {
+        for (const [url, body] of [
+          [`/api/messages/${seeded.messageId}/dismiss`, {}],
+          [`/api/interactions/${seeded.card}/dismiss`, {}],
+        ] as const)
+          assert.equal((await request('POST', url, body)).statusCode, 404, url);
+        assert.deepEqual(await stateOf(seeded), {
+          turn: 'waiting',
+          card: 'open',
+          approval: 'pending',
+        });
+      }
+      const fromMessage = await request('POST', `/api/messages/${viaMessage.messageId}/dismiss`, {
+        agentId: writer,
+      });
+      assert.equal(fromMessage.statusCode, 200, fromMessage.body);
+      const fromCard = await request('POST', `/api/interactions/${viaCard.card}/dismiss`, {
+        agentId: writer,
+      });
+      assert.equal(fromCard.statusCode, 200, fromCard.body);
+      for (const seeded of [viaMessage, viaCard]) {
+        const after = await stateOf(seeded);
+        assert.equal(after.turn, 'cancelled');
+        assert.equal(after.approval, 'expired');
+      }
+    });
+
     await t.test('a reaction in the main chat never wakes the delegated agent', async () => {
       const agentTurns = async () =>
         (

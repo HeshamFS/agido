@@ -1,12 +1,13 @@
 // Modified by Hesham Salama: see MODIFICATIONS.md
 import { presentationSchema, presentationText } from '../shared/presentation.ts';
 import {
+  cardBoundToChat,
   cardInChat,
   createConversationLookup,
   dismissedTurns,
   groupCardBinding,
   groupMessageBinding,
-  messageInChat,
+  messageBoundToChat,
   resolveChat,
 } from './crew/chats.ts';
 import { projectedSql, turnAgentViewSql, visibleInSql } from './crew/bindings.ts';
@@ -862,7 +863,7 @@ export async function createApp(dependencies: AppDependencies = {}) {
     const capture = snapshotAnalytics(dependencies.analytics);
     const result = await cancellationTransaction(async (client) => {
       const thread = await lockThread(client);
-      if (!(await messageInChat(client, ownerId, chat, id)))
+      if (!(await messageBoundToChat(client, ownerId, chat, id)))
         return { ok: false as const, code: 'not_found' as const };
       const found = await client.query<{
         id: string;
@@ -913,7 +914,7 @@ export async function createApp(dependencies: AppDependencies = {}) {
     const capture = snapshotAnalytics(dependencies.analytics);
     const result = await cancellationTransaction(async (client) => {
       const thread = await lockThread(client);
-      const cancelledInteraction = (await cardInChat(client, ownerId, chat, id))
+      const cancelledInteraction = (await cardBoundToChat(client, ownerId, chat, id))
         ? await cardInteractions.cancelInteraction(client, id)
         : { ok: false as const, code: 'not_found' as const, status: undefined };
       if (!cancelledInteraction.ok || cancelledInteraction.alreadyCancelled) {
