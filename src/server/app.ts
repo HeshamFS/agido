@@ -483,6 +483,8 @@ export async function createApp(dependencies: AppDependencies = {}) {
       };
     });
   const turnFields = `u.id,u.status,u.source,u.error,u.created_at AS "createdAt",u.finished_at AS "finishedAt",
+    (SELECT ct.agent_id FROM crew_turns ct JOIN crew_agents ca ON ca.owner_id=ct.owner_id AND ca.id=ct.agent_id
+      WHERE ct.owner_id=u.owner_id AND ct.turn_id=u.id AND NOT ca.is_primary) AS "agentId",
     CASE WHEN ${activeHandoffSql}
       THEN (SELECT m.id FROM messages m WHERE m.turn_id=u.id AND m.owner_id=u.owner_id AND m.role='assistant' ORDER BY m.created_at DESC,m.id DESC LIMIT 1) END AS "handoffMessageId"`;
   async function messageTurns(threadId: string, ids: string[]): Promise<Turn[]> {

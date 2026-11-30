@@ -9125,8 +9125,12 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
         schedules: {}, orphanedSchedules: [], quiesced: [] };
       const message = (id, text, agent, n) => ({ id, role: 'assistant', text, turnId: 'turn-' + id,
         attachments: [], createdAt: new Date(Date.UTC(2026, 0, 1, 0, n)).toISOString(), agent });
+      const memberTurn = (id, agentId) => ({ id, agentId, status: 'running', source: 'user',
+        createdAt: new Date().toISOString() });
       const state = (conversationId, messages) => ({
-        threadId, conversationId, turns: [], activity: [], tasks: [], readAnchorId: messages.at(-1)?.id,
+        threadId, conversationId, activity: [], tasks: [], readAnchorId: messages.at(-1)?.id,
+        turns: conversationId === groupChat
+          ? [memberTurn('turn-writer', writer.id), memberTurn('turn-hunter', hunter.id)] : [],
         verificationRequests: [], configuration: { llmReady: true }, messages,
       });
       const requests = [];
@@ -9211,6 +9215,15 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
         await broadcast({ type: 'delta', threadId, turnId: 'group-turn', streamId: 'stream-group',
           text: 'Synthetic group words', conversations: [groupChat] });
         assert.ok(page().textContent.includes('Synthetic group words'));
+        await broadcast({ type: 'delta', threadId, turnId: 'turn-writer', streamId: 'stream-w',
+          text: 'Synthetic live Writer words', conversations: [groupChat] });
+        await broadcast({ type: 'delta', threadId, turnId: 'turn-hunter', streamId: 'stream-h',
+          text: 'Synthetic live Hunter words', conversations: [groupChat] });
+        const liveName = (text) => [...page().querySelectorAll('.message-content')]
+          .find((item) => item.textContent.includes(text))?.querySelector('.message-agent-name')?.textContent;
+        assert.equal(liveName('Synthetic live Writer words'), 'Writer', 'a live reply shows its agent before it is saved');
+        assert.equal(liveName('Synthetic live Hunter words'), 'Job Hunter');
+        assert.equal(liveName('Synthetic group words'), undefined, 'a turn the state does not list shows no name');
         assert.equal(writerChatElement().textContent.includes('Synthetic group words'), false,
           'a group answer never streams in the agent’s own chat');
         await broadcast({ type: 'delta', threadId, turnId: 'writer-turn', streamId: 'stream-writer',

@@ -336,6 +336,7 @@ export function Chat({
   ownerId,
   state,
   streams,
+  streamTurns,
   connected = true,
   refresh,
   initialFocusMessageId,
@@ -363,6 +364,7 @@ export function Chat({
   ownerId: string;
   state: AppState;
   streams: Record<string, string>;
+  streamTurns?: Record<string, string>;
   connected?: boolean;
   refresh(): Promise<void>;
   initialFocusMessageId?: string;
@@ -978,6 +980,11 @@ export function Chat({
       return target ? [target.id] : [];
     }),
   );
+  const streamSpeaker = (id: string) => {
+    const agentId = state.turns.find((turn) => turn.id === streamTurns?.[id])?.agentId;
+    const member = agentId ? agent?.members?.[agentId] : undefined;
+    return member ? { agent: member } : {};
+  };
   const displayMessages: Message[] = [
     ...allMessages.filter((message) => !message.cardAnswer),
     ...streamEntries.map(([id, value]): Message => {
@@ -990,6 +997,7 @@ export function Chat({
         turnId: null,
         attachments: [],
         createdAt: streamTimes.current.get(id)!,
+        ...streamSpeaker(id),
       };
     }),
   ];

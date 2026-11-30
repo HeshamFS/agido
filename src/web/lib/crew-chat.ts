@@ -1,4 +1,5 @@
 import { createContext, useContext } from 'react';
+import type { Accent } from '../../shared/crew/contract';
 import type { Activity } from '../../shared/contracts';
 import { visibleIn } from '../../shared/crew/visibility';
 
@@ -6,6 +7,7 @@ export interface ChatAgent {
   id: string;
   name: string;
   group?: true;
+  members?: Record<string, { id: string; name: string; accent: Accent }>;
 }
 
 export const ChatAgentContext = createContext<ChatAgent | undefined>(undefined);

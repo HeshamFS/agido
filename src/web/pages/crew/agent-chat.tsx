@@ -37,8 +37,17 @@ function GroupChat({ id, ownerId }: { id: string; ownerId: string }) {
   const [failure, setFailure] = useState('');
   const [refreshChat, setRefreshChat] = useState<(() => Promise<void>) | null>(null);
   const data = crew.data;
+  const agents = useMemo(() => (data ? [...data.agents, ...data.archived] : []), [data]);
   const group = data ? (data.groups.find((item) => item.id === id) ?? null) : undefined;
-  const agents = data ? [...data.agents, ...data.archived] : [];
+  const memberMap = useMemo(
+    () =>
+      Object.fromEntries(
+        agents
+          .filter((agent) => group?.members.includes(agent.id))
+          .map((agent) => [agent.id, { id: agent.id, name: agent.name, accent: agent.accent }]),
+      ),
+    [agents, group],
+  );
 
   async function stop() {
     setBusy(true);
@@ -99,7 +108,7 @@ function GroupChat({ id, ownerId }: { id: string; ownerId: string }) {
       {failure && <Notice>{failure}</Notice>}
       <AgentConversation
         ownerId={ownerId}
-        agent={{ id: group.id, name: group.name, group: true }}
+        agent={{ id: group.id, name: group.name, group: true, members: memberMap }}
         readOnly={false}
         onRefresh={(refresh) => setRefreshChat(() => refresh)}
         onSeen={() => crew.refresh()}
@@ -258,7 +267,7 @@ function AgentConversation({
   onRefresh(refresh: () => Promise<void>): void;
   onSeen(): void;
 }) {
-  const { state, streams, error, connected, refresh, conversationId } = useAppState(
+  const { state, streams, streamTurns, error, connected, refresh, conversationId } = useAppState(
     ownerId,
     agent.group ? undefined : agent.id,
     agent.group ? agent.id : undefined,
@@ -268,8 +277,12 @@ function AgentConversation({
     () => new URLSearchParams(window.location.search).get(focusParameter) ?? undefined,
   );
   const chatAgent = useMemo(
-    () => ({ id: agent.id, name: agent.name, ...(agent.group ? { group: true as const } : {}) }),
-    [agent.id, agent.name, agent.group],
+    () => ({
+      id: agent.id,
+      name: agent.name,
+      ...(agent.group ? { group: true as const, members: agent.members } : {}),
+    }),
+    [agent.id, agent.name, agent.group, agent.members],
   );
   useEffect(() => onRefresh(refresh), [refresh]);
   const latest = (state as { readAnchorId?: string } | null)?.readAnchorId;
@@ -334,6 +347,7 @@ function AgentConversation({
             conversationId={conversationId || undefined}
             state={state}
             streams={streams}
+            streamTurns={streamTurns}
             connected={connected}
             refresh={refresh}
             toolbarActions={actions}

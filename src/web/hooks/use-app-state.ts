@@ -253,5 +253,17 @@ export function useAppState(accountId?: string, agentId?: string, groupId?: stri
   const streams = Object.fromEntries(
     Object.entries(streamState.active).map(([id, stream]) => [id, stream.text]),
   );
-  return { state, streams, error, connected, refresh, resetConversation, conversationId };
+  const streamTurns = Object.fromEntries(
+    Object.entries(streamState.active).map(([id, stream]) => [id, stream.turnId]),
+  );
+  return {
+    state,
+    streams,
+    streamTurns,
+    error,
+    connected,
+    refresh,
+    resetConversation,
+    conversationId,
+  };
 }
