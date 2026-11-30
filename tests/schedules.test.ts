@@ -4569,7 +4569,7 @@ async function crewScheduleCases(
     await request('DELETE', `/api/schedules/${interleaved.id}`);
   });
 
-  await t.test('a fire looks up its agent once and a failed lookup is a blocked run', async () => {
+  await t.test('a fire looks up its agent once', async () => {
     const looked = await schedule('Synthetic looked-up search');
     await assigned(looked.id, jobHunter);
     behaviours.set('Synthetic looked-up search', async () => 'Synthetic looked-up report.');
@@ -4578,11 +4578,18 @@ async function crewScheduleCases(
     assert.ok(first);
     assert.equal(assignmentLookup.count - lookups, 1);
     await settled(first);
+    await request('DELETE', `/api/schedules/${looked.id}`);
+  });
+
+  await t.test('a failed agent lookup shows as a blocked run until a run or a move', async () => {
+    const looked = await schedule('Synthetic failed lookup search');
+    await assigned(looked.id, jobHunter);
+    behaviours.set('Synthetic failed lookup search', async () => 'Synthetic recovered report.');
     const before = await jobOf(looked.id);
     assignmentLookup.replace = 'SELECT 1/0';
     const skipped = await fire(looked.id);
     assert.equal(skipped, undefined);
-    assert.equal((await runRows(looked.id)).length, 1);
+    assert.deepEqual(await runRows(looked.id), []);
     const after = await jobOf(looked.id);
     assert.ok(after.job_id && after.job_id !== before.job_id);
     const blocked = async () =>
@@ -4773,12 +4780,18 @@ async function crewScheduleCases(
         .enabled as boolean;
     for (const item of [moved, enabledAgain, removed]) assert.equal(await enabled(item.id), false);
     assert.equal(await enabled(main.id), true);
+    const mine = [moved, enabledAgain, removed, paused, main].map((item) => item.id);
     const recorded = (
       await pool.query('SELECT schedule_id FROM crew_quiesced WHERE owner_id=$1', [ownerId])
-    ).rows.map((row) => row.schedule_id);
+    ).rows
+      .map((row) => row.schedule_id as string)
+      .filter((id) => mine.includes(id));
     assert.deepEqual(recorded.sort(), [moved.id, enabledAgain.id, removed.id].sort());
     const listed = async () =>
-      ((await view()).quiesced as Array<{ id: string }>).map((item) => item.id).sort();
+      ((await view()).quiesced as Array<{ id: string }>)
+        .map((item) => item.id)
+        .filter((id) => mine.includes(id))
+        .sort();
     assert.deepEqual(await listed(), [moved.id, enabledAgain.id, removed.id].sort());
     await assigned(moved.id, fundingScout);
     assert.ok(!(await listed()).includes(moved.id));
