@@ -3,8 +3,10 @@ import { presentationSchema, presentationText } from '../shared/presentation.ts'
 import {
   cardInChat,
   createConversationLookup,
+  dismissedTurns,
   groupCardBinding,
   groupMessageBinding,
+  messageInChat,
   resolveChat,
 } from './crew/chats.ts';
 import { projectedSql, turnAgentViewSql, visibleInSql } from './crew/bindings.ts';
@@ -45,6 +47,7 @@ import {
   activeThread,
   cancelTurns,
   chatRecovery,
+  clearStoppedBrowser,
   lockThread,
   ownerStarted,
   pendingAnswerChoicesSql,
@@ -812,12 +815,14 @@ export async function createApp(dependencies: AppDependencies = {}) {
     threadId: string,
     sessionId: string,
     capture: CaptureAnalytics | undefined,
+    turnIds?: string[],
   ) {
     const expired = await client.query<{ action: string; source: string }>(
       `UPDATE approvals a SET status='expired' FROM turns u
        WHERE u.id=a.turn_id AND u.owner_id=a.owner_id AND a.owner_id=$1 AND u.session_id=$2 AND a.status='pending'
+         AND ($3::uuid[] IS NULL OR u.id=ANY($3::uuid[]))
        RETURNING a.action,u.source`,
-      [ownerId, sessionId],
+      [ownerId, sessionId, turnIds ?? null],
     );
     if (expired.rows.length) {
       afterCommit(client, () => {
@@ -830,16 +835,35 @@ export async function createApp(dependencies: AppDependencies = {}) {
     return cancelTurns(
       client,
       threadId,
-      { sessionId, withdrawRequest: true, withdrawWholeRequest: false },
+      { sessionId, turnIds, withdrawRequest: true, withdrawWholeRequest: false },
       capture,
       'owner',
     );
   }
+  const dismissChat = async (body: unknown) =>
+    resolveChat(
+      pool,
+      ownerId,
+      (await activeThread(pool)).id,
+      agentQuery.strict().parse(body ?? {}),
+      true,
+    );
+  const clearDismissedBrowsers = (browsers: string[]) =>
+    Promise.allSettled(
+      browsers.map((browserId) =>
+        clearStoppedBrowser(browserId, (session) =>
+          dependencies.computer ? dependencies.computer.clear(session) : Promise.resolve(),
+        ),
+      ),
+    );
   app.post('/api/messages/:id/dismiss', async (request, reply) => {
     const { id } = z.object({ id: z.uuid() }).parse(request.params);
+    const chat = await dismissChat(request.body);
     const capture = snapshotAnalytics(dependencies.analytics);
     const result = await cancellationTransaction(async (client) => {
       const thread = await lockThread(client);
+      if (!(await messageInChat(client, ownerId, chat, id)))
+        return { ok: false as const, code: 'not_found' as const };
       const found = await client.query<{
         id: string;
         session_id: string | null;
@@ -859,7 +883,13 @@ export async function createApp(dependencies: AppDependencies = {}) {
         "UPDATE card_interactions SET status='cancelled',updated_at=now() WHERE message_id=$1 AND owner_id=$2 AND status='open'",
         [id, ownerId],
       );
-      const cancelled = await cancelDismissedSession(client, thread.id, row.session_id, capture);
+      const cancelled = await cancelDismissedSession(
+        client,
+        thread.id,
+        row.session_id,
+        capture,
+        await dismissedTurns(client, ownerId, chat, id),
+      );
       return { ok: true as const, cancelled };
     }, pool);
     if (!result.ok) {
@@ -873,18 +903,19 @@ export async function createApp(dependencies: AppDependencies = {}) {
       });
     }
     abortTurns(result.cancelled.ids);
-    await Promise.allSettled(
-      result.cancelled.browsers.map((browserId) => dependencies.computer?.clear(browserId)),
-    );
+    await clearDismissedBrowsers(result.cancelled.browsers);
     refresh();
     return { messageId: id, status: 'cancelled' };
   });
   app.post('/api/interactions/:id/dismiss', async (request, reply) => {
     const { id } = z.object({ id: z.uuid() }).parse(request.params);
+    const chat = await dismissChat(request.body);
     const capture = snapshotAnalytics(dependencies.analytics);
     const result = await cancellationTransaction(async (client) => {
       const thread = await lockThread(client);
-      const cancelledInteraction = await cardInteractions.cancelInteraction(client, id);
+      const cancelledInteraction = (await cardInChat(client, ownerId, chat, id))
+        ? await cardInteractions.cancelInteraction(client, id)
+        : { ok: false as const, code: 'not_found' as const, status: undefined };
       if (!cancelledInteraction.ok || cancelledInteraction.alreadyCancelled) {
         return { cancelledInteraction, cancelled: null };
       }
@@ -902,6 +933,7 @@ export async function createApp(dependencies: AppDependencies = {}) {
         thread.id,
         cancelledInteraction.interaction.sessionId,
         capture,
+        await dismissedTurns(client, ownerId, chat, cancelledInteraction.interaction.messageId),
       );
       return { cancelledInteraction, cancelled };
     }, pool);
@@ -918,9 +950,7 @@ export async function createApp(dependencies: AppDependencies = {}) {
     }
     if (result.cancelled) {
       abortTurns(result.cancelled.ids);
-      await Promise.allSettled(
-        result.cancelled.browsers.map((browserId) => dependencies.computer?.clear(browserId)),
-      );
+      await clearDismissedBrowsers(result.cancelled.browsers);
     }
     refresh();
     return {

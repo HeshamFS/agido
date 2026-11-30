@@ -192,6 +192,7 @@ In a group chat you address a member with `@` and its name, such as "@Writer tig
 - **Words to one member**: what you write to one member never lets another member act, even in the same group. "@Writer yes, send it" does not let Job Hunter send anything. A "yes" or a security code typed in a group never answers a card or a payment waiting in an agent's own chat.
 - **Notes**: a member can pass work to another agent with a note. A note from a group starts its own exchange of at most 4 notes, carries no permission, and is answered in the receiving agent's own chat.
 - **Stop**: **Stop** in the group's header or next to the message box stops every reply of the group that is queued, running or waiting and expires their approvals; the members' work in their own chats keeps running. **Stop** on an agent also stops its replies in groups, and the other members keep working.
+- **Dismiss**: **Dismiss** on a member's question or choice card stops only that member's replies in the group and expires only their approvals; the other members keep working. In an agent chat it stops only that chat's work, never the main chat's. An archived agent's or group's chat cannot dismiss.
 - **Reactions**: a reaction on a message in a group is saved and starts no reply.
 - **Attention**: a group shows the count of replies you have not read, cleared by opening it. A member answering in a group shows **Working**, and the cost counts for that member.
 - `/clear` works only in the main chat. In a group it is refused and clears nothing.
