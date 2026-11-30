@@ -5318,14 +5318,14 @@ test(
       try {
         await holder.query('BEGIN');
         await holder.query(
-          "UPDATE turns SET lease_expires_at=clock_timestamp()+interval '300 milliseconds' WHERE id=$1",
+          "UPDATE turns SET lease_expires_at=clock_timestamp()+interval '1500 milliseconds' WHERE id=$1",
           [reactionTurn],
         );
         await holder.query('COMMIT');
         await holder.query('BEGIN');
         await holder.query('SELECT id FROM turns WHERE id=$1 FOR NO KEY UPDATE', [reactionTurn]);
         const waiting = react('👍');
-        await new Promise((resolve) => setTimeout(resolve, 600));
+        await new Promise((resolve) => setTimeout(resolve, 2000));
         await holder.query('COMMIT');
         await assert.rejects(waiting, /This turn is no longer active/);
       } finally {
