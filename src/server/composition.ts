@@ -980,7 +980,9 @@ async function initializeApplication(
     agent: ledger.agent(adapters.agent),
     withExecution: ledger.withExecution,
     prepareMemory: (context, execution, canContinue) =>
-      ledger.withExecution(execution, () => memoryRecall.prepare(context, canContinue)),
+      crewGuard.brief(context, () =>
+        ledger.withExecution(execution, () => memoryRecall.prepare(context, canContinue)),
+      ),
     analyzeImages:
       analyzeImages &&
       ((images, request, signal, execution) =>
@@ -2620,6 +2622,7 @@ async function initializeApplication(
         const agent = await crewRuntime.agent(context.turnId);
         const crewActive = Boolean(agent) || (await crewRuntime.active());
         const agentTasks = await crewRuntime.visibleTasks(context.turnId, context.tasks);
+        const scoped = await crewGuard.context(agent, context);
         const run = () =>
           ledger.withTurn(
             context.turnId,
@@ -2642,7 +2645,7 @@ async function initializeApplication(
                           ),
                       }
                     : {}),
-                  ...crewGuard.context(agent, context),
+                  ...scoped,
                   ...(agentTasks ? { tasks: agentTasks } : {}),
                   ...(modelChosen ? { modelChosen } : {}),
                   ...(delegateModel ? { delegateModel } : {}),

@@ -1,3 +1,4 @@
+// Modified by Hesham Salama: see MODIFICATIONS.md
 import {
   SessionManager,
   buildSessionProjection,
@@ -10,6 +11,7 @@ import { readFile, readdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { threadIdentity } from '../../ports/thread-identity.ts';
 import { audioEntries } from './audio.ts';
+import { memoryBearing } from './context-output.ts';
 
 const maximum = 64 * 1024 * 1024;
 const rebaseAt = 8 * 1024 * 1024;
@@ -128,22 +130,40 @@ export async function readPiSessionEntries(options: { threadId: string; sessionR
 }
 
 const restartType = 'nod-context-restart';
+export const memoryType = 'nod-memory';
 
-export function openLocalSession(directory: string, contextRestart?: string) {
+export const carriedMemory = (manager: SessionManager) =>
+  manager
+    .getEntries()
+    .some((entry) =>
+      entry.type === 'custom'
+        ? entry.customType === memoryType
+        : entry.type === 'message'
+          ? memoryBearing(entry.message)
+          : entry.type === 'custom_message' &&
+            memoryBearing({ role: 'custom', content: entry.content }),
+    );
+
+export function openLocalSession(
+  directory: string,
+  contextRestart?: string,
+  withoutMemory = false,
+) {
   let manager = SessionManager.continueRecent(directory, directory);
   if (
-    contextRestart &&
-    !manager
-      .getEntries()
-      .some(
-        (entry) =>
-          entry.type === 'custom' &&
-          entry.customType === restartType &&
-          entry.data === contextRestart,
-      )
+    (contextRestart &&
+      !manager
+        .getEntries()
+        .some(
+          (entry) =>
+            entry.type === 'custom' &&
+            entry.customType === restartType &&
+            entry.data === contextRestart,
+        )) ||
+    (withoutMemory && carriedMemory(manager))
   ) {
     manager = SessionManager.create(directory, directory);
-    manager.appendCustomEntry(restartType, contextRestart);
+    if (contextRestart) manager.appendCustomEntry(restartType, contextRestart);
   }
   const file = manager.getSessionFile();
   const session =
@@ -209,6 +229,7 @@ function rebaseSession(source: SessionManager, next: SessionManager) {
     .getEntries()
     .findLast((entry) => entry.type === 'custom' && entry.customType === restartType);
   if (restart?.type === 'custom') next.appendCustomEntry(restartType, restart.data);
+  if (carriedMemory(source)) next.appendCustomEntry(memoryType, true);
   return next;
 }
 

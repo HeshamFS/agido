@@ -109,6 +109,12 @@ export interface RuntimeContext {
   agent?: import('../shared/crew/runtime.ts').RuntimeAgent;
   currentAgent?(): Promise<import('../shared/crew/runtime.ts').RuntimeAgent | undefined>;
   withScope?<T>(name: string, params: unknown, run: () => Promise<T>): Promise<T>;
+  admitMemory?(): Promise<{
+    allowed: boolean;
+    held?: boolean;
+    contextRestart?: string;
+    release(): void;
+  }>;
   threadId: string;
   turnId: string;
   fenceToken?: number;
@@ -384,6 +390,9 @@ export interface AgentSessionOptions extends ExecutionScope {
   scheduleCache?: 'short' | 'long';
   contextRestart?: string;
   keepWarm?(): Promise<boolean>;
+  requestStarted?(): boolean;
+  memory?: boolean;
+  withoutMemory?: boolean;
   systemPrompt: string;
   ownerContext?: string;
   compactInstructions?: { systemPrompt: string; ownerContext?: string };
@@ -407,6 +416,8 @@ export interface AgentSession {
   readsImages?: boolean;
   readsAudio?: boolean;
   compactContext?: boolean;
+  carriesMemory?(): boolean;
+  markMemoryCarried?(): void;
   prompt(
     text: string,
     images: AgentImage[],

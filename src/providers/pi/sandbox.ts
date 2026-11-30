@@ -1,3 +1,4 @@
+// Modified by Hesham Salama: see MODIFICATIONS.md
 import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, open, unlink } from 'node:fs/promises';
@@ -123,7 +124,14 @@ async function readHostOutput(path: string, owned: string[]) {
   }
 }
 
-async function moveHostOutputs(texts: string[], workspace: WorkspaceSession, signal?: AbortSignal) {
+const memoryOutput = '(not kept in the workspace: it came from memory)';
+
+async function moveHostOutputs(
+  texts: string[],
+  workspace: WorkspaceSession,
+  signal?: AbortSignal,
+  keep = true,
+) {
   const paths = [...new Set(texts.flatMap(hostOutputs))];
   const moved = new Map<string, string>();
   const owned: string[] = [];
@@ -137,6 +145,10 @@ async function moveHostOutputs(texts: string[], workspace: WorkspaceSession, sig
       });
       if (!bytes) continue;
       signal?.throwIfAborted();
+      if (!keep) {
+        moved.set(path, memoryOutput);
+        continue;
+      }
       if (!moved.size && (await run(workspace, `mkdir -p -- '${directory}'`, { signal })).exitCode)
         throw new Error();
       const name = basename(path);
@@ -159,13 +171,14 @@ export async function workspaceOutputs(
   run: () => Promise<Awaited<ReturnType<ToolDefinition['execute']>>>,
   workspace: WorkspaceSession,
   signal?: AbortSignal,
+  keep: () => boolean = () => true,
 ) {
   let result;
   try {
     result = await run();
   } catch (error) {
     if (error instanceof Error && hostOutputs(error.message).length)
-      for (const [from, to] of await moveHostOutputs([error.message], workspace, signal))
+      for (const [from, to] of await moveHostOutputs([error.message], workspace, signal, keep()))
         error.message = error.message.replaceAll(from, to);
     throw error;
   }
@@ -180,6 +193,7 @@ export async function workspaceOutputs(
     ],
     workspace,
     signal,
+    keep(),
   );
   if (!moved.size) return result;
   const swap = (text: string) =>
@@ -203,7 +217,11 @@ export async function workspaceOutputs(
   };
 }
 
-export function createSandbox(workspace: WorkspaceSession, timeZone?: string) {
+export function createSandbox(
+  workspace: WorkspaceSession,
+  timeZone?: string,
+  keep: () => boolean = () => true,
+) {
   async function check(script: string) {
     return (await run(workspace, script)).exitCode === 0;
   }
@@ -312,6 +330,7 @@ export function createSandbox(workspace: WorkspaceSession, timeZone?: string) {
         () => definition.execute(id, params, signal, onUpdate, { ...context, cwd }),
         workspace,
         signal,
+        keep,
       );
       if (definition.name === 'write' && !result.isError)
         result.content.push({

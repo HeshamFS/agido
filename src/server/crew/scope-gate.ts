@@ -8,8 +8,20 @@ interface Gate {
   changed: Array<() => void>;
 }
 
+interface Hold {
+  key: string;
+  parent: Hold | undefined;
+  active: boolean;
+}
+
 const gates = new Map<string, Gate>();
-const holding = new AsyncLocalStorage<ReadonlySet<string>>();
+const holding = new AsyncLocalStorage<Hold>();
+
+const holds = (key: string) => {
+  for (let hold = holding.getStore(); hold; hold = hold.parent)
+    if (hold.active && hold.key === key) return true;
+  return false;
+};
 
 export const mcpAllowance = new AsyncLocalStorage<(connectionId: string) => boolean>();
 
@@ -52,17 +64,19 @@ const notify = (gate: Gate) => {
   for (const wake of gate.changed.splice(0)) wake();
 };
 
-export async function sharedScope<T>(name: string, run: () => Promise<T>): Promise<T> {
+export async function sharedScope<T>(name: string, run: () => Promise<T>, own = false): Promise<T> {
   const key = gateKey(name);
-  const held = holding.getStore();
-  if (held?.has(key)) return run();
+  const held = holds(key);
+  if (held && !own) return run();
   const gate = enter(key);
   try {
-    while (gate.writing || gate.writers) await changed(gate);
+    if (!held) while (gate.writing || gate.writers) await changed(gate);
     gate.readers++;
+    const hold: Hold = { key, parent: holding.getStore(), active: true };
     try {
-      return await holding.run(new Set([...(held ?? []), key]), run);
+      return await holding.run(hold, run);
     } finally {
+      hold.active = false;
       gate.readers--;
       notify(gate);
     }

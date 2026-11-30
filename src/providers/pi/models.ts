@@ -1,3 +1,4 @@
+// Modified by Hesham Salama: see MODIFICATIONS.md
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -1112,6 +1113,9 @@ function textContentParts(event: unknown) {
   }
 }
 
+export const requestNotStarted =
+  'The model request waited too long to start while this agent’s scope could change, so it was not sent.';
+
 export async function createPiModelRuntime(
   access: ModelAccess,
   {
@@ -1119,11 +1123,13 @@ export async function createPiModelRuntime(
     readAudio,
     reportCacheUsage,
     automatic = false,
+    dispatch,
   }: {
     trace?: (call: PiModelCall) => void;
     readAudio?: AgentSessionOptions['readAudio'];
     reportCacheUsage?: (usage: ProviderUsageEvent) => void;
     automatic?: boolean;
+    dispatch?: () => boolean;
   } = {},
 ) {
   const subscription = access.method === 'subscription';
@@ -1432,6 +1438,7 @@ export async function createPiModelRuntime(
                 1_000_000
             : null;
         });
+        if (dispatch && !dispatch()) throw new Error(requestNotStarted);
         phase = 'payload';
         if (access.provider !== 'compatible') {
           heard();
