@@ -120,3 +120,25 @@ Each card shows **This month** with what the agent's work cost since the start o
 ## Archive and restore
 
 **Archive** in an agent's editor first stops all of its work, as Stop does, then removes it from the active list and shows it under **Archived**. An archived agent's chat stays readable but takes no new messages, and nothing can start work for it. An archived agent's name can be used again. **Restore** brings it back, unless another active agent now has its name.
+
+## Roll back to a version without crew
+
+Don't point an older version at an upgraded database without these steps. An older version doesn't know about agent work, so it could run an agent's task or approval as if it were yours. The steps below make the upgraded data safe for it, and you keep your history. They apply to a self-hosted installation, and the commands run from the folder that holds your `compose.yaml`, `.env` and `crew-quiesce.sql`. Every bundle includes `crew-quiesce.sql`.
+
+1. Back up first. Run `sh backup.sh` ([Back up](/deploy/server-operations/#back-up)) and keep the backup folder. If anything goes wrong, restore it into a fresh installation as described in [Back up and update a server](/deploy/server-operations/).
+
+2. With the new version still installed, stop the server so no new work starts, then run the quiesce script against the database. The script runs in one transaction: it either completes or changes nothing.
+
+   ```sh title="Terminal"
+   docker compose --file compose.yaml --env-file .env stop server
+   docker compose --file compose.yaml --env-file .env exec -T postgres psql -U nod -d nod -v ON_ERROR_STOP=1 -f - < crew-quiesce.sql
+   ```
+
+   The script touches only work that belongs to an agent chat, a group chat or a note. It cancels each such task that is still open, expires each approval that is still waiting for your answer, and cancels each such reply that is queued, running or waiting. It does not delete anything, and it leaves your main-chat work alone. It applies to the whole installation, so it affects every owner's agent work.
+
+3. Install the previous version's bundle, as in [Update a bundle](/deploy/server-operations/#update-a-bundle).
+
+4. Open Nod and check what you see:
+   - The messages from agent chats appear in the main chat.
+   - No agent task or approval can run. The cancelled and expired ones stay in the history.
+   - The crew tables stay in the database. If you upgrade to a version with crew again, your agents and their chats are used again.
