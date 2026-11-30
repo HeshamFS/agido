@@ -552,3 +552,11 @@
   color: var(--text-secondary);
   font-size: var(--text-control);
 }
+.message-work:has(.message-work-open) {
+  flex-wrap: wrap;
+  row-gap: 2px;
+}
+.message-work:has(.message-work-open) .message-work-title {
+  overflow: visible;
+  white-space: normal;
+}
