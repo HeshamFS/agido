@@ -34,6 +34,52 @@ import { analyticsRoute } from '../src/web/lib/analytics-privacy.ts';
 
 type Reply = { statusCode: number; json(): any; body: string };
 
+test('a scope edit waits for a reader the last writer woke, whatever the id spelling', async () => {
+  const { exclusiveScope, sharedScope, busyScopeError } =
+    await import('../src/server/crew/scope-gate.ts');
+  const key = randomUUID();
+  let releaseWriter!: () => void;
+  const writer = exclusiveScope(
+    key,
+    () =>
+      new Promise<void>((resolve) => {
+        releaseWriter = resolve;
+      }),
+  );
+  let entered!: () => void;
+  const reading = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  let releaseReader!: () => void;
+  const reader = sharedScope(key, () => {
+    entered();
+    return new Promise<void>((resolve) => {
+      releaseReader = resolve;
+    });
+  });
+  releaseWriter();
+  await writer;
+  await reading;
+  let edited = false;
+  const edit = exclusiveScope(
+    key,
+    async () => {
+      edited = true;
+    },
+    1000,
+  );
+  await delay(50);
+  assert.equal(edited, false);
+  await assert.rejects(
+    exclusiveScope(key.toUpperCase(), async () => 'edited', 50),
+    { message: busyScopeError },
+  );
+  releaseReader();
+  await reader;
+  await edit;
+  assert.equal(edited, true);
+});
+
 test('only the primary agent is offered the desktop, settings and memory-control tools', async () => {
   const offered = async (agent?: RuntimeAgent) => {
     const directory = await mkdtemp(join(tmpdir(), 'crew-tools-'));

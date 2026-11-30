@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 
 interface Gate {
+  users: number;
   readers: number;
   writers: number;
   writing: boolean;
@@ -15,46 +16,68 @@ export const mcpAllowance = new AsyncLocalStorage<(connectionId: string) => bool
 export const busyScopeError =
   'This agent is in the middle of an action, so its scope was not changed. Try again in a moment.';
 
-function gateFor(key: string) {
+const gateKey = (key: string) => key.toLowerCase();
+
+function enter(key: string) {
   let gate = gates.get(key);
-  if (!gate) gates.set(key, (gate = { readers: 0, writers: 0, writing: false, changed: [] }));
+  if (!gate)
+    gates.set(key, (gate = { users: 0, readers: 0, writers: 0, writing: false, changed: [] }));
+  gate.users++;
   return gate;
+}
+
+function leave(key: string, gate: Gate) {
+  gate.users--;
+  if (!gate.users && gates.get(key) === gate) gates.delete(key);
 }
 
 const changed = (gate: Gate, waitMs?: number) =>
   new Promise<boolean>((resolve) => {
-    const timer = waitMs === undefined ? undefined : setTimeout(() => resolve(false), waitMs);
-    gate.changed.push(() => {
+    const wake = () => {
       if (timer) clearTimeout(timer);
       resolve(true);
-    });
+    };
+    const timer =
+      waitMs === undefined
+        ? undefined
+        : setTimeout(() => {
+            const index = gate.changed.indexOf(wake);
+            if (index >= 0) gate.changed.splice(index, 1);
+            resolve(false);
+          }, waitMs);
+    gate.changed.push(wake);
   });
 
-const notify = (key: string, gate: Gate) => {
+const notify = (gate: Gate) => {
   for (const wake of gate.changed.splice(0)) wake();
-  if (!gate.readers && !gate.writers && !gate.writing && !gate.changed.length) gates.delete(key);
 };
 
-export async function sharedScope<T>(key: string, run: () => Promise<T>): Promise<T> {
+export async function sharedScope<T>(name: string, run: () => Promise<T>): Promise<T> {
+  const key = gateKey(name);
   const held = holding.getStore();
   if (held?.has(key)) return run();
-  const gate = gateFor(key);
-  while (gate.writing || gate.writers) await changed(gate);
-  gate.readers++;
+  const gate = enter(key);
   try {
-    return await holding.run(new Set([...(held ?? []), key]), run);
+    while (gate.writing || gate.writers) await changed(gate);
+    gate.readers++;
+    try {
+      return await holding.run(new Set([...(held ?? []), key]), run);
+    } finally {
+      gate.readers--;
+      notify(gate);
+    }
   } finally {
-    gate.readers--;
-    notify(key, gate);
+    leave(key, gate);
   }
 }
 
 export async function exclusiveScope<T>(
-  key: string,
+  name: string,
   run: (remainingMs: number) => Promise<T>,
   waitMs = 15_000,
 ): Promise<T> {
-  const gate = gateFor(key);
+  const key = gateKey(name);
+  const gate = enter(key);
   const deadline = Date.now() + waitMs;
   gate.writers++;
   try {
@@ -71,6 +94,7 @@ export async function exclusiveScope<T>(
     }
   } finally {
     gate.writers--;
-    notify(key, gate);
+    notify(gate);
+    leave(key, gate);
   }
 }
