@@ -10,7 +10,7 @@ import {
   type ReactNode,
 } from 'react';
 import { TaskMark } from './task-mark';
-import { useChatAgentSource } from '../lib/crew-chat';
+import { useChatAgentSource, useInGroup } from '../lib/crew-chat';
 import { createPortal } from 'react-dom';
 import { Copy, Check, CornerUpLeft, Ellipsis, SmilePlus } from './icons';
 import Markdown from 'react-markdown';
@@ -419,6 +419,7 @@ export function MessageBubble({
   handoffPaused?: boolean;
 }) {
   const chatSource = useChatAgentSource();
+  const inGroup = useInGroup();
   const dateFormat = useDateFormat();
   const run =
     message.role === 'assistant' && message.presentation?.type === 'schedule-run'
@@ -463,9 +464,11 @@ export function MessageBubble({
   const canCopy = Boolean(
     visibleText.trim() || presentationSchema.safeParse(message.presentation).success,
   );
-  const speaker = message.role === 'assistant' && message.projected ? message.agent : undefined;
+  const speaker =
+    message.role === 'assistant' && (message.projected || inGroup) ? message.agent : undefined;
   const note = message.role === 'assistant' ? noteOf(message.presentation) : undefined;
-  const projectedApproval = speaker && message.approval?.state === 'pending' ? speaker : undefined;
+  const projectedApproval =
+    speaker && message.projected && message.approval?.state === 'pending' ? speaker : undefined;
   const visibleReply =
     message.replyTo && !(message.role === 'assistant' && message.replyTo.role === 'assistant')
       ? message.replyTo

@@ -1,7 +1,7 @@
 // Modified by Hesham Salama: see MODIFICATIONS.md
 import { Tooltip } from '../components/tooltip';
 import { ResetChat } from '../components/reset-chat';
-import { activityIn, agentPath, type ChatAgent } from '../lib/crew-chat';
+import { activityIn, chatPath, chatSource, type ChatAgent } from '../lib/crew-chat';
 import {
   Fragment,
   useEffect,
@@ -1268,7 +1268,7 @@ export function Chat({
         const version = ++focusRequest.current;
         const id = detail.messageId;
         const taskId = typeof detail.taskId === 'string' ? detail.taskId : undefined;
-        void api<Message[]>(agentPath(`/api/messages/around/${id}`, agent?.id))
+        void api<Message[]>(chatPath(`/api/messages/around/${id}`, agent))
           .then((messages) => {
             if (
               expectedThread !== threadRef.current ||
@@ -1578,7 +1578,7 @@ export function Chat({
         const expectedEpoch = hiddenHistory.current.epoch;
         try {
           const nearby = await api<Message[]>(
-            agentPath(`/api/messages/around/${encodeURIComponent(replyId)}`, agent?.id),
+            chatPath(`/api/messages/around/${encodeURIComponent(replyId)}`, agent),
             { signal: AbortSignal.timeout(15_000) },
           );
           if (threadRef.current !== sentThread) return { sent: true };
@@ -1630,7 +1630,7 @@ export function Chat({
           ...(questionAnswer ? { questionAnswer } : {}),
           ...(cardChoice ? { cardChoice: true } : {}),
           ...(approvalAnswer ? { approvalAnswer } : {}),
-          ...(agent ? { agentId: agent.id } : {}),
+          ...chatSource(agent),
         });
       submittedBody = messageBody;
       let body: string | FormData = messageBody;
@@ -1885,10 +1885,9 @@ export function Chat({
           before: before.createdAt,
           beforeId: before.id,
         });
-        const result = await api<MessageHistoryPage>(
-          agentPath(`/api/messages?${query}`, agent?.id),
-          { signal: controller.signal },
-        );
+        const result = await api<MessageHistoryPage>(chatPath(`/api/messages?${query}`, agent), {
+          signal: controller.signal,
+        });
         if (controller.signal.aborted || hiddenHistory.current.epoch !== historyEpoch) return;
         messages = mergeMessages(messages, result.messages, hiddenMessageIds.current);
         hasMore = result.hasMore;
@@ -1937,7 +1936,7 @@ export function Chat({
     const controller = new AbortController();
     const focusVersion = focusRequest.current;
     for (const id of unchecked)
-      void api<Message[]>(agentPath(`/api/messages/around/${encodeURIComponent(id)}`, agent?.id), {
+      void api<Message[]>(chatPath(`/api/messages/around/${encodeURIComponent(id)}`, agent), {
         signal: controller.signal,
       })
         .then((messages) => {
@@ -2021,7 +2020,7 @@ export function Chat({
           before: before.createdAt,
           beforeId: before.id,
         });
-        return api<MessageHistoryPage>(agentPath(`/api/messages?${query}`, agent?.id), { signal });
+        return api<MessageHistoryPage>(chatPath(`/api/messages?${query}`, agent), { signal });
       },
       signal,
     )
@@ -2122,7 +2121,7 @@ export function Chat({
     setHistoryError('');
     try {
       const query = new URLSearchParams({ threadId, before: first.createdAt, beforeId: first.id });
-      const result = await api<MessageHistoryPage>(agentPath(`/api/messages?${query}`, agent?.id), {
+      const result = await api<MessageHistoryPage>(chatPath(`/api/messages?${query}`, agent), {
         signal: request.controller.signal,
       });
       if (
@@ -2277,7 +2276,11 @@ export function Chat({
     setStopping(true);
     setError('');
     try {
-      await post(agent ? `/api/crew/agents/${agent.id}/stop` : '/api/thread/stop');
+      await post(
+        agent
+          ? `/api/crew/${agent.group ? 'groups' : 'agents'}/${agent.id}/stop`
+          : '/api/thread/stop',
+      );
       captureAnalytics('chat_stop_requested');
       await refresh();
     } catch (cause) {
@@ -2313,7 +2316,11 @@ export function Chat({
     </>
   );
   return (
-    <PrivateEntryWorkspace key={`${ownerId}.${threadId}`} active={visible} agentId={agent?.id}>
+    <PrivateEntryWorkspace
+      key={`${ownerId}.${threadId}`}
+      active={visible}
+      agentId={agent?.group ? undefined : agent?.id}
+    >
       <ArtifactWorkspace
         className="chat-page"
         files={files}
@@ -2574,7 +2581,7 @@ export function Chat({
                           try {
                             await post(`/api/interactions/${target.interaction.id}/select`, {
                               optionIds: answer.choiceIds,
-                              ...(agent ? { agentId: agent.id } : {}),
+                              ...chatSource(agent),
                             });
                             if (replying(replyTo?.id) && !composer.current?.hasDraft())
                               setReplyTo((current) => (replying(current?.id) ? null : current));
@@ -2896,7 +2903,8 @@ export function Chat({
                 if (!saved || !hiddenMessageIds.current.has(saved.id)) setReplyTo(saved);
               }}
               ready={
-                (state.configuration.llmReady || text.trim().toLowerCase() === '/clear') &&
+                (state.configuration.llmReady ||
+                  (!agent?.group && text.trim().toLowerCase() === '/clear')) &&
                 !welcoming &&
                 !recovering
               }

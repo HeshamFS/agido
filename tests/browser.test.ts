@@ -9079,6 +9079,149 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
     assert.equal(result.exitCode, 0, result.stdout + result.stderr);
   });
 
+  test('a group chat streams only in the group and sends its controls to the group', async () => {
+    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+      timeoutMs: 90_000,
+      input: String.raw`
+      import assert from 'node:assert/strict';
+      import { JSDOM } from 'jsdom';
+      const dom = new JSDOM('<!doctype html><div id="root"></div>', {
+        url: 'https://nod.fixture.invalid/crew/groups/00000000-0000-4000-8000-000000000a01', pretendToBeVisual: true,
+      });
+      Object.assign(globalThis, {
+        window: dom.window, document: dom.window.document,
+        IS_REACT_ACT_ENVIRONMENT: true, localStorage: dom.window.localStorage,
+        getComputedStyle: dom.window.getComputedStyle.bind(dom.window),
+        requestAnimationFrame: dom.window.requestAnimationFrame.bind(dom.window),
+        cancelAnimationFrame: dom.window.cancelAnimationFrame.bind(dom.window),
+      });
+      for (const name of ['Node', 'NodeFilter', 'Element', 'HTMLElement', 'HTMLInputElement',
+        'HTMLButtonElement', 'MutationObserver', 'Event', 'KeyboardEvent', 'CustomEvent', 'DOMParser'])
+        globalThis[name] = dom.window[name];
+      Object.defineProperty(globalThis, 'navigator', { configurable: true, value: dom.window.navigator });
+      window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+      HTMLElement.prototype.scrollTo = () => {};
+      HTMLElement.prototype.scrollIntoView = () => {};
+      const sources = [];
+      globalThis.EventSource = class {
+        static CLOSED = 2;
+        readyState = 1;
+        constructor() { sources.push(this); }
+        close() { this.readyState = 2; }
+      };
+      const ownerId = 'synthetic-owner';
+      const threadId = '00000000-0000-4000-8000-000000000a00';
+      const groupId = '00000000-0000-4000-8000-000000000a01';
+      const groupChat = '00000000-0000-4000-8000-000000000a02';
+      const writerChat = '00000000-0000-4000-8000-000000000a03';
+      const writer = { id: '00000000-0000-4000-8000-000000000a04', name: 'Writer', accent: 'teal' };
+      const hunter = { id: '00000000-0000-4000-8000-000000000a05', name: 'Job Hunter', accent: 'indigo' };
+      const group = { id: groupId, name: 'Applications', members: [writer.id, hunter.id],
+        leadAgentId: writer.id, sessionId: groupChat, revision: 1, createdAt: new Date().toISOString() };
+      const status = { attention: 'idle', unread: 0, spentUsd: 0, planUsd: 0 };
+      const crew = { primary: null, agents: [writer, hunter], archived: [], groups: [group],
+        groupStatus: { [groupId]: { unread: 2 } }, primaryStatus: status,
+        status: { [writer.id]: status, [hunter.id]: status }, untied: { spentUsd: 0, planUsd: 0 },
+        schedules: {}, orphanedSchedules: [], quiesced: [] };
+      const message = (id, text, agent, n) => ({ id, role: 'assistant', text, turnId: 'turn-' + id,
+        attachments: [], createdAt: new Date(Date.UTC(2026, 0, 1, 0, n)).toISOString(), agent });
+      const state = (conversationId, messages) => ({
+        threadId, conversationId, turns: [], activity: [], tasks: [], readAnchorId: messages.at(-1)?.id,
+        verificationRequests: [], configuration: { llmReady: true }, messages,
+      });
+      const requests = [];
+      globalThis.fetch = async (path, options = {}) => {
+        requests.push({ path, method: options.method ?? 'GET', body: options.body });
+        if (path === '/api/session') return Response.json({
+          user: { id: ownerId, name: 'Synthetic', email: null, avatarUrl: null },
+          settings: { theme: 'system', onboardingCompleted: true, usageData: false, traces: false },
+          capabilities: { developer: false, turnTraces: false, traces: false },
+        });
+        if (path === '/api/crew') return Response.json(crew);
+        if (path === '/api/crew/options') return Response.json({ apps: [], mcp: [], skills: [] });
+        if (path === '/api/state?groupId=' + groupId) return Response.json(state(groupChat, [
+          message('first', 'Synthetic Writer answer', writer, 1),
+          message('second', 'Synthetic Job Hunter answer', hunter, 2)]));
+        if (path === '/api/state?agentId=' + writer.id) return Response.json(state(writerChat, []));
+        if (path === '/api/crew/seen' || path === '/api/crew/groups/' + groupId + '/stop')
+          return Response.json({ ok: true });
+        if (path === '/api/apps') return Response.json([]);
+        if (path === '/api/trust') return Response.json({});
+        if (path === '/api/speech') return Response.json({ transcription: true });
+        if (path === '/api/onboarding/introduction') return Response.json({ messageId: null });
+        throw new Error('Unexpected request: ' + path);
+      };
+      const { createElement, act } = await import('react');
+      const { createRoot } = await import('react-dom/client');
+      const { sessionStore } = await import('./src/web/lib/session.ts');
+      const { useAppState } = await import('./src/web/hooks/use-app-state.ts');
+      const { Chat } = await import('./src/web/pages/chat.tsx');
+      const { AgentChat } = await import('./src/web/pages/crew/agent-chat.tsx');
+      await sessionStore.refresh();
+      function WriterScreen() {
+        const app = useAppState(ownerId, writer.id);
+        return createElement('section', { 'data-chat': 'writer' },
+          app.state ? createElement(Chat, {
+            ownerId, agent: { id: writer.id, name: writer.name }, conversationId: app.conversationId,
+            state: app.state, streams: app.streams, connected: app.connected, refresh: app.refresh,
+          }) : createElement('p', null, 'Loading'));
+      }
+      const root = createRoot(document.getElementById('root'));
+      const broadcast = (data) => act(async () => {
+        for (const source of sources)
+          if (source.readyState !== 2) source.onmessage({ data: JSON.stringify(data) });
+      });
+      const page = () => document.querySelector('.group-chat');
+      const writerChatElement = () => document.querySelector('[data-chat="writer"]');
+      const flush = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+      try {
+        await act(async () => root.render(createElement('div', null,
+          createElement('section', { 'data-chat': 'group' },
+            createElement(AgentChat, { id: 'groups/' + groupId, ownerId })),
+          createElement(WriterScreen))));
+        await act(async () => { for (const source of sources) source.onopen(); });
+        await flush();
+        assert.ok(requests.some((item) => item.path === '/api/state?groupId=' + groupId));
+        assert.ok(page(), 'the group page renders');
+        assert.deepEqual([...page().querySelectorAll('.group-member span:last-child')].map((item) => item.textContent),
+          ['Writer', 'Job Hunter']);
+        const named = (id) => page().querySelector('[data-message-id="' + id + '"] .message-agent-name')?.textContent;
+        assert.equal(named('first'), 'Writer');
+        assert.equal(named('second'), 'Job Hunter');
+        const seen = requests.find((item) => item.path === '/api/crew/seen');
+        assert.ok(seen, 'opening the group marks it seen');
+        assert.equal(JSON.parse(seen.body).targetId, groupId);
+        await broadcast({ type: 'delta', threadId, turnId: 'group-turn', streamId: 'stream-group',
+          text: 'Synthetic group words', conversations: [groupChat] });
+        assert.ok(page().textContent.includes('Synthetic group words'));
+        assert.equal(writerChatElement().textContent.includes('Synthetic group words'), false,
+          'a group answer never streams in the agent’s own chat');
+        await broadcast({ type: 'delta', threadId, turnId: 'writer-turn', streamId: 'stream-writer',
+          text: 'Synthetic Writer chat words', conversations: [writerChat] });
+        assert.equal(page().textContent.includes('Synthetic Writer chat words'), false);
+        assert.equal(page().querySelector('.composer-wrap').getAttribute('data-voice'), 'off', 'no voice note in a group');
+        assert.equal([...page().querySelectorAll('button')].some((item) => /restart|start fresh/i.test(item.textContent)), false);
+        await broadcast({ type: 'activity', items: [{ turnId: 'group-turn', taskId: null, title: null,
+          step: null, site: null, since: new Date().toISOString(), conversations: [groupChat] }] });
+        const stopButton = (label) => [...page().querySelectorAll('button')].find((item) => (item.getAttribute('aria-label') ?? item.textContent) === label);
+        const stopRequests = () => requests.filter((item) => item.method === 'POST' && item.path === '/api/crew/groups/' + groupId + '/stop').length;
+        for (const [label, count] of [['Stop Applications', 1], ['Stop', 2]]) {
+          const button = stopButton(label);
+          assert.ok(button, label + ' is offered');
+          await act(async () => { button.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })); });
+          await flush();
+          assert.equal(stopRequests(), count);
+        }
+        assert.equal(requests.some((item) => item.path === '/api/thread/stop'), false);
+      } finally {
+        await act(async () => root.unmount());
+        dom.window.close();
+      }
+    `,
+    });
+    assert.equal(result.exitCode, 0, result.stdout + result.stderr);
+  });
+
   test('chat shows pending sends and active work before a model step', async () => {
     const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
       timeoutMs: 60_000,

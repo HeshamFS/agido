@@ -10,7 +10,8 @@ import { subscribeAppEvents } from '../lib/app-events';
 import { feedbackClient } from '../lib/feedback-client';
 import { recordFeedbackError } from '../lib/feedback-errors';
 
-export function useAppState(accountId?: string, agentId?: string) {
+export function useAppState(accountId?: string, agentId?: string, groupId?: string) {
+  const chatId = agentId ?? groupId;
   const [state, setState] = useState<AppState | null>(null);
   const [conversationId, setConversationId] = useState('');
   const conversation = useRef('');
@@ -33,8 +34,8 @@ export function useAppState(accountId?: string, agentId?: string) {
     nextRefresh.current = null;
   }, []);
   const streamKey = useCallback(
-    (thread: string) => conversationStream(thread, agentId, conversation.current),
-    [agentId],
+    (thread: string) => conversationStream(thread, chatId, conversation.current),
+    [chatId],
   );
   const advanceThread = useCallback(
     (next: string) => {
@@ -85,7 +86,7 @@ export function useAppState(accountId?: string, agentId?: string) {
     const request = (async () => {
       try {
         const next = await api<AppState & { conversationId?: string }>(
-          agentPath('/api/state', agentId),
+          agentPath('/api/state', agentId, groupId),
           { signal },
         );
         if (!active.current || controller.signal.aborted || version !== requestVersion.current)
@@ -121,7 +122,7 @@ export function useAppState(accountId?: string, agentId?: string) {
     })();
     stateRequestDone.current = request;
     return request;
-  }, [advanceThread, agentId, streamKey]);
+  }, [advanceThread, agentId, groupId, streamKey]);
 
   const resetConversation = useCallback(
     (expectedThreadId: string, forget = false) => {
@@ -210,7 +211,7 @@ export function useAppState(accountId?: string, agentId?: string) {
             if (
               !visibleIn(
                 eventConversations(data.conversations),
-                conversation.current || (agentId ? undefined : data.threadId),
+                conversation.current || (chatId ? undefined : data.threadId),
               )
             )
               return;
@@ -236,7 +237,7 @@ export function useAppState(accountId?: string, agentId?: string) {
       cancelStateRead();
       closeEvents();
     };
-  }, [refresh, advanceThread, cancelStateRead, accountId, agentId, streamKey]);
+  }, [refresh, advanceThread, cancelStateRead, accountId, chatId, streamKey]);
 
   useEffect(() => {
     feedbackClient.savedMessages = state ? state.messages.length : null;
