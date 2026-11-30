@@ -82,7 +82,7 @@ This repository is a modified version of [Nod](https://github.com/n8n-io/nod) by
 - `src/server/schedules.ts`: the paused-model skip that reports once per outage checks the run's agent model and counts only a model failure of a run under the schedule's current assignment.
 - `src/server/composition.ts`: the crew trust wrapper passes the trust check's response schema to the trust model.
 - `src/web/pages/chat.tsx`: Dismiss sends the agent or group chat it was sent from; a group chat's composer never treats `/clear` as ready without a model.
-- `src/web/pages/schedule.tsx`: every link to a run's question or attachment opens the chat of the agent whose run it is.
+- `src/web/pages/schedule.tsx`: every link to a run's question or attachment opens the chat of the agent whose run it is, and says so when that chat was closed by Start fresh.
 - `src/server/app.ts`: the state read returns the phone offer only in the main chat.
 
 ## Removed

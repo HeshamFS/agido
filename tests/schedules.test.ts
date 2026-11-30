@@ -5546,6 +5546,16 @@ async function crewScheduleCases(
       );
       await focusMessageInItsChat(mainMessage);
       assert.deepEqual(focused, [mainMessage]);
+      const { earlierChatError } = await import('../src/server/crew/schedules.ts');
+      const reset = await request('POST', `/api/crew/agents/${jobHunter}/reset`);
+      assert.equal(reset.statusCode, 200, reset.body);
+      const earlier = await chatOf(questionMessageId);
+      assert.equal(earlier.statusCode, 409, earlier.body);
+      assert.equal(earlier.json().error, earlierChatError('Job Hunter'));
+      const at = dom.window.location.href;
+      assert.equal(await focusMessageInItsChat(questionMessageId), earlierChatError('Job Hunter'));
+      assert.equal(dom.window.location.href, at);
+      assert.deepEqual(focused, [mainMessage]);
     } finally {
       fetching.mock.restore();
       for (const [key, descriptor] of originals)

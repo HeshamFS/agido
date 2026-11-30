@@ -27,7 +27,8 @@ import { money } from '../lib/money';
 import { focusMessageInItsChat } from '../lib/crew-focus';
 import { ScheduleCost, ScheduleModel } from '../components/model-choices';
 
-const focusMessage = (messageId: string) => void focusMessageInItsChat(messageId);
+const focusMessage = (messageId: string, failed: (reason: string) => void) =>
+  void focusMessageInItsChat(messageId).then((reason) => reason && failed(reason));
 
 export function ScheduleRow({
   schedule,
@@ -234,7 +235,7 @@ export function ScheduleRow({
                 className="task-status"
                 data-status="needs_you"
                 aria-label={`Open the question for ${schedule.title}`}
-                onClick={() => focusMessage(questionMessageId)}
+                onClick={() => focusMessage(questionMessageId, setRunError)}
               >
                 <MessageCircle size={12} aria-hidden="true" />
                 Needs your input
@@ -267,7 +268,7 @@ export function ScheduleRow({
           aria-busy={starting}
           aria-live="polite"
           onClick={() => {
-            if (questionMessageId) focusMessage(questionMessageId);
+            if (questionMessageId) focusMessage(questionMessageId, setRunError);
             else void runNow();
           }}
         >
@@ -406,6 +407,7 @@ function ScheduleRunDetail({
   questionMessageId: string | null;
 }) {
   const dateFormat = useDateFormat();
+  const [focusError, setFocusError] = useState('');
   const date = (value: string) => scheduleDate(value, run.timeZone, dateFormat);
   const text = run.messageText ?? run.messagePreview ?? '';
   const facts = [
@@ -428,7 +430,7 @@ function ScheduleRunDetail({
             className="task-status"
             data-status={run.status}
             aria-label={`Open the question for ${run.title}`}
-            onClick={() => focusMessage(questionMessageId)}
+            onClick={() => focusMessage(questionMessageId, setFocusError)}
           >
             <StatusIcon status={run.status} />
             {statusLabels[run.status]}
@@ -473,11 +475,12 @@ function ScheduleRunDetail({
           variant="ghost"
           size="sm"
           className="schedule-run-files"
-          onClick={() => focusMessage(run.attachmentMessageId!)}
+          onClick={() => focusMessage(run.attachmentMessageId!, setFocusError)}
         >
           Show files in chat
         </Button>
       )}
+      {focusError && <Notice>{focusError}</Notice>}
     </section>
   );
 }
