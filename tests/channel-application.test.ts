@@ -1,3 +1,4 @@
+// Modified by Hesham Salama: see MODIFICATIONS.md
 import assert from 'node:assert/strict';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
@@ -1942,6 +1943,141 @@ test(
         );
         assert.ok(whatsappReplies.every((item) => item.jid === lid));
       });
+      await t.test(
+        'a run question of an agent names it on WhatsApp and WhatsApp answers stay in the main chat',
+        async () => {
+          const channels = application.channels!;
+          const lid = '77777777@lid';
+          const upsert = (id: string, text: string) =>
+            whatsapp.emit('messages.upsert', {
+              type: 'notify',
+              messages: [
+                {
+                  key: { id, remoteJid: lid, fromMe: false, addressingMode: 'lid' },
+                  messageTimestamp: Math.floor(Date.now() / 1000),
+                  message: { conversation: text },
+                },
+              ],
+            });
+          const { channel, thread_id: threadId } = (
+            await pool.query(
+              "SELECT channel,thread_id FROM turns WHERE channel LIKE 'whatsapp:%' ORDER BY created_at DESC LIMIT 1",
+            )
+          ).rows[0] as { channel: string; thread_id: string };
+          const created = await application.app.inject({
+            method: 'POST',
+            url: '/api/crew/agents',
+            headers,
+            payload: { name: 'Job Hunter', role: 'Finds job posts' },
+          });
+          assert.equal(created.statusCode, 201, created.body);
+          const hunter = created.json().agent.id as string;
+          const chat = (
+            await application.app.inject({ url: `/api/state?agentId=${hunter}`, headers })
+          ).json().conversationId as string;
+          const seedRun = async (
+            text: string,
+            agentId: string | null,
+            conversation: string,
+            reason: 'question' | 'approval',
+          ) => {
+            const turnId = randomUUID();
+            const messageId = randomUUID();
+            await pool.query(
+              `INSERT INTO turns(id,owner_id,thread_id,session_id,source,source_id,prompt,status,waiting_reason,background,channel,started_at)
+               VALUES($1,$2,$3,$1,'schedule',$4,'Scheduled task: Synthetic search','waiting',$5,true,$6,now())`,
+              [
+                turnId,
+                ownerId,
+                threadId,
+                `schedule:${randomUUID()}:${randomUUID()}`,
+                reason,
+                channel,
+              ],
+            );
+            await pool.query(
+              "INSERT INTO crew_turns(turn_id,owner_id,agent_id,place,conversation_id) VALUES($1,$2,$3,'schedule',$4)",
+              [turnId, ownerId, agentId, conversation],
+            );
+            await pool.query(
+              "INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id) VALUES($1,$2,'assistant',$3,$4,$5)",
+              [messageId, ownerId, text, threadId, turnId],
+            );
+            return { turnId, messageId };
+          };
+          const delivered = (text: string) =>
+            whatsappReplies.filter((item) => item.jid === lid && item.text === text).length;
+          const primaryQuestion = await seedRun(
+            'Synthetic primary question?',
+            null,
+            threadId,
+            'question',
+          );
+          await channels.drain();
+          assert.equal(delivered('Synthetic primary question?'), 1);
+          await pool.query("UPDATE turns SET status='cancelled' WHERE id=$1", [
+            primaryQuestion.turnId,
+          ]);
+          const question = await seedRun(
+            'Which synthetic city should I search?',
+            hunter,
+            chat,
+            'question',
+          );
+          await channels.drain();
+          assert.equal(delivered('Job Hunter: Which synthetic city should I search?'), 1);
+          assert.equal(delivered('Which synthetic city should I search?'), 0);
+          const card = await seedRun(
+            'Can I send the synthetic outreach?',
+            hunter,
+            chat,
+            'approval',
+          );
+          const approval = randomUUID();
+          await pool.query(
+            `INSERT INTO approvals(id,owner_id,thread_id,turn_id,action,args,status,confirmation_message_id,title)
+             VALUES($1,$2,$3,$4,'GMAIL_SEND_EMAIL','{"recipient_email":"hiring@example.com"}','pending',$5,'Send the synthetic outreach')`,
+            [approval, ownerId, threadId, card.turnId, card.messageId],
+          );
+          await channels.drain();
+          const children = async (turnId: string) =>
+            (
+              await pool.query('SELECT count(*)::int AS n FROM turns WHERE parent_turn_id=$1', [
+                turnId,
+              ])
+            ).rows[0].n as number;
+          upsert('run-card-yes', 'yes');
+          await channels.drain();
+          assert.equal(
+            (await pool.query('SELECT status FROM approvals WHERE id=$1', [approval])).rows[0]
+              .status,
+            'pending',
+          );
+          assert.equal(await children(card.turnId), 0);
+          await pool.query("UPDATE turns SET status='cancelled' WHERE id=$1", [card.turnId]);
+          await pool.query("UPDATE approvals SET status='expired' WHERE id=$1", [approval]);
+          upsert('run-question-answer', 'Synthetic Leiden from WhatsApp');
+          await channels.drain();
+          const answer = (
+            await pool.query(
+              `SELECT u.id,u.parent_turn_id,u.session_id,ct.agent_id,ct.conversation_id FROM messages m
+               JOIN turns u ON u.id=m.turn_id JOIN crew_turns ct ON ct.turn_id=u.id
+               WHERE m.text='Synthetic Leiden from WhatsApp' AND m.role='user'`,
+            )
+          ).rows[0];
+          assert.ok(answer, 'the WhatsApp answer was accepted');
+          assert.equal(answer.parent_turn_id, null);
+          assert.equal(answer.session_id, threadId);
+          assert.equal(answer.agent_id, null);
+          assert.equal(answer.conversation_id, threadId);
+          assert.equal(
+            (await pool.query('SELECT status FROM turns WHERE id=$1', [question.turnId])).rows[0]
+              .status,
+            'waiting',
+          );
+          assert.equal(await children(question.turnId), 0);
+        },
+      );
     } finally {
       try {
         await application.app.close();

@@ -1,4 +1,4 @@
-import type { CrewAgent, CrewStatus } from '../../../shared/crew/contract';
+import type { CrewAgent, CrewScheduleItem, CrewStatus } from '../../../shared/crew/contract';
 import { summarizeScope } from '../../../shared/crew/scope';
 import type { ModelsResponse } from '../../../shared/models';
 import type { ReactNode } from 'react';
@@ -69,9 +69,11 @@ export function CrewCard({
   busy,
   status,
   unread,
+  schedules = [],
 }: {
   agent: CrewAgent;
   status?: CrewStatus;
+  schedules?: CrewScheduleItem[];
   unread?: number;
   models: ModelsResponse | null | undefined;
   appNames: Map<string, string>;
@@ -113,7 +115,21 @@ export function CrewCard({
             </dd>
           </>
         )}
+        {schedules.length > 0 && (
+          <>
+            <dt>Schedules</dt>
+            <dd>{schedules.map((schedule) => schedule.title).join(', ')}</dd>
+          </>
+        )}
       </dl>
+      {schedules
+        .filter((schedule) => schedule.blocked)
+        .map((schedule) => (
+          <p key={schedule.id} className="crew-blocked" role="status">
+            Blocked run: '{schedule.title}' cannot run while {agent.name} is archived. Move it to
+            another agent.
+          </p>
+        ))}
       <div className="crew-card-actions">
         {agent.archivedAt ? (
           <Button variant="outline" size="sm" disabled={busy} onClick={onRestore}>

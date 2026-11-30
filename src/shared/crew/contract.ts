@@ -124,6 +124,39 @@ export interface CrewStatus {
   planUsd: number;
 }
 
+export interface CrewScheduleItem {
+  id: string;
+  title: string;
+  enabled: boolean;
+  blocked?: 'archived' | 'missing';
+}
+
+export interface CrewScheduleChoice {
+  id: string;
+  title: string;
+  enabled: boolean;
+  agentId: string | null;
+}
+
+export interface CrewQuiescedSchedule {
+  id: string;
+  title: string;
+  at: string;
+}
+
+export interface CrewArchiveBlocker {
+  kind: 'schedule' | 'group';
+  id: string;
+  title: string;
+  fix: string;
+  href: string;
+}
+
+export interface CrewArchiveRefusal {
+  error: string;
+  blockers: CrewArchiveBlocker[];
+}
+
 export interface CrewResponse {
   primary: CrewAgent | null;
   agents: CrewAgent[];
@@ -131,7 +164,12 @@ export interface CrewResponse {
   primaryStatus: CrewStatus;
   status: Record<string, CrewStatus>;
   untied: { spentUsd: number; planUsd: number };
+  schedules: Record<string, { assigned: CrewScheduleItem[]; available: CrewScheduleChoice[] }>;
+  orphanedSchedules: CrewScheduleItem[];
+  quiesced: CrewQuiescedSchedule[];
 }
+
+export const assignScheduleSchema = z.strictObject({ agentId: z.uuid().nullable() });
 
 export const seenSchema = z.strictObject({
   targetId: z.string().min(1).max(80),

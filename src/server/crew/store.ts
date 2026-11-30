@@ -3,6 +3,7 @@ import { transaction } from '../transaction.ts';
 import { primaryKey, readAttention } from './attention.ts';
 import { activateCrew } from './schema.ts';
 import { readCosts } from './usage.ts';
+import { readSchedules } from './schedules.ts';
 import {
   primaryArchiveError,
   primaryScopeError,
@@ -159,9 +160,10 @@ export function createCrewStore(pool: Pool, ownerId: string, readers: CrewReader
       [ownerId],
     );
     const agents = result.rows.map(view);
-    const [attention, costs] = await Promise.all([
+    const [attention, costs, schedules] = await Promise.all([
       readAttention(pool, ownerId),
       readCosts(pool, ownerId),
+      readSchedules(pool, ownerId),
     ]);
     const statusOf = (agent: CrewAgent): CrewStatus => {
       const { state, unread } = attention(agent);
@@ -180,6 +182,13 @@ export function createCrewStore(pool: Pool, ownerId: string, readers: CrewReader
         agents.filter((agent) => !agent.isPrimary).map((agent) => [agent.id, statusOf(agent)]),
       ),
       untied: costs.untied,
+      schedules: Object.fromEntries(
+        agents
+          .filter((agent) => !agent.isPrimary)
+          .map((agent) => [agent.id, schedules.of(agent.id)]),
+      ),
+      orphanedSchedules: schedules.orphanedSchedules,
+      quiesced: schedules.quiesced,
     };
   }
 

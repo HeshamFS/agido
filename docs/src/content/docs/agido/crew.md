@@ -1,6 +1,6 @@
 ---
 title: Crew
-description: What an agent is in Agido, the starter templates, the primary agent, scopes, agent chats, delegation, Stop and Start fresh, and how to archive and restore agents.
+description: What an agent is in Agido, the starter templates, the primary agent, scopes, agent chats, delegation, Stop and Start fresh, schedules that run as an agent, and how to archive and restore agents.
 editUrl: false
 sidebar:
   order: 3
@@ -130,9 +130,30 @@ A badge looks at the agent's current chat and at its own tasks, wherever they ru
 
 Each card shows **This month** with what the agent's work cost since the start of the month in your time zone, and, when part of its work ran on your ChatGPT plan, "plus about" that amount covered by the plan. Cost stays with the agent that did the work, also after Start fresh. Under the grid, **Not tied to an agent this month** shows the cost of work that no agent owns, such as memory learning. The cards and this line add up to the month total on the Usage page.
 
+## Schedules
+
+A schedule can run as one of your agents. Open the agent's editor and use **Schedules**: **Add** puts any schedule on this agent, including one that runs as another agent, which moves it here; **Remove** sends it back to the main chat. A schedule runs as one agent at a time, and schedules you have not put on an agent run in the main chat as before. You still create, change, pause and delete schedules on the Schedule page.
+
+When a schedule fires, the run belongs to its agent at that moment:
+
+- It uses the agent's persona and scope. Its model is the schedule's own model when it has one, then the agent's, then your default model.
+- Its report, its questions and any approval card appear in the agent's chat, and the agent shows **Needs you** while a card or a question waits. Its cost counts for the agent.
+- Its actions are checked as in any scheduled work: an action the schedule's instruction covers runs; one the check finds not covered becomes an approval card in the agent's chat; when the check cannot decide, the action is refused and nothing is sent. An action outside the agent's scope is refused before the check, and you are not asked.
+- When two agents' runs ask for the same action, each gets its own card in its own chat, and approving one runs only that agent's action.
+- Answer a run's card or question in the agent's chat in the web app. A "yes" in another chat, on WhatsApp or on Telegram does not approve it.
+- On WhatsApp a question from an agent's run starts with the agent's name, but your answer there lands in the main chat as an ordinary message and does not reach the run. Channel answers to an agent's run come with a later version (M7.02).
+
+Moving a schedule changes only later runs. A run that is under way, and every past run, keep their agent, messages and cost. **Start fresh** keeps the agent's schedules, and their next runs show in the new chat. **Stop** ends a schedule run that is under way and the tasks it started, and the schedule stays on for its next time.
+
+An agent with any schedule cannot be archived, whether the schedule is on, paused or a finished one-time schedule. Archive then shows "Move 'Monday job search' to another agent first." for each schedule, with a link to the agent's **Schedules**. Move or remove them, then archive.
+
+If a run cannot start as its agent, for example because the agent was archived by an older version of Agido, the run is skipped: nothing runs and nothing falls back to the main chat, the schedule stays on for its next time, and the agent's card shows a **Blocked run** line until you move the schedule. A schedule whose agent no longer exists is listed under **Blocked runs** on the Crew page.
+
+If you roll Agido back to a version without the crew, the rollback script turns off every schedule that is on and runs as an agent other than the primary. When you are back on this version, the Crew page lists them under **Paused by a rollback**. A schedule leaves the list when you move it, turn it on again on the Schedule page, or delete it.
+
 ## Archive and restore
 
-**Archive** in an agent's editor first stops all of its work, as Stop does, then removes it from the active list and shows it under **Archived**. An archived agent's chat stays readable but takes no new messages, and nothing can start work for it. An archived agent's name can be used again. **Restore** brings it back, unless another active agent now has its name.
+**Archive** in an agent's editor is refused while the agent has a schedule (see [Schedules](#schedules)). Otherwise it first stops all of its work, as Stop does, then removes it from the active list and shows it under **Archived**. An archived agent's chat stays readable but takes no new messages, and nothing can start work for it. An archived agent's name can be used again. **Restore** brings it back, unless another active agent now has its name.
 
 ## Roll back to a version without crew
 
@@ -165,7 +186,7 @@ Don't point an older version at an upgraded database without these steps. An old
    - If `last_quiesce` shows the time you just ran the script, it committed. Continue with step 3, or, to stay on the current version, restore the backup from step 1 into a fresh installation.
    - If `last_quiesce` is empty or older, nothing was changed. Start the current version again with `docker compose --file compose.yaml --env-file .env start server` and stop here.
 
-   The script touches only work that belongs to an agent chat, a group chat or a note. It cancels each such task that is still open, expires each approval that is still waiting for your answer, closes each choice card that is still open, and cancels each such reply that is queued, running or waiting. It also unlinks every such task, open or finished, from the work that ran it, so the older version can't reopen it. It records each link in the `crew_quiesced_tasks` table, and a version with crew links the tasks again when it starts. It clears the chat context, as `/clear` does, of every thread that has agent, group or note messages, which is the main chat of each owner who used crew. Words you typed in an agent chat then don't count as instructions in the main chat. The cleared context stays after a later upgrade to a version with crew, and the messages stay in the database. It records the run in the `crew_quiesce_runs` table. It does not delete anything, and it doesn't stop your main-chat work. It applies to the whole installation, so it affects every owner's agent work.
+   The script touches only work that belongs to an agent chat, a group chat or a note. It cancels each such task that is still open, expires each approval that is still waiting for your answer, closes each choice card that is still open, and cancels each such reply that is queued, running or waiting. It also unlinks every such task, open or finished, from the work that ran it, so the older version can't reopen it. It records each link in the `crew_quiesced_tasks` table, and a version with crew links the tasks again when it starts. It clears the chat context, as `/clear` does, of every thread that has agent, group or note messages, which is the main chat of each owner who used crew. Words you typed in an agent chat then don't count as instructions in the main chat. The cleared context stays after a later upgrade to a version with crew, and the messages stay in the database. It turns off every schedule that is on and runs as an agent other than the primary, and records it in the `crew_quiesced` table, so the Crew page lists it under **Paused by a rollback** after a later upgrade. It records the run in the `crew_quiesce_runs` table. It does not delete anything, and it doesn't stop your main-chat work. It applies to the whole installation, so it affects every owner's agent work.
 
 3. Only after the quiesce script succeeded, install the previous version's bundle, as in [Update a bundle](/deploy/server-operations/#update-a-bundle).
 

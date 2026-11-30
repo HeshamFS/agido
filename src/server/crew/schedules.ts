@@ -1,0 +1,248 @@
+import type { FastifyInstance } from 'fastify';
+import type { Pool, PoolClient } from 'pg';
+import {
+  assignScheduleSchema,
+  type CrewArchiveBlocker,
+  type CrewQuiescedSchedule,
+  type CrewScheduleChoice,
+  type CrewScheduleItem,
+} from '../../shared/crew/contract.ts';
+import { logFailure } from '../failure-log.ts';
+import { transaction } from '../transaction.ts';
+import { archivedError, crewFailure, missingAgentError, uuidPattern } from './admission.ts';
+import { ensureChatSession } from './chats.ts';
+
+type Query = Pick<PoolClient, 'query'>;
+
+export type ScheduleAgent =
+  | { kind: 'primary' }
+  | { kind: 'agent'; agentId: string; conversationId: string }
+  | { kind: 'refused'; reason: 'archived' | 'missing'; name?: string };
+
+export const missingScheduleError = 'This schedule does not exist.';
+
+export const scheduleSourceId = (sourceId: string | null) => {
+  const id = sourceId?.split(':')[1];
+  return id && uuidPattern.test(id) ? id : undefined;
+};
+
+async function schedulesReady(client: Query) {
+  return Boolean(
+    (await client.query<{ ready: boolean }>("SELECT to_regclass('schedules') IS NOT NULL AS ready"))
+      .rows[0]?.ready,
+  );
+}
+
+export async function scheduleAgent(
+  client: Query,
+  ownerId: string,
+  scheduleId: string,
+): Promise<ScheduleAgent> {
+  const assigned = (
+    await client.query<{ agent_id: string }>(
+      'SELECT agent_id FROM crew_schedules WHERE owner_id=$1 AND schedule_id=$2 FOR UPDATE',
+      [ownerId, scheduleId],
+    )
+  ).rows[0];
+  if (!assigned) return { kind: 'primary' };
+  const agent = (
+    await client.query<{ name: string; is_primary: boolean; archived_at: Date | null }>(
+      'SELECT name,is_primary,archived_at FROM crew_agents WHERE owner_id=$1 AND id=$2 FOR UPDATE',
+      [ownerId, assigned.agent_id],
+    )
+  ).rows[0];
+  if (!agent) return { kind: 'refused', reason: 'missing' };
+  if (agent.archived_at) return { kind: 'refused', reason: 'archived', name: agent.name };
+  if (agent.is_primary) return { kind: 'primary' };
+  const chat = await ensureChatSession(client, ownerId, assigned.agent_id);
+  return { kind: 'agent', agentId: assigned.agent_id, conversationId: chat.session_id! };
+}
+
+export async function scheduleBinding(
+  client: Query,
+  ownerId: string,
+  sourceId: string | null,
+  threadId: string,
+) {
+  const scheduleId = scheduleSourceId(sourceId);
+  const found = scheduleId
+    ? await scheduleAgent(client, ownerId, scheduleId)
+    : ({ kind: 'refused', reason: 'missing' } as const);
+  if (found.kind === 'refused')
+    throw found.reason === 'archived'
+      ? crewFailure(409, `${archivedError(found.name!)} Its schedule did not run.`)
+      : crewFailure(404, `${missingAgentError} Its schedule did not run.`);
+  if (found.kind === 'primary')
+    return { agentId: null, place: 'schedule' as const, conversationId: threadId };
+  return {
+    agentId: found.agentId,
+    place: 'schedule' as const,
+    conversationId: found.conversationId,
+  };
+}
+
+export async function scheduleRunBlocked(client: Query, ownerId: string, scheduleId: string) {
+  await client.query('SAVEPOINT crew_schedule_run');
+  let found: ScheduleAgent;
+  try {
+    found = await scheduleAgent(client, ownerId, scheduleId);
+    await client.query('RELEASE SAVEPOINT crew_schedule_run');
+  } catch (error) {
+    await client.query('ROLLBACK TO SAVEPOINT crew_schedule_run');
+    const code = (error as { code?: unknown }).code;
+    logFailure('crew_schedule_run_blocked', {
+      name: 'CrewScheduleLookupFailed',
+      code: typeof code === 'string' && /^[0-9A-Z]{5}$/.test(code) ? code : 'lookup_failed',
+    });
+    return true;
+  }
+  if (found.kind !== 'refused') return false;
+  logFailure('crew_schedule_run_blocked', { name: 'CrewScheduleRunBlocked', code: found.reason });
+  return true;
+}
+
+export class ArchiveBlocked extends Error {
+  readonly statusCode = 409;
+  constructor(readonly blockers: CrewArchiveBlocker[]) {
+    const titles = blockers.map((blocker) => `'${blocker.title}'`);
+    const listed =
+      titles.length > 1 ? `${titles.slice(0, -1).join(', ')} and ${titles.at(-1)}` : titles[0];
+    super(`Move ${listed} to another agent first.`);
+  }
+}
+
+export const schedulesHref = (agentId: string) => `/crew#schedules-${agentId}`;
+
+export async function scheduleBlockers(
+  client: Query,
+  ownerId: string,
+  agentId: string,
+): Promise<CrewArchiveBlocker[]> {
+  if (!(await schedulesReady(client))) return [];
+  const { rows } = await client.query<{ id: string; title: string }>(
+    `SELECT s.id,s.title FROM crew_schedules cs
+     JOIN schedules s ON s.owner_id=cs.owner_id AND s.id=cs.schedule_id
+     WHERE cs.owner_id=$1 AND cs.agent_id=$2 ORDER BY s.created_at,s.id`,
+    [ownerId, agentId],
+  );
+  return rows.map((row) => ({
+    kind: 'schedule',
+    id: row.id,
+    title: row.title,
+    fix: `Move '${row.title}' to another agent first.`,
+    href: schedulesHref(agentId),
+  }));
+}
+
+export async function assertNoBlockers(client: Query, ownerId: string, agentId: string) {
+  const blockers = await scheduleBlockers(client, ownerId, agentId);
+  if (blockers.length) throw new ArchiveBlocked(blockers);
+}
+
+export async function readSchedules(pool: Pool, ownerId: string) {
+  const empty = {
+    of: (_agentId: string) => ({
+      assigned: [] as CrewScheduleItem[],
+      available: [] as CrewScheduleChoice[],
+    }),
+    orphanedSchedules: [] as CrewScheduleItem[],
+    quiesced: [] as CrewQuiescedSchedule[],
+  };
+  if (!(await schedulesReady(pool))) return empty;
+  const [schedules, quiesced] = await Promise.all([
+    pool.query<{
+      id: string;
+      title: string;
+      enabled: boolean;
+      agent_id: string | null;
+      blocked: 'archived' | 'missing' | null;
+    }>(
+      `SELECT s.id,s.title,s.enabled,cs.agent_id,
+         CASE WHEN cs.agent_id IS NULL THEN NULL WHEN a.id IS NULL THEN 'missing'
+              WHEN a.archived_at IS NOT NULL THEN 'archived' END AS blocked
+       FROM schedules s
+       LEFT JOIN crew_schedules cs ON cs.owner_id=s.owner_id AND cs.schedule_id=s.id
+       LEFT JOIN crew_agents a ON a.owner_id=cs.owner_id AND a.id=cs.agent_id
+       WHERE s.owner_id=$1 ORDER BY s.created_at,s.id`,
+      [ownerId],
+    ),
+    pool.query<{ id: string; title: string; at: Date }>(
+      `SELECT s.id,s.title,q.at FROM crew_quiesced q
+       JOIN schedules s ON s.owner_id=q.owner_id AND s.id=q.schedule_id
+       WHERE q.owner_id=$1 AND NOT s.enabled ORDER BY q.at,s.id`,
+      [ownerId],
+    ),
+  ]);
+  const item = (row: (typeof schedules.rows)[number]): CrewScheduleItem => ({
+    id: row.id,
+    title: row.title,
+    enabled: row.enabled,
+    ...(row.blocked ? { blocked: row.blocked } : {}),
+  });
+  return {
+    of: (agentId: string) => ({
+      assigned: schedules.rows.filter((row) => row.agent_id === agentId).map(item),
+      available: schedules.rows
+        .filter((row) => row.agent_id !== agentId)
+        .map((row) => ({
+          id: row.id,
+          title: row.title,
+          enabled: row.enabled,
+          agentId: row.blocked === 'missing' ? null : row.agent_id,
+        })),
+    }),
+    orphanedSchedules: schedules.rows.filter((row) => row.blocked === 'missing').map(item),
+    quiesced: quiesced.rows.map((row) => ({
+      id: row.id,
+      title: row.title,
+      at: row.at.toISOString(),
+    })),
+  };
+}
+
+export function registerScheduleRoutes(app: FastifyInstance, pool: Pool, ownerId: string) {
+  app.put('/api/crew/schedules/:id/agent', { bodyLimit: 1024 }, async (request) => {
+    const scheduleId = (request.params as { id: string }).id;
+    const { agentId } = assignScheduleSchema.parse(request.body ?? {});
+    return transaction(async (client) => {
+      if (!uuidPattern.test(scheduleId) || !(await schedulesReady(client)))
+        throw crewFailure(404, missingScheduleError);
+      const schedule = (
+        await client.query('SELECT id FROM schedules WHERE owner_id=$1 AND id=$2 FOR UPDATE', [
+          ownerId,
+          scheduleId,
+        ])
+      ).rows[0];
+      if (!schedule) throw crewFailure(404, missingScheduleError);
+      let target: string | null = null;
+      if (agentId) {
+        const agent = (
+          await client.query<{ name: string; is_primary: boolean; archived_at: Date | null }>(
+            'SELECT name,is_primary,archived_at FROM crew_agents WHERE owner_id=$1 AND id=$2 FOR UPDATE',
+            [ownerId, agentId],
+          )
+        ).rows[0];
+        if (!agent) throw crewFailure(404, missingAgentError);
+        if (agent.archived_at) throw crewFailure(409, archivedError(agent.name));
+        if (!agent.is_primary) target = agentId;
+      }
+      if (target)
+        await client.query(
+          `INSERT INTO crew_schedules(schedule_id,owner_id,agent_id) VALUES($1,$2,$3)
+           ON CONFLICT (schedule_id) DO UPDATE SET agent_id=EXCLUDED.agent_id,updated_at=now()
+           WHERE crew_schedules.owner_id=EXCLUDED.owner_id`,
+          [scheduleId, ownerId, target],
+        );
+      else
+        await client.query('DELETE FROM crew_schedules WHERE owner_id=$1 AND schedule_id=$2', [
+          ownerId,
+          scheduleId,
+        ]);
+      await client.query('DELETE FROM crew_quiesced WHERE owner_id=$1 AND schedule_id=$2', [
+        ownerId,
+        scheduleId,
+      ]);
+      return { scheduleId, agentId: target };
+    }, pool);
+  });
+}
