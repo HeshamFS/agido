@@ -136,6 +136,22 @@ export const approvalPlaceError = (name: string) =>
 export const scopeRefusal = (message: string) =>
   Object.assign(new Error(message), { notRun: true, scopeRefusal: true });
 
+export const groupPlaceError = (name: string, what: string) =>
+  `In a group chat ${name} cannot use ${what}: ask in ${name}'s own chat. Nothing was run or changed.`;
+
+export const groupTurnError =
+  'This group work is not bound to a member of the group, so it did not run. Nothing was sent or changed.';
+
+const approvalGroups: readonly ToolGroup[] = ['sign_in', 'payments'];
+
+function groupRefusal(agent: Acting, group: ToolGroup | 'task') {
+  if (agent.place !== 'group') return undefined;
+  if (group === 'task') return groupPlaceError(agent.name, 'tasks');
+  if (approvalGroups.includes(group)) return approvalPlaceError(agent.name);
+  if (group === 'computer') return groupPlaceError(agent.name, 'the computer or local files');
+  return undefined;
+}
+
 export const noteTurnError =
   'This turn answers a note from another agent, so it can only send a note or a message to the owner. Nothing was run or changed.';
 
@@ -187,6 +203,8 @@ export function createCrewGuard(pool: Pool, ownerId: string, readers: CrewGuardR
     ).rows[0]!;
     if (!row.bound && row.activated) throw new Error(unboundTurnError);
     if (row.place === 'note') throw scopeRefusal(noteTurnError);
+    if (row.place === 'group' && (!row.agent_id || row.is_primary !== false))
+      throw scopeRefusal(groupTurnError);
     if (!row.agent_id || row.is_primary) return undefined;
     if (database !== pool) {
       const locked = (
@@ -312,6 +330,9 @@ export function createCrewGuard(pool: Pool, ownerId: string, readers: CrewGuardR
       late ? noLongerInScope(need, agent.name) : outOfScope(need, agent.name);
     if (agent.archived) return archivedRefusal(agent.name, bounded(action));
     const need = actionNeed(action, args);
+    const placed =
+      need && need !== 'unmapped' && 'group' in need ? groupRefusal(agent, need.group) : undefined;
+    if (placed) return placed;
     if (need && need !== 'unmapped' && 'group' in need && primaryOnlyGroups.includes(need.group))
       return primaryOnly(need.group, agent.name, action);
     if (need === null || isAllScope(agent.scope)) return undefined;
@@ -355,9 +376,8 @@ export function createCrewGuard(pool: Pool, ownerId: string, readers: CrewGuardR
   const groupCheck = (group: ToolGroup, action: string) => (agent: Acting) =>
     agent.archived
       ? archivedRefusal(agent.name, action)
-      : groupAllowed(agent.scope, group)
-        ? undefined
-        : outOfScope(groupNeed(group), agent.name);
+      : (groupRefusal(agent, group) ??
+        (groupAllowed(agent.scope, group) ? undefined : outOfScope(groupNeed(group), agent.name)));
 
   function skillCheck(agent: Acting, name: string, guide = false) {
     if (listed(agent.scope.skills, name) || (guide && core().includes(name))) return undefined;
@@ -545,6 +565,9 @@ export function createCrewGuard(pool: Pool, ownerId: string, readers: CrewGuardR
         task: async (turn, input, ...rest) => {
           const noted = await noteGate(turn.turnId);
           if (noted) throw scopeRefusal(noted);
+          const placed = await acting(turn.turnId);
+          const grouped = placed && groupRefusal(placed, 'task');
+          if (grouped) throw scopeRefusal(grouped);
           const request = input as { wakeCheck?: { kind?: unknown } | null } | undefined;
           return request?.wakeCheck
             ? admitted(

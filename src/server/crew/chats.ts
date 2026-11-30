@@ -4,8 +4,16 @@ import { conversationsOf } from '../../shared/crew/visibility.ts';
 import type { CrewScope } from '../../shared/crew/scope.ts';
 import { logFailure } from '../failure-log.ts';
 import { transaction } from '../transaction.ts';
-import { archivedError, crewFailure, missingAgentError, uuidPattern } from './admission.ts';
-import { admitAgent } from './admission.ts';
+import { groupAddressee } from '../../shared/crew/mentions.ts';
+import {
+  admitAgent,
+  archivedError,
+  archivedGroupError,
+  crewFailure,
+  missingAgentError,
+  missingGroupError,
+  uuidPattern,
+} from './admission.ts';
 import { boundToSql, visibleInSql, type TurnBinding } from './bindings.ts';
 
 type Query = Pick<PoolClient, 'query'>;
@@ -28,6 +36,100 @@ export interface CrewChat {
   sessionId?: string;
   binding?: TurnBinding;
   agent?: { id: string; name: string };
+  group?: { id: string; name: string };
+}
+
+export interface ChatTarget {
+  agentId?: string;
+  groupId?: string;
+}
+
+export const twoChatsError = 'Name an agent or a group, not both.';
+export const groupCardError = 'This card belongs to no member of this group, so nothing was sent.';
+
+async function resolveGroup(
+  pool: Pool,
+  ownerId: string,
+  groupId: string,
+  write: boolean,
+): Promise<CrewChat> {
+  if (!uuidPattern.test(groupId)) throw crewFailure(404, missingGroupError);
+  const row = (
+    await pool.query<{ id: string; name: string; session_id: string; archived: boolean }>(
+      `SELECT id,name,session_id,archived_at IS NOT NULL AS archived FROM crew_groups
+       WHERE owner_id=$1 AND id=$2`,
+      [ownerId, groupId],
+    )
+  ).rows[0];
+  if (!row) throw crewFailure(404, missingGroupError);
+  if (write && row.archived) throw crewFailure(409, archivedGroupError(row.name));
+  return {
+    conversationId: row.session_id,
+    sessionId: row.session_id,
+    group: { id: row.id, name: row.name },
+  };
+}
+
+async function groupMembers(client: Query, ownerId: string, sessionId: string) {
+  const group = (
+    await client.query<{ lead: string; members: string[] }>(
+      `SELECT lead_agent_id AS lead,members::text[] AS members FROM crew_groups
+       WHERE owner_id=$1 AND session_id=$2 AND archived_at IS NULL`,
+      [ownerId, sessionId],
+    )
+  ).rows[0];
+  if (!group)
+    throw crewFailure(409, 'This group is archived or no longer exists, so nothing was sent.');
+  const { rows } = await client.query<{ id: string; name: string }>(
+    `SELECT id,name FROM crew_agents WHERE owner_id=$1 AND id=ANY($2::uuid[]) AND archived_at IS NULL
+     ORDER BY id`,
+    [ownerId, group.members],
+  );
+  return { lead: group.lead, members: rows };
+}
+
+export async function groupMessageBinding(
+  client: Query,
+  ownerId: string,
+  sessionId: string,
+  text: string,
+  replyToMessageId: string | undefined,
+): Promise<TurnBinding> {
+  const { lead, members } = await groupMembers(client, ownerId, sessionId);
+  const replied = replyToMessageId
+    ? (
+        await client.query<{ agent_id: string | null }>(
+          `SELECT ct.agent_id FROM messages m
+           JOIN crew_turns ct ON ct.owner_id=m.owner_id AND ct.turn_id=m.turn_id
+           WHERE m.owner_id=$1 AND m.id=$2 AND ct.conversation_id=$3 AND ct.place='group'`,
+          [ownerId, replyToMessageId, sessionId],
+        )
+      ).rows[0]?.agent_id
+    : undefined;
+  return {
+    agentId: groupAddressee(text, members, lead, replied),
+    place: 'group',
+    conversationId: sessionId,
+  };
+}
+
+export async function groupCardBinding(
+  client: Query,
+  ownerId: string,
+  sessionId: string,
+  cardId: string,
+): Promise<TurnBinding> {
+  const agentId = (
+    await client.query<{ agent_id: string | null }>(
+      `SELECT ct.agent_id FROM card_interactions ci
+       JOIN messages m ON m.id=ci.message_id AND m.owner_id=ci.owner_id
+       JOIN crew_turns ct ON ct.owner_id=m.owner_id AND ct.turn_id=m.turn_id
+       WHERE ci.owner_id=$1 AND ci.id=$2 AND ct.conversation_id=$3 AND ct.place='group'`,
+      [ownerId, cardId, sessionId],
+    )
+  ).rows[0]?.agent_id;
+  if (!agentId) throw crewFailure(404, groupCardError);
+  return { agentId, place: 'group', conversationId: sessionId };
 }
 
 interface ChatRow {
@@ -66,9 +168,12 @@ export async function resolveChat(
   pool: Pool,
   ownerId: string,
   threadId: string,
-  agentId: string | undefined,
+  target: ChatTarget,
   write = false,
 ): Promise<CrewChat> {
+  const { agentId, groupId } = target;
+  if (agentId !== undefined && groupId !== undefined) throw crewFailure(400, twoChatsError);
+  if (groupId !== undefined) return resolveGroup(pool, ownerId, groupId, write);
   if (agentId === undefined) return { conversationId: threadId };
   if (!uuidPattern.test(agentId)) throw crewFailure(404, missingAgentError);
   let row = (

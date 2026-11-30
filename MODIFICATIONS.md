@@ -62,6 +62,9 @@ This repository is a modified version of [Nod](https://github.com/n8n-io/nod) by
 - `src/server/composition.ts`: a startup that fails after the job queue started stops the queue and its workers, so nothing keeps polling.
 - `src/server/thread.ts`: the job queue's error listener is registered once, even when the application starts again in the same process.
 - `tests/channel-application.test.ts`: added a WhatsApp case for a crew agent's schedule run: its question names the agent, and WhatsApp answers stay in the main chat.
+- `src/server/app.ts`: chat reads, sends, reactions and card selections take an optional group; an agent and a group together are refused; a group's reaction wakes no turn, `/clear` in a group is refused, and a group message or card choice is bound to its addressed member inside the message's own transaction.
+- `src/server/thread.ts`: a message can name its addressed member under the thread lock through a callback, and an answer to a group member's question keeps the group binding of that member instead of deriving one.
+- `tests/thread.test.ts`: added a worker case: a running group turn never takes in a queued message addressed to another member.
 
 ## Removed
 

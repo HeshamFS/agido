@@ -16,6 +16,7 @@ interface AgentRow {
   archived: boolean | null;
   model: ModelSelection | null;
   place: CrewPlace | null;
+  conversation_id?: string | null;
 }
 
 export const scheduleRunModel = (
@@ -37,7 +38,7 @@ export function createCrewRuntime(pool: Pool, ownerId: string) {
   async function profile(turnId: string) {
     const row = (
       await pool.query<AgentRow>(
-        `SELECT a.id,a.name,a.role,a.persona,a.is_primary,a.scope,a.archived_at IS NOT NULL AS archived,a.model,ct.place
+        `SELECT a.id,a.name,a.role,a.persona,a.is_primary,a.scope,a.archived_at IS NOT NULL AS archived,a.model,ct.place,ct.conversation_id
          FROM crew_turns ct
          JOIN crew_agents a ON a.owner_id=ct.owner_id
            AND ((ct.agent_id IS NOT NULL AND a.id=ct.agent_id)
@@ -68,6 +69,24 @@ export function createCrewRuntime(pool: Pool, ownerId: string) {
     };
   }
 
+  async function groupOf(sessionId: string): Promise<RuntimeAgent['group']> {
+    const group = (
+      await pool.query<{ name: string; lead: string | null; members: string[] }>(
+        `SELECT g.name,(SELECT a.name FROM crew_agents a WHERE a.owner_id=g.owner_id AND a.id=g.lead_agent_id) AS lead,
+           g.members::text[] AS members
+         FROM crew_groups g WHERE g.owner_id=$1 AND g.session_id=$2`,
+        [ownerId, sessionId],
+      )
+    ).rows[0];
+    if (!group) return undefined;
+    const { rows } = await pool.query<{ name: string; role: string }>(
+      `SELECT name,role FROM crew_agents WHERE owner_id=$1 AND id=ANY($2::uuid[]) AND archived_at IS NULL
+       ORDER BY created_at,id`,
+      [ownerId, group.members],
+    );
+    return { name: group.name, lead: group.lead ?? '', members: rows };
+  }
+
   async function agent(turnId: string): Promise<RuntimeAgent | undefined> {
     const row = (await profile(turnId)) ?? (await primaryNote(turnId));
     if (!row) return undefined;
@@ -78,7 +97,10 @@ export function createCrewRuntime(pool: Pool, ownerId: string) {
         [ownerId],
       )
     ).rows;
+    const group =
+      row.place === 'group' && row.conversation_id ? await groupOf(row.conversation_id) : undefined;
     return {
+      ...(group ? { group } : {}),
       id: row.id!,
       name: row.name!,
       role: row.role ?? '',

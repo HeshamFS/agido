@@ -5,7 +5,13 @@ import {
   type CrewAgent,
 } from '../../shared/crew/contract.ts';
 import { laterSupersedingTurnSql, waitingTurnSql } from '../turn-chain.ts';
-import { archivedError, crewFailure, missingAgentError, uuidPattern } from './admission.ts';
+import {
+  archivedError,
+  archivedGroupError,
+  crewFailure,
+  missingAgentError,
+  uuidPattern,
+} from './admission.ts';
 
 export interface Attention {
   state: AttentionState;
@@ -25,7 +31,7 @@ export function attentionState(
 }
 
 export async function readAttention(pool: Pool, ownerId: string) {
-  const [flags, unread] = await Promise.all([
+  const [flags, unread, groupUnread] = await Promise.all([
     pool.query<{ agent_id: string | null; needs: boolean; working: boolean }>(
       `SELECT ct.agent_id,
          COALESCE(bool_or((${waitingTurnSql('u')}) AND CASE u.waiting_reason
@@ -52,10 +58,21 @@ export async function readAttention(pool: Pool, ownerId: string) {
        GROUP BY a.id`,
       [ownerId],
     ),
+    pool.query<{ id: string; unread: number }>(
+      `SELECT g.id,count(m.id)::int AS unread
+       FROM crew_groups g
+       LEFT JOIN crew_turns ct ON ct.owner_id=g.owner_id AND ct.conversation_id=g.session_id AND ct.place='group'
+       LEFT JOIN messages m ON m.owner_id=ct.owner_id AND m.turn_id=ct.turn_id
+         AND m.role='assistant' AND m.hidden_at IS NULL AND (g.seen_at IS NULL OR m.created_at>g.seen_at)
+       WHERE g.owner_id=$1 AND g.archived_at IS NULL
+       GROUP BY g.id`,
+      [ownerId],
+    ),
   ]);
   const unreadBy = new Map(unread.rows.map((row) => [row.id, row.unread]));
+  const groupUnreadBy = new Map(groupUnread.rows.map((row) => [row.id, row.unread]));
   const flagsBy = new Map(flags.rows.map((row) => [row.agent_id ?? primaryKey, row]));
-  return (agent: Pick<CrewAgent, 'id' | 'isPrimary'>): Attention => {
+  const of = (agent: Pick<CrewAgent, 'id' | 'isPrimary'>): Attention => {
     const key = agent.isPrimary ? primaryKey : agent.id;
     const flag = flagsBy.get(key);
     const count = agent.isPrimary ? 0 : (unreadBy.get(agent.id) ?? 0);
@@ -64,6 +81,7 @@ export async function readAttention(pool: Pool, ownerId: string) {
       unread: count,
     };
   };
+  return Object.assign(of, { group: (id: string) => groupUnreadBy.get(id) ?? 0 });
 }
 
 export interface SeenInput {
@@ -75,6 +93,13 @@ export interface SeenInput {
 export async function markSeen(pool: Pool, ownerId: string, input: SeenInput) {
   const { targetId, conversationId, messageId } = input;
   if (!uuidPattern.test(targetId)) throw crewFailure(404, missingAgentError);
+  const group = (
+    await pool.query<{ name: string; session_id: string; archived: boolean }>(
+      'SELECT name,session_id,archived_at IS NOT NULL AS archived FROM crew_groups WHERE owner_id=$1 AND id=$2',
+      [ownerId, targetId],
+    )
+  ).rows[0];
+  if (group) return markGroupSeen(pool, ownerId, targetId, group, input);
   const row = (
     await pool.query<{
       name: string;
@@ -99,6 +124,30 @@ export async function markSeen(pool: Pool, ownerId: string, input: SeenInput) {
        AND m.owner_id=a.owner_id AND m.id=$4 AND m.role='assistant' AND m.hidden_at IS NULL
        AND m.created_at<=now() AND ct.agent_id=a.id AND ct.conversation_id=$3`,
     [ownerId, targetId, conversationId, messageId],
+  );
+  if (!result.rowCount) throw crewFailure(404, 'This message is not in this chat.');
+  return { ok: true as const, advanced: true };
+}
+
+async function markGroupSeen(
+  pool: Pool,
+  ownerId: string,
+  groupId: string,
+  group: { name: string; session_id: string; archived: boolean },
+  input: SeenInput,
+) {
+  if (group.archived) throw crewFailure(409, archivedGroupError(group.name));
+  if (!uuidPattern.test(input.conversationId) || group.session_id !== input.conversationId)
+    return { ok: true as const, advanced: false };
+  if (!uuidPattern.test(input.messageId))
+    throw crewFailure(404, 'This message is not in this chat.');
+  const result = await pool.query(
+    `UPDATE crew_groups g SET seen_at=GREATEST(COALESCE(g.seen_at,m.created_at),m.created_at)
+     FROM messages m JOIN crew_turns ct ON ct.owner_id=m.owner_id AND ct.turn_id=m.turn_id
+     WHERE g.owner_id=$1 AND g.id=$2 AND g.archived_at IS NULL AND g.session_id=$3
+       AND m.owner_id=g.owner_id AND m.id=$4 AND m.role='assistant' AND m.hidden_at IS NULL
+       AND m.created_at<=now() AND ct.place='group' AND ct.conversation_id=$3`,
+    [ownerId, groupId, input.conversationId, input.messageId],
   );
   if (!result.rowCount) throw crewFailure(404, 'This message is not in this chat.');
   return { ok: true as const, advanced: true };

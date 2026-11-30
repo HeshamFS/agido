@@ -7,6 +7,7 @@ import { activityIn, conversationStream } from '../src/web/lib/crew-chat.ts';
 import { initialStreamState, streamReducer } from '../src/web/lib/streams.ts';
 import { createCrewRuntime } from '../src/server/crew/runtime.ts';
 import type { Pool } from 'pg';
+import { groupAddressee } from '../src/shared/crew/mentions.ts';
 
 test('live events show only in the conversation their turn is bound to', () => {
   const thread = randomUUID();
@@ -97,4 +98,29 @@ test('recalled messages are dropped when the turn has no source message', async 
     await runtime.relatedIn(null, [{ id: randomUUID(), role: 'user', text: 'Synthetic' }]),
     [],
   );
+});
+
+test('the first mentioned member answers, otherwise the replied member or the lead', () => {
+  const members = [
+    { id: 'writer', name: 'Writer' },
+    { id: 'hunter', name: 'Job Hunter' },
+    { id: 'job', name: 'Job' },
+  ];
+  const cases: Array<[string, string | null, string]> = [
+    ['@Writer tighten the second paragraph', null, 'writer'],
+    ['@Job Hunter is the Leiden post still open?', null, 'hunter'],
+    ['@job hunter, lower case', null, 'hunter'],
+    ['@Job, the short name', null, 'job'],
+    ['@writer and @Job Hunter, check the second paragraph', null, 'writer'],
+    ['@Inbox sort the mail, then @Job Hunter look', null, 'hunter'],
+    ["What's next?", null, 'lead'],
+    ['@Inbox sort the landlord mail', null, 'lead'],
+    ['mail me at someone@Writer.example', null, 'lead'],
+    ['@Writers is no member', null, 'lead'],
+    ['no mention in this reply', 'writer', 'writer'],
+    ['no mention in this reply', 'inbox', 'lead'],
+    ['@Job Hunter wins over the reply', 'writer', 'hunter'],
+  ];
+  for (const [text, replied, expected] of cases)
+    assert.equal(groupAddressee(text, members, 'lead', replied), expected, text);
 });

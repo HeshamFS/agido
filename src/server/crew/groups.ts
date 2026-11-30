@@ -10,14 +10,19 @@ import {
   type CrewGroup,
 } from '../../shared/crew/contract.ts';
 import { transaction } from '../transaction.ts';
-import { archivedError, crewFailure, missingAgentError, uuidPattern } from './admission.ts';
+import {
+  archivedError,
+  archivedGroupError,
+  crewFailure,
+  missingAgentError,
+  missingGroupError,
+  uuidPattern,
+} from './admission.ts';
 import type { AgentControls, CancelTurns } from './chats.ts';
 
 type Query = Pick<PoolClient, 'query'>;
 
-export const missingGroupError = 'This group does not exist.';
-export const archivedGroupError = (name: string) =>
-  `The group '${name}' is archived, so nothing was changed.`;
+export { archivedGroupError, missingGroupError };
 export const primaryMemberError =
   'The primary agent cannot join a group in M1: a group is made of your other agents.';
 export const staleGroupError =
@@ -116,6 +121,7 @@ async function cancelGroupTurns(
       "UPDATE approvals SET status='expired' WHERE owner_id=$1 AND status='pending' AND turn_id=ANY($2::uuid[])",
       [ownerId, cancelled],
     );
+  return cancelled;
 }
 
 export async function readGroups(pool: Pool, ownerId: string) {
@@ -245,6 +251,22 @@ export function registerGroupRoutes(
     } catch (error) {
       translate(error, input.name ?? '');
     }
+  });
+
+  app.post('/api/crew/groups/:id/stop', { bodyLimit }, async (request) => {
+    const id = groupId(request);
+    archiveGroupSchema.parse(request.body === undefined ? {} : request.body);
+    const stopped = await controls.cancelling(async (client, _threadId, cancel) => {
+      const group = (
+        await client.query<{ session_id: string }>(
+          'SELECT session_id FROM crew_groups WHERE owner_id=$1 AND id=$2 FOR SHARE',
+          [ownerId, id],
+        )
+      ).rows[0];
+      if (!group) throw crewFailure(404, missingGroupError);
+      return cancelGroupTurns(client, ownerId, group.session_id, null, cancel);
+    });
+    return { ok: true as const, stopped: stopped.length };
   });
 
   app.post('/api/crew/groups/:id/archive', { bodyLimit }, async (request) => {

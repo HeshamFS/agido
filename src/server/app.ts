@@ -1,6 +1,12 @@
 // Modified by Hesham Salama: see MODIFICATIONS.md
 import { presentationSchema, presentationText } from '../shared/presentation.ts';
-import { cardInChat, createConversationLookup, resolveChat } from './crew/chats.ts';
+import {
+  cardInChat,
+  createConversationLookup,
+  groupCardBinding,
+  groupMessageBinding,
+  resolveChat,
+} from './crew/chats.ts';
 import { projectedSql, turnAgentViewSql, visibleInSql } from './crew/bindings.ts';
 import {
   answerChoicesSchema,
@@ -127,7 +133,10 @@ const messageFields = (
    json_build_object('id',target.id,'role',target.role,'text',COALESCE(m.reply_quote,''),'isQuote',m.reply_quote IS NOT NULL)) END AS "replyTo"`;
 const chatMessageSql = (conversation: string) =>
   `NOT ${reactionReplySql('m')} AND ${visibleInSql('m.owner_id', 'm.turn_id', 'm.thread_id', conversation)}`;
-const agentQuery = z.object({ agentId: z.string().max(80).optional() });
+const agentQuery = z.object({
+  agentId: z.string().max(80).optional(),
+  groupId: z.string().max(80).optional(),
+});
 const textMessageOptions = {
   bodyLimit: 8 * 1024 * 1024,
   config: { rateLimit: { max: 120, timeWindow: '1 minute' } },
@@ -487,12 +496,7 @@ export async function createApp(dependencies: AppDependencies = {}) {
   app.get('/api/configuration', async () => publicConfiguration());
   app.get('/api/state', async (request) => {
     const thread = await activeThread(pool);
-    const chat = await resolveChat(
-      pool,
-      ownerId,
-      thread.id,
-      agentQuery.parse(request.query).agentId,
-    );
+    const chat = await resolveChat(pool, ownerId, thread.id, agentQuery.parse(request.query));
     const cleared = (
       await pool.query<{ at: string | null }>(
         `SELECT to_char(chat_cleared_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS at FROM threads WHERE id=$1 AND owner_id=$2`,
@@ -559,15 +563,16 @@ export async function createApp(dependencies: AppDependencies = {}) {
       visibleMessages.map((message) => message.turnId).filter((id) => id && !recentIds.has(id)),
     );
     const planning = dependencies.planningTasks?.();
-    const readAnchorId = chat.agent
-      ? (
-          await pool.query<{ id: string }>(
-            `SELECT id FROM messages WHERE owner_id=$1 AND id=ANY($2::uuid[]) AND role='assistant' AND hidden_at IS NULL
+    const readAnchorId =
+      chat.agent || chat.group
+        ? (
+            await pool.query<{ id: string }>(
+              `SELECT id FROM messages WHERE owner_id=$1 AND id=ANY($2::uuid[]) AND role='assistant' AND hidden_at IS NULL
              ORDER BY created_at DESC,id DESC LIMIT 1`,
-            [ownerId, visibleMessages.map((message) => message.id)],
-          )
-        ).rows[0]?.id
-      : undefined;
+              [ownerId, visibleMessages.map((message) => message.id)],
+            )
+          ).rows[0]?.id
+        : undefined;
     return {
       threadId: thread.id,
       conversationId: chat.conversationId,
@@ -576,7 +581,7 @@ export async function createApp(dependencies: AppDependencies = {}) {
       ...(recovery ? { chatRecovery: recovery } : {}),
       tasks: await dependencies.taskLedger?.(
         undefined,
-        chat.agent ? chat.conversationId : undefined,
+        chat.agent || chat.group ? chat.conversationId : undefined,
       ),
       hasEarlierMessages,
       hiddenMessageCount: hiddenMessages.rows[0]!.count,
@@ -592,11 +597,11 @@ export async function createApp(dependencies: AppDependencies = {}) {
     };
   });
   app.get('/api/messages/search', async (request) => {
-    const { q, agentId } = agentQuery
+    const { q, agentId, groupId } = agentQuery
       .extend({ q: z.string().trim().min(1).max(200) })
       .parse(request.query);
     const thread = await activeThread(pool);
-    const chat = await resolveChat(pool, ownerId, thread.id, agentId);
+    const chat = await resolveChat(pool, ownerId, thread.id, { agentId, groupId });
     const { rows } = await pool.query(
       `SELECT ${messageFields('$4::uuid')},ts_headline('english',m.text,websearch_to_tsquery('english',$3),'StartSel="", StopSel="", MaxWords=35, MinWords=15, ShortWord=0') AS snippet
        FROM messages m ${replyTargetJoin('$4::uuid')}
@@ -638,12 +643,7 @@ export async function createApp(dependencies: AppDependencies = {}) {
   app.get('/api/messages/around/:id', async (request) => {
     const { id } = z.object({ id: z.uuid() }).parse(request.params);
     const thread = await activeThread(pool);
-    const chat = await resolveChat(
-      pool,
-      ownerId,
-      thread.id,
-      agentQuery.parse(request.query).agentId,
-    );
+    const chat = await resolveChat(pool, ownerId, thread.id, agentQuery.parse(request.query));
     const hit = (
       await pool.query(
         `SELECT m.created_at FROM messages m WHERE m.id=$1 AND m.owner_id=$2 AND m.thread_id=$3 AND m.hidden_at IS NULL AND ${chatMessageSql('$4::uuid')}`,
@@ -671,7 +671,7 @@ export async function createApp(dependencies: AppDependencies = {}) {
         new Error('This conversation has been reset. Reload it before continuing.'),
         { statusCode: 409 },
       );
-    const chat = await resolveChat(pool, ownerId, thread.id, query.agentId);
+    const chat = await resolveChat(pool, ownerId, thread.id, query);
     const rows = await pool.query(
       `SELECT ${messageFields('$5::uuid')} FROM messages m
       ${replyTargetJoin('$5::uuid')}
@@ -686,11 +686,17 @@ export async function createApp(dependencies: AppDependencies = {}) {
     } satisfies MessageHistoryPage;
   });
   app.post<{ Params: { id: string } }>('/api/messages/:id/reaction', async (request) => {
-    const { reaction, agentId } = agentQuery
+    const { reaction, agentId, groupId } = agentQuery
       .extend({ reaction: z.string().max(64).refine(isMessageReaction).nullable() })
       .strict()
       .parse(request.body);
-    const chat = await resolveChat(pool, ownerId, (await activeThread(pool)).id, agentId);
+    const chat = await resolveChat(
+      pool,
+      ownerId,
+      (await activeThread(pool)).id,
+      { agentId, groupId },
+      groupId !== undefined,
+    );
     const react =
       dependencies.reactToMessage ??
       ((
@@ -703,7 +709,7 @@ export async function createApp(dependencies: AppDependencies = {}) {
     return react(
       z.uuid().parse(request.params.id),
       reaction,
-      publicConfiguration().llmReady,
+      !chat.group && publicConfiguration().llmReady,
       'web',
       { conversationId: chat.conversationId, agentId: chat.agent?.id },
     );
@@ -728,11 +734,17 @@ export async function createApp(dependencies: AppDependencies = {}) {
   const cardInteractions = createCardInteractions(pool, ownerId);
   app.post('/api/interactions/:id/select', async (request, reply) => {
     const { id } = z.object({ id: z.uuid() }).parse(request.params);
-    const { optionIds, agentId } = agentQuery
+    const { optionIds, agentId, groupId } = agentQuery
       .extend({ optionIds: z.array(z.string().min(1)).min(1).max(6) })
       .strict()
       .parse(request.body);
-    const chat = await resolveChat(pool, ownerId, (await activeThread(pool)).id, agentId, true);
+    const chat = await resolveChat(
+      pool,
+      ownerId,
+      (await activeThread(pool)).id,
+      { agentId, groupId },
+      true,
+    );
     if (!publicConfiguration().llmReady)
       return reply.code(503).send({
         error: 'Choose a model in Models before sending a message.',
@@ -742,6 +754,9 @@ export async function createApp(dependencies: AppDependencies = {}) {
       await lockThread(client);
       if (!(await cardInChat(client, ownerId, chat, id)))
         return { ok: false as const, code: 'not_found' as const, status: undefined };
+      const binding = chat.group
+        ? await groupCardBinding(client, ownerId, chat.conversationId, id)
+        : chat.binding;
       const outcome = await cardInteractions.selectInteraction(client, id, optionIds);
       if (!outcome.ok) return outcome;
       if (outcome.alreadySelected) return outcome;
@@ -751,7 +766,9 @@ export async function createApp(dependencies: AppDependencies = {}) {
         questionAnswer: { choiceIds: outcome.selected.map((opt) => opt.id) },
         channel: 'web',
         client,
-        ...(chat.sessionId ? { sessionId: chat.sessionId, binding: chat.binding } : {}),
+        ...(chat.sessionId
+          ? { sessionId: chat.sessionId, conversationId: chat.conversationId, binding }
+          : {}),
       });
       return { ...outcome, submitted };
     }, pool);
@@ -819,11 +836,11 @@ export async function createApp(dependencies: AppDependencies = {}) {
       pool,
       ownerId,
       (await activeThread(pool)).id,
-      input.agentId,
+      { agentId: input.agentId, groupId: input.groupId },
       true,
     );
     const clientMessageId = input.clientMessageId ?? randomUUID();
-    if (chat.agent && input.text.trim().toLowerCase() === '/clear')
+    if ((chat.agent || chat.group) && input.text.trim().toLowerCase() === '/clear')
       throw Object.assign(new Error('Use /clear in the main chat. It clears every chat.'), {
         statusCode: 400,
       });
@@ -885,7 +902,22 @@ export async function createApp(dependencies: AppDependencies = {}) {
         cardChoice: input.cardChoice,
         approvalAnswer: input.approvalAnswer,
         stopSignal: arrival,
-        ...(chat.sessionId ? { sessionId: chat.sessionId, binding: chat.binding } : {}),
+        ...(chat.group
+          ? {
+              sessionId: chat.conversationId,
+              conversationId: chat.conversationId,
+              address: (client: PoolClient, replyToMessageId?: string) =>
+                groupMessageBinding(
+                  client,
+                  ownerId,
+                  chat.conversationId,
+                  input.text,
+                  replyToMessageId,
+                ),
+            }
+          : chat.sessionId
+            ? { sessionId: chat.sessionId, binding: chat.binding }
+            : {}),
       },
     );
     return {

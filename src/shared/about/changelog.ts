@@ -12,6 +12,7 @@ export const changelog: ChangelogEntry[] = [
       'Schedules can run as an agent: add a schedule in the agent’s editor and each run uses that agent’s persona, scope and model, with its report and approval cards in the agent’s chat. An agent with a schedule cannot be archived until the schedule is moved.',
       'The Crew page makes groups of 2 to 6 agents with a lead, renames them, changes their members or lead and archives them. An agent that leads a group cannot be archived until you pick a new lead, and archiving any other member takes it out of its groups.',
       'Agents can pass notes to each other: a note shows as “From Writer” in the receiving agent’s chat, carries no permission, can only be answered with a note or a message to you, and an exchange stops after 4 notes.',
+      'Groups answer by mention: the first member you mention with @Name answers, otherwise the lead, one message at a time in the order you wrote. Nothing in a group asks for approval, signs in or pays: such work is refused with a pointer to the agent’s own chat, and words to one member never let another act. The group chat page comes next.',
     ],
   },
   {

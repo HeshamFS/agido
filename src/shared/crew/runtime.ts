@@ -11,4 +11,5 @@ export interface RuntimeAgent {
   scope: CrewScope;
   archived?: boolean;
   roster: Array<{ name: string; role: string }>;
+  group?: { name: string; lead: string; members: Array<{ name: string; role: string }> };
 }

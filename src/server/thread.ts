@@ -247,6 +247,7 @@ interface SubmitUserMessageOptions {
   sessionId?: string;
   conversationId?: string;
   binding?: TurnBinding;
+  address?: (client: PoolClient, replyToMessageId?: string) => Promise<TurnBinding>;
   chatClearedAt?: string | null;
   threadId?: string;
   sourceId?: string;
@@ -982,6 +983,12 @@ export async function submitUserMessage(
       if (prior) return { threadId: thread.id, turnId: prior.id, messageId: prior.message_id };
     }
     await messageIntakeSignal(stop, { ...options, threadId: thread.id }, client);
+    if (options.address)
+      options = {
+        ...options,
+        binding: await options.address(client, options.replyToMessageId),
+        address: undefined,
+      };
     await assertReplyTarget(client, thread.id, options.replyToMessageId, false, [
       options.binding?.conversationId ?? options.conversationId ?? thread.id,
     ]);
@@ -1133,7 +1140,18 @@ export async function submitUserMessage(
         startAfter,
       ],
     );
-    await bindTurn(client, ownerId, turnId, question ? undefined : options.binding);
+    await bindTurn(
+      client,
+      ownerId,
+      turnId,
+      question &&
+        !(
+          options.binding?.place === 'group' &&
+          question.session_id === options.binding.conversationId
+        )
+        ? undefined
+        : options.binding,
+    );
     if (taskTarget) await taskTarget.record(turnId);
     if (live) {
       await confirmAction?.close(client, sessionId, turnId);
