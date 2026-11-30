@@ -73,6 +73,7 @@ interface Acting {
   scope: CrewScope;
   place: CrewPlace;
   archived: boolean;
+  delegated: boolean;
 }
 
 type Need =
@@ -124,6 +125,9 @@ export function actionNeed(action: string, args: Record<string, unknown>): Need 
   return 'unmapped';
 }
 
+export const delegatedPaymentError = (name: string) =>
+  `This needs a payment. Ask ${name} in its own chat to do it there.`;
+
 export const approvalPlaceError = (name: string) =>
   `This needs your approval: ask in ${name}'s own chat.`;
 
@@ -161,10 +165,12 @@ export function createCrewGuard(pool: Pool, ownerId: string, readers: CrewGuardR
         scope: unknown;
         archived: boolean | null;
         activated: boolean;
+        delegated: boolean;
       }>(
         `SELECT ct.turn_id IS NOT NULL AS bound,ct.agent_id,ct.place,ca.name,ca.is_primary,ca.scope,
            ca.archived_at IS NOT NULL AS archived,
-           EXISTS (SELECT 1 FROM crew_activation WHERE owner_id=$1) AS activated
+           EXISTS (SELECT 1 FROM crew_activation WHERE owner_id=$1) AS activated,
+           COALESCE(ct.place='task' AND ct.origin_conversation_id IS NOT NULL,false) AS delegated
          FROM (SELECT 1) one
          LEFT JOIN crew_turns ct ON ct.owner_id=$1 AND ct.turn_id=$2
          LEFT JOIN crew_agents ca ON ca.owner_id=ct.owner_id AND ca.id=ct.agent_id`,
@@ -190,6 +196,7 @@ export function createCrewGuard(pool: Pool, ownerId: string, readers: CrewGuardR
       scope: readScope(row.scope),
       place: row.place ?? 'legacy',
       archived: Boolean(row.archived ?? true),
+      delegated: row.delegated,
     };
   }
 
@@ -202,8 +209,10 @@ export function createCrewGuard(pool: Pool, ownerId: string, readers: CrewGuardR
         scope: unknown;
         place: CrewPlace;
         archived: boolean;
+        delegated: boolean;
       }>(
-        `SELECT ca.id,ca.name,ca.is_primary,ca.scope,ct.place,ca.archived_at IS NOT NULL AS archived
+        `SELECT ca.id,ca.name,ca.is_primary,ca.scope,ct.place,ca.archived_at IS NOT NULL AS archived,
+           (ct.place='task' AND ct.origin_conversation_id IS NOT NULL) AS delegated
          FROM tasks t
          JOIN crew_turns ct ON ct.owner_id=t.owner_id AND ct.turn_id=t.turn_id
          JOIN crew_agents ca ON ca.owner_id=ct.owner_id AND ca.id=ct.agent_id
@@ -412,8 +421,13 @@ export function createCrewGuard(pool: Pool, ownerId: string, readers: CrewGuardR
         ),
       ...(requestPayment && {
         requestPayment: (turn, input, show, admit) =>
-          admitted(turn.turnId, groupCheck('payments', 'a payment'), () =>
-            requestPayment(turn, input, show, admit),
+          admitted(
+            turn.turnId,
+            (agent) =>
+              agent.delegated && !agent.archived
+                ? delegatedPaymentError(agent.name)
+                : groupCheck('payments', 'a payment')(agent),
+            () => requestPayment(turn, input, show, admit),
           ),
       }),
       ...(manageApps && {

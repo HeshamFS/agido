@@ -6,7 +6,7 @@ import { logFailure } from '../failure-log.ts';
 import { transaction } from '../transaction.ts';
 import { archivedError, crewFailure, missingAgentError, uuidPattern } from './admission.ts';
 import { admitAgent } from './admission.ts';
-import { visibleInSql, type TurnBinding } from './bindings.ts';
+import { boundToSql, visibleInSql, type TurnBinding } from './bindings.ts';
 
 type Query = Pick<PoolClient, 'query'>;
 
@@ -305,7 +305,16 @@ export async function reactionWakes(
   messageId: string,
   source: { conversationId?: string; agentId?: string },
 ) {
-  if (!source.agentId) return true;
+  if (!source.agentId)
+    return Boolean(
+      (
+        await client.query(
+          `SELECT 1 FROM messages m WHERE m.owner_id=$1 AND m.id=$2
+             AND ${boundToSql('m.owner_id', 'm.turn_id', 'm.thread_id', 'm.thread_id')}`,
+          [ownerId, messageId],
+        )
+      ).rowCount,
+    );
   const agent = (
     await client.query<{
       name: string;
@@ -328,4 +337,32 @@ export async function reactionWakes(
     conversationId: agent.session_id,
   });
   return true;
+}
+
+export const paymentChatError = (name: string | null) =>
+  `This payment belongs to ${name ? `${name}'s chat` : 'another chat'}: open it there. Nothing was entered.`;
+
+export async function paymentChatRefusal(
+  client: Query,
+  ownerId: string,
+  turnId: string,
+  agentId: string | undefined,
+) {
+  if (agentId !== undefined && !uuidPattern.test(agentId)) return paymentChatError(null);
+  const row = (
+    await client.query<{ shown: boolean; name: string | null }>(
+      `SELECT (ct.turn_id IS NOT NULL OR NOT EXISTS (SELECT 1 FROM crew_activation ca2 WHERE ca2.owner_id=u.owner_id))
+         AND COALESCE(ct.conversation_id,u.thread_id) IS NOT DISTINCT FROM
+           CASE WHEN $3::uuid IS NULL THEN u.thread_id
+             ELSE (SELECT CASE WHEN a.is_primary THEN u.thread_id ELSE a.session_id END FROM crew_agents a
+               WHERE a.owner_id=u.owner_id AND a.id=$3::uuid AND a.archived_at IS NULL) END AS shown,
+         ca.name
+       FROM turns u
+       LEFT JOIN crew_turns ct ON ct.owner_id=u.owner_id AND ct.turn_id=u.id
+       LEFT JOIN crew_agents ca ON ca.owner_id=ct.owner_id AND ca.id=ct.agent_id AND NOT ca.is_primary
+       WHERE u.owner_id=$1 AND u.id=$2`,
+      [ownerId, turnId, agentId ?? null],
+    )
+  ).rows[0];
+  return row?.shown ? undefined : paymentChatError(row?.name ?? null);
 }

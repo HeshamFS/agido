@@ -1,8 +1,17 @@
 import type { PoolClient } from 'pg';
 import { archivedError, crewFailure } from './admission.ts';
 import { unboundTurnError, type TurnBinding } from './bindings.ts';
+import { ensureChatSession } from './chats.ts';
 
 type Query = Pick<PoolClient, 'query'>;
+
+export const primaryDelegationError =
+  'The primary runs this itself; start the task without an agent.';
+export const delegationPlaceError =
+  'Only the primary agent in the main chat can start work for another agent. Nothing was started.';
+export const keyedTaskError = 'A task with this key belongs to another agent. Nothing was started.';
+export const unknownDelegateError = (name: string) =>
+  `No active agent is called ${name}. Nothing was started.`;
 
 interface Acting {
   bound: boolean;
@@ -14,6 +23,9 @@ interface Acting {
   is_primary: boolean | null;
   archived: boolean;
   chat: boolean;
+  thread_id: string;
+  main: boolean;
+  proactive: boolean;
 }
 
 async function actingTurn(client: Query, ownerId: string, turnId: string) {
@@ -22,7 +34,8 @@ async function actingTurn(client: Query, ownerId: string, turnId: string) {
       `SELECT ct.turn_id IS NOT NULL AS bound,EXISTS (SELECT 1 FROM crew_activation a WHERE a.owner_id=u.owner_id) AS activated,
          ct.agent_id,ct.place,ct.conversation_id,ca.name,ca.is_primary,ca.archived_at IS NOT NULL AS archived,
          (u.session_id=u.thread_id OR EXISTS (SELECT 1 FROM crew_sessions cs
-           WHERE cs.owner_id=u.owner_id AND cs.session_id=u.session_id AND cs.kind='chat')) AS chat
+           WHERE cs.owner_id=u.owner_id AND cs.session_id=u.session_id AND cs.kind='chat')) AS chat,
+         u.thread_id,u.session_id=u.thread_id AS main,u.proactive
        FROM turns u
        LEFT JOIN crew_turns ct ON ct.owner_id=u.owner_id AND ct.turn_id=u.id
        LEFT JOIN crew_agents ca ON ca.owner_id=ct.owner_id AND ca.id=ct.agent_id
@@ -46,7 +59,7 @@ export async function crewTaskRules(
   client: Query,
   ownerId: string,
   turnId: string,
-  request: { action: string; id?: string; ids?: string[] },
+  request: { action: string; id?: string; ids?: string[]; agent?: string; key?: string },
 ) {
   const acting = await actingTurn(client, ownerId, turnId);
   if (!acting || (acting.activated && !acting.bound)) throw crewFailure(409, unboundTurnError);
@@ -67,8 +80,43 @@ export async function crewTaskRules(
     if (named.some((id) => !owned.has(id)))
       throw crewFailure(403, `${name} can work only on its own tasks. Nothing was changed.`);
   }
+  let delegate: string | undefined;
+  if (request.action === 'start' && request.agent !== undefined) {
+    if (agentId || !acting.main || acting.place !== 'chat' || acting.proactive)
+      throw crewFailure(403, delegationPlaceError);
+    const target = (
+      await client.query<{ id: string; is_primary: boolean }>(
+        'SELECT id,is_primary FROM crew_agents WHERE owner_id=$1 AND archived_at IS NULL AND lower(name)=lower($2)',
+        [ownerId, request.agent],
+      )
+    ).rows[0];
+    if (!target) throw crewFailure(404, unknownDelegateError(request.agent));
+    if (target.is_primary) throw crewFailure(400, primaryDelegationError);
+    delegate = target.id;
+  }
+  if (request.action === 'start' && request.key !== undefined) {
+    const keyed = (
+      await client.query<{ agent_id: string | null; origin: string | null }>(
+        `SELECT CASE WHEN ca.is_primary THEN NULL ELSE ct.agent_id END AS agent_id,
+           ct.origin_conversation_id AS origin
+         FROM tasks t
+         LEFT JOIN crew_turns ct ON ct.owner_id=t.owner_id AND ct.turn_id=t.turn_id
+         LEFT JOIN crew_agents ca ON ca.owner_id=ct.owner_id AND ca.id=ct.agent_id
+         WHERE t.owner_id=$1 AND t.activity_key=$2`,
+        [ownerId, `${acting.thread_id}:${request.key}`],
+      )
+    ).rows[0];
+    const owner = delegate ?? agentId;
+    if (
+      keyed &&
+      ((keyed.agent_id ?? null) !== owner ||
+        (delegate !== undefined && keyed.origin !== acting.thread_id))
+    )
+      throw crewFailure(409, keyedTaskError);
+  }
   return {
     chat,
+    delegate,
     async visible<T extends { id: string }>(tasks: T[]) {
       if (!agentId) return tasks;
       const owned = await ownedTasks(
@@ -87,8 +135,25 @@ export async function crewTaskStart(
   ownerId: string,
   turnId: string,
   taskId: string,
+  delegate?: string,
 ): Promise<TurnBinding | undefined> {
   const acting = await actingTurn(client, ownerId, turnId);
+  if (delegate) {
+    if (!acting) throw crewFailure(409, unboundTurnError);
+    const agent = await ensureChatSession(client, ownerId, delegate);
+    if (agent.archived_at)
+      throw crewFailure(409, `${archivedError(agent.name)} Nothing was started.`);
+    await client.query(
+      "INSERT INTO crew_sessions(session_id,owner_id,agent_id,kind) VALUES($1,$2,$3,'task')",
+      [taskId, ownerId, delegate],
+    );
+    return {
+      agentId: delegate,
+      place: 'task',
+      conversationId: agent.session_id!,
+      originConversationId: acting.thread_id,
+    };
+  }
   if (!acting?.agent_id || acting.is_primary || !acting.conversation_id) return undefined;
   await client.query(
     "INSERT INTO crew_sessions(session_id,owner_id,agent_id,kind) VALUES($1,$2,$3,'task')",
