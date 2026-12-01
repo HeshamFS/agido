@@ -5,6 +5,12 @@ export interface ChangelogEntry {
 
 export const changelog: ChangelogEntry[] = [
   {
+    date: '2026-12-01',
+    changes: [
+      'Updated to Nod 0.10.4: fewer unexplained chat failures, checkout amounts rechecked before a card is used, and Dismiss on a question or card that stops only that chat’s work. Toggles, checkboxes and selects in the browser still go through the approval check.',
+    ],
+  },
+  {
     date: '2026-11-30',
     changes: [
       'A task an agent starts while doing work handed to it from the main chat counts as handed-over work too, so it cannot ask for a payment either; ask the agent in its own chat.',
