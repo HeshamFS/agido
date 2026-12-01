@@ -60,6 +60,7 @@ Secret scanning skips its generic keyword check in tests and fixtures. Known key
 | If you change                           | Also run                                                                                                                                      |
 | --------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
 | `desktop/`                              | `pnpm run desktop:test`                                                                                                                       |
+| Windows desktop code or the installer   | CI started by hand on your branch. See [Test on Windows runners](/windows/runners/#run-ci-on-your-branch).                                    |
 | `deployment/self-host/`                 | The server and standalone bundle checks in [Self-host bundle](https://github.com/n8n-io/nod/blob/main/.github/workflows/self-host-bundle.yml) |
 | `evals/`                                | `pnpm --dir evals run check` and `pnpm --dir evals test`                                                                                      |
 | Docs site pages, configuration, or code | `pnpm --dir docs build`                                                                                                                       |

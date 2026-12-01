@@ -211,6 +211,60 @@ export async function cardInChat(client: Query, ownerId: string, chat: CrewChat,
   );
 }
 
+export async function messageBoundToChat(
+  client: Query,
+  ownerId: string,
+  chat: CrewChat,
+  messageId: string,
+) {
+  if (chat.binding) await admitAgent(client, ownerId, chat.binding);
+  return Boolean(
+    (
+      await client.query(
+        `SELECT 1 FROM messages m WHERE m.owner_id=$1 AND m.id=$2
+           AND ${boundToSql('m.owner_id', 'm.turn_id', 'm.thread_id', '$3::uuid')}`,
+        [ownerId, messageId, chat.conversationId],
+      )
+    ).rowCount,
+  );
+}
+
+export async function cardBoundToChat(
+  client: Query,
+  ownerId: string,
+  chat: CrewChat,
+  cardId: string,
+) {
+  const card = (
+    await client.query<{ message_id: string }>(
+      'SELECT message_id FROM card_interactions WHERE owner_id=$1 AND id=$2',
+      [ownerId, cardId],
+    )
+  ).rows[0];
+  return Boolean(card && (await messageBoundToChat(client, ownerId, chat, card.message_id)));
+}
+
+export async function dismissedTurns(
+  client: Query,
+  ownerId: string,
+  chat: CrewChat,
+  messageId: string,
+) {
+  if (!chat.group) return undefined;
+  const { rows } = await client.query<{ id: string }>(
+    `SELECT u.id FROM messages m
+     JOIN crew_turns asking ON asking.owner_id=m.owner_id AND asking.turn_id=m.turn_id
+       AND asking.place='group' AND asking.conversation_id=$3
+     JOIN crew_turns ct ON ct.owner_id=asking.owner_id AND ct.place='group'
+       AND ct.agent_id=asking.agent_id AND ct.conversation_id=$3
+     JOIN turns u ON u.id=ct.turn_id AND u.owner_id=ct.owner_id
+     WHERE m.owner_id=$1 AND m.id=$2 AND u.status IN ('queued','running','waiting')
+     ORDER BY u.created_at,u.id`,
+    [ownerId, messageId, chat.conversationId],
+  );
+  return rows.map((row) => row.id);
+}
+
 export function createConversationLookup(pool: Pool, ownerId: string) {
   const known = new Map<string, string[]>();
   async function conversations(turnIds: string[]) {

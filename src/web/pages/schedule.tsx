@@ -18,12 +18,17 @@ import { scheduleDate, scheduleLabel } from '../lib/schedules';
 import { useDateFormat } from '../lib/date-format';
 import { DeletePlan } from '../components/delete-plan';
 import { LiveLine } from '../components/live-line';
+import { describeModelFailure } from '../../shared/model-quota';
+import { ModelFailureInline } from '../components/model-failure';
 import { MessageText } from '../components/message';
 import { PauseSwitch, ScheduleEditor, useDirectChange } from '../components/plan-controls';
 import { Button, Loading, Notice } from '../components/ui';
 import { money } from '../lib/money';
 import { focusMessageInItsChat } from '../lib/crew-focus';
 import { ScheduleCost, ScheduleModel } from '../components/model-choices';
+
+const focusMessage = (messageId: string, failed: (reason: string) => void) =>
+  void focusMessageInItsChat(messageId).then((reason) => reason && failed(reason));
 
 export function ScheduleRow({
   schedule,
@@ -69,7 +74,8 @@ export function ScheduleRow({
         : !lastRun || (item.runId !== lastRun.id && item.since > lastRun.createdAt)),
   );
   const activeStatus = live ? 'running' : activeRun?.status;
-  const questionMessageId = activeStatus === 'waiting' ? activeRun?.questionMessageId : null;
+  const questionMessageId =
+    activeStatus === 'waiting' ? (activeRun?.questionMessageId ?? null) : null;
   const runLabel = starting
     ? 'Starting…'
     : activeStatus
@@ -192,7 +198,6 @@ export function ScheduleRow({
       : null,
     schedule.timeZone !== dateFormat.timeZone ? schedule.timeZone : null,
   ].filter(Boolean);
-  const focusQuestion = () => questionMessageId && void focusMessageInItsChat(questionMessageId);
   return (
     <article
       className="schedule-row"
@@ -230,7 +235,7 @@ export function ScheduleRow({
                 className="task-status"
                 data-status="needs_you"
                 aria-label={`Open the question for ${schedule.title}`}
-                onClick={focusQuestion}
+                onClick={() => focusMessage(questionMessageId, setRunError)}
               >
                 <MessageCircle size={12} aria-hidden="true" />
                 Needs your input
@@ -263,7 +268,7 @@ export function ScheduleRow({
           aria-busy={starting}
           aria-live="polite"
           onClick={() => {
-            if (questionMessageId) focusQuestion();
+            if (questionMessageId) focusMessage(questionMessageId, setRunError);
             else void runNow();
           }}
         >
@@ -334,7 +339,13 @@ export function ScheduleRow({
               </Button>
               <DeletePlan id={schedule.id} title={schedule.title} />
             </div>
-            {showRuns && <ScheduleRuns schedule={schedule} resultTurnId={resultTurnId} />}
+            {showRuns && (
+              <ScheduleRuns
+                schedule={schedule}
+                resultTurnId={resultTurnId}
+                questionMessageId={questionMessageId}
+              />
+            )}
           </div>
         </div>
       </div>
@@ -371,7 +382,12 @@ function ScheduleRunLine({
           {statusLabels[run.status]}
         </span>
         <span className="schedule-run-preview">
-          {run.error ?? run.messagePreview ?? run.observation?.summary ?? ''}
+          {(() => {
+            const failure = run.error ? describeModelFailure(run.error) : undefined;
+            return failure
+              ? `${failure.title} — ${failure.guidance}`
+              : (run.error ?? run.messagePreview ?? run.observation?.summary ?? '');
+          })()}
         </span>
         <span className="schedule-run-cost">
           {typeof run.costUsd === 'number' ? money(run.costUsd) : ''}
@@ -381,8 +397,17 @@ function ScheduleRunLine({
   );
 }
 
-function ScheduleRunDetail({ run, id }: { run: ScheduleRun; id: string }) {
+function ScheduleRunDetail({
+  run,
+  id,
+  questionMessageId,
+}: {
+  run: ScheduleRun;
+  id: string;
+  questionMessageId: string | null;
+}) {
   const dateFormat = useDateFormat();
+  const [focusError, setFocusError] = useState('');
   const date = (value: string) => scheduleDate(value, run.timeZone, dateFormat);
   const text = run.messageText ?? run.messagePreview ?? '';
   const facts = [
@@ -399,13 +424,36 @@ function ScheduleRunDetail({ run, id }: { run: ScheduleRun; id: string }) {
     >
       <div className="schedule-run-detail-heading">
         <time dateTime={run.scheduledFor}>{date(run.scheduledFor)}</time>
-        <span className="task-status" data-status={run.status}>
-          <StatusIcon status={run.status} />
-          {statusLabels[run.status]}
-        </span>
+        {questionMessageId ? (
+          <button
+            type="button"
+            className="task-status"
+            data-status={run.status}
+            aria-label={`Open the question for ${run.title}`}
+            onClick={() => focusMessage(questionMessageId, setFocusError)}
+          >
+            <StatusIcon status={run.status} />
+            {statusLabels[run.status]}
+          </button>
+        ) : (
+          <span className="task-status" data-status={run.status}>
+            <StatusIcon status={run.status} />
+            {statusLabels[run.status]}
+          </span>
+        )}
       </div>
       {facts.length > 0 && <p className="saved-plan-note">{facts.join(' · ')}</p>}
-      {run.error && <p className="schedule-run-error">{run.error}</p>}
+      {run.error &&
+        (() => {
+          const failure = describeModelFailure(run.error);
+          return failure ? (
+            <div className="schedule-run-error">
+              <ModelFailureInline failure={failure} />
+            </div>
+          ) : (
+            <p className="schedule-run-error">{run.error}</p>
+          );
+        })()}
       {run.observation && (
         <p className="saved-plan-note">
           {run.observation.status === 'verified' ? run.observation.value : 'Source unavailable'} ·{' '}
@@ -427,22 +475,25 @@ function ScheduleRunDetail({ run, id }: { run: ScheduleRun; id: string }) {
           variant="ghost"
           size="sm"
           className="schedule-run-files"
-          onClick={() =>
-            window.dispatchEvent(
-              new CustomEvent('nod:focus-message', {
-                detail: { messageId: run.attachmentMessageId },
-              }),
-            )
-          }
+          onClick={() => focusMessage(run.attachmentMessageId!, setFocusError)}
         >
           Show files in chat
         </Button>
       )}
+      {focusError && <Notice>{focusError}</Notice>}
     </section>
   );
 }
 
-function ScheduleRuns({ schedule, resultTurnId }: { schedule: Schedule; resultTurnId?: string }) {
+function ScheduleRuns({
+  schedule,
+  resultTurnId,
+  questionMessageId,
+}: {
+  schedule: Schedule;
+  resultTurnId?: string;
+  questionMessageId: string | null;
+}) {
   const history = useScheduleHistory(schedule.id);
   const [selectedId, setSelectedId] = useState<string>();
   const detailId = useId();
@@ -458,7 +509,7 @@ function ScheduleRuns({ schedule, resultTurnId }: { schedule: Schedule; resultTu
       <h3>Runs</h3>
       {history.error && (
         <Notice>
-          Could not load runs.{' '}
+          Could not load runs. {history.error}{' '}
           <Button
             variant="ghost"
             size="sm"
@@ -498,7 +549,11 @@ function ScheduleRuns({ schedule, resultTurnId }: { schedule: Schedule; resultTu
               </Button>
             )}
           </div>
-          <ScheduleRunDetail run={selected} id={detailId} />
+          <ScheduleRunDetail
+            run={selected}
+            id={detailId}
+            questionMessageId={selected.id === schedule.activeRun?.runId ? questionMessageId : null}
+          />
         </div>
       )}
     </section>
@@ -533,8 +588,9 @@ function useScheduleHistory(scheduleId: string) {
       );
       if (!controller.signal.aborted)
         setEarlier({ runs: [...runs, ...next.runs], nextCursor: next.nextCursor });
-    } catch {
-      if (!controller.signal.aborted) setEarlierError('Could not load earlier runs.');
+    } catch (cause) {
+      if (!controller.signal.aborted)
+        setEarlierError(`Could not load earlier runs. ${errorMessage(cause)}`);
     } finally {
       if (!controller.signal.aborted) setLoadingEarlier(false);
     }

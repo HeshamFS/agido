@@ -6,7 +6,6 @@ This repository is a modified version of [Nod](https://github.com/n8n-io/nod) by
 
 - `NOTICE`: added the modifications section.
 - `README.md`: added a note that this repository is an independent fork and that the README was changed.
-- `scripts/test-integration.mjs`: on Windows, start the build through `cmd.exe` so the runner works with a pnpm shim (upstream issue n8n-io/nod#1647, PR n8n-io/nod#1648).
 - `docs/src/content/docs/deploy/server-operations.md`: documented how a backup script reports its result to Settings, and that the crew upgrade is the one documented rollback exception for installations that use the bundled PostgreSQL service, and that an external database rolls back through its own restore procedure.
 - `deployment/self-host/bundle.mjs`: every bundle also carries `crew-quiesce.sql`.
 - `docs/astro.config.mjs`: added the Agido section to the docs sidebar.
@@ -81,6 +80,18 @@ This repository is a modified version of [Nod](https://github.com/n8n-io/nod) by
 - `src/server/thread.ts`: when a cancellation decides which waiting requests to withdraw, a later turn of another group member no longer counts as superseding.
 - `src/server/card-interactions.ts`: in a group, a new message closes and a finished turn fulfills only the cards of its own member.
 - `src/server/thread.ts`: a retried message ID counts as a retry only when the stored message is visible in the requested conversation; a finished turn fulfills only its own member's group cards; cancelling listed turns clears a browser only for a turn that was running or waiting and while no other turn in that session is still running or waiting.
+- `src/runtime/tools.ts`: a `select`, `check` or `uncheck` step, and a click on a checkbox, radio or switch, always goes through the trust check, also on a page with no known form submit (upstream n8n-io/nod#1708 skips it).
+- `tests/agent-guard.test.ts`: the browser trust-check cases expect a check for `select`, `check`, `uncheck` and a switch click on a page with no known form submit.
+- `src/server/app.ts`: Dismiss of a question or card takes the chat it was sent from, refuses a message or card whose own conversation is not that chat (a delegated task's question shown in the main chat is dismissed only in the agent's chat) and a dismiss from an archived agent's or group's chat, in a group cancels and expires the approvals of only the asking member's work, and clears a stopped browser through the thread's stopped-browser cleanup.
+- `src/server/thread.ts`: a cancellation of listed turns can also keep the withdraw to the asking turns (`withdrawWholeRequest: false`).
+- `src/server/schedules.ts`: the paused-model skip that reports once per outage checks the run's agent model and counts only a model failure of a run under the schedule's current assignment.
+- `src/server/composition.ts`: the crew trust wrapper passes the trust check's response schema to the trust model.
+- `src/web/pages/chat.tsx`: Dismiss sends the agent or group chat it was sent from; a group chat's composer never treats `/clear` as ready without a model.
+- `src/web/pages/schedule.tsx`: every link to a run's question or attachment opens the chat of the agent whose run it is, and says so when that chat was closed by Start fresh.
+- `src/server/app.ts`: the state read returns the phone offer only in the main chat.
+- `src/web/components/message.tsx`: a delegated agent's question or choice card shown in the main chat offers a link to the agent's chat in place of Dismiss.
+- `src/web/components/answer-choices.tsx`: a question can show another control in place of Dismiss.
+- `src/web/components/presentation-cards.tsx`: a card's pick can show another control in place of Dismiss.
 
 ## Removed
 

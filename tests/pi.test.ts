@@ -10032,6 +10032,7 @@ test('ChatGPT discovery preserves account visibility and reasoning controls thro
 test('OpenAI discovery keeps the provider reason and only permits the model-list scope exception', async () => {
   const { createPiModelBackend } = await import('../src/providers/pi/models.ts');
   const { openAIBaseUrl, openAIRequestError } = await import('../src/providers/openai/api.ts');
+  const { openAIModels } = await import('../src/providers/pi/model-catalog.ts');
   const geography = 'Attempted to access resource from outside project geography EU';
   const key = 'fixture-"error-key';
   for (const status of [401, 403, 429, 503]) {
@@ -10067,6 +10068,10 @@ test('OpenAI discovery keeps the provider reason and only permits the model-list
     if (scopes === 'api.model.read') {
       const fallback = await models;
       assert.ok(fallback.every(({ spec }) => spec.baseUrl === openAIBaseUrl('eu')));
+      assert.deepEqual(
+        fallback.find(({ choice }) => choice.id === 'gpt-6.2-sol')?.spec.cost,
+        openAIModels('eu')[0].cost,
+      );
       assert.deepEqual(
         fallback.map(({ choice }) => choice.id),
         (await backend.catalog('openai', 'api_key')).map(({ choice }) => choice.id),
@@ -10663,6 +10668,19 @@ test('model discovery names why it failed instead of a generic retry message', a
         error.message,
       ) && !/didn’t accept|fixture-xai-key/.test(error.message),
   );
+  await assert.rejects(
+    createPiModelBackend({
+      fetch: async () => {
+        throw refused();
+      },
+    }).catalog('compatible', 'api_key', {
+      type: 'endpoint',
+      url: 'http://fixture-server.invalid:8080/v1',
+    }),
+    (error: Error) =>
+      /Model discovery failed: the connection failed \(ECONNREFUSED\)\./.test(error.message) &&
+      !error.message.includes('fixture-server.invalid'),
+  );
 });
 
 test('Mistral model discovery preserves detail reasons and redacts the connection key', async () => {
@@ -10914,7 +10932,7 @@ test('Cloudflare catalogs and streams use only the owned account and gateway wit
               name:
                 url.searchParams.get('page') === '1'
                   ? '@cf/openai/gpt-oss-120b'
-                  : '@cf/moonshotai/kimi-k2.6',
+                  : '@cf/zai-org/glm-5.3',
             },
           ],
           result_info: { total_pages: 2 },
@@ -14401,6 +14419,59 @@ test('selected-model checks use the lightest advertised Ollama effort without re
     else await assert.rejects(result, /The reply stopped at the token limit/);
     assert.deepEqual(efforts, [canDisable ? 'none' : 'high']);
   }
+});
+
+test('review retries once at the lightest effort when reasoning hits the token limit', async (t) => {
+  const original = globalThis.fetch;
+  t.after(() => (globalThis.fetch = original));
+  const efforts: Array<string | undefined> = [];
+  globalThis.fetch = async (input, init) => {
+    const request = new Request(input, init);
+    const path = new URL(request.url).pathname;
+    if (path === '/v1/models') return Response.json({ data: [{ id: 'qwen3:8b' }] });
+    if (path === '/api/version') return Response.json({ version: '0.40.16' });
+    if (path === '/api/v1/models') return new Response(null, { status: 404 });
+    if (path === '/api/show')
+      return Response.json({
+        capabilities: ['completion', 'tools', 'thinking'],
+        model_info: { 'qwen3.context_length': 65536 },
+        thinking: { values: [false, true], default: true },
+      });
+    assert.equal(path, '/v1/chat/completions');
+    const body = (await request.json()) as { reasoning_effort?: string };
+    efforts.push(body.reasoning_effort);
+    return body.reasoning_effort === 'none'
+      ? reply({ role: 'assistant', content: '{"run":true,"source":"read"}' })
+      : reply({ role: 'assistant', content: '' }, 'length');
+  };
+  const credential = { type: 'endpoint' as const, url: 'http://127.0.0.1:1/v1' };
+  const [definition] = await createPiModelBackend({ fetch: globalThis.fetch }).catalog(
+    'compatible',
+    'api_key',
+    credential,
+  );
+  const selected: ModelAccess = {
+    provider: 'compatible',
+    method: 'api_key',
+    definition,
+    effort: 'high',
+    read: async () => credential,
+  };
+  const curator = createPiMemoryCurator({
+    provider: 'compatible',
+    resolve: async () => selected,
+  });
+  const result = await curator.curate(
+    {
+      task: 'review',
+      instructions: 'Return JSON.',
+      input: {},
+      automatic: false,
+    },
+    AbortSignal.timeout(30_000),
+  );
+  assert.deepEqual(result, { run: true, source: 'read' });
+  assert.deepEqual(efforts, ['high', 'none']);
 });
 
 test('a rewritten tool call id never takes an id already in the conversation', async (t) => {

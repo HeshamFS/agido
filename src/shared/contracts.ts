@@ -273,7 +273,12 @@ export interface AppState {
   messages: Message[];
   turns: Turn[];
   activity?: Activity[];
+  phoneOffer?: PhoneOffer;
   configuration: Configuration;
+}
+export interface PhoneOffer {
+  turnId?: string;
+  channels: ChannelProvider[];
 }
 export interface MessageHistoryPage {
   messages: Message[];
@@ -351,6 +356,7 @@ export interface Schedule {
   nextRun: string | null;
   lastRun: ScheduleRun | null;
   activeRun: {
+    runId: string;
     turnId: string;
     status: 'queued' | 'running' | 'waiting';
     questionMessageId: string | null;

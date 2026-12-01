@@ -7,6 +7,7 @@ import {
   presentationImages,
   presentationSchema,
   presentationText,
+  scheduleRunText,
   type Presentation,
   type ScheduleRunPresentation,
   withPictures,
@@ -22,7 +23,7 @@ import {
 } from '../shared/answer-choices.ts';
 import { logFailure } from './failure-log.ts';
 import { cancelTurnOperations } from './turn-cancellation.ts';
-import { modelFailureReason, modelQuotaFailure } from '../shared/model-quota.ts';
+import { modelFailureAdvice, modelFailureReason } from '../shared/model-quota.ts';
 import { appPages } from '../shared/app-links.ts';
 import { errorCode } from '../shared/error-code.ts';
 import { loopbackHost } from '../shared/loopback.ts';
@@ -60,6 +61,7 @@ import {
   appConfirmation,
   ContextLimitError,
   ModelRequestError,
+  modelOutputFailure,
   OutputLimitError,
   ToolFailureError,
   type ModelFailure,
@@ -297,7 +299,7 @@ export interface ThreadDependencies {
     threadId: string,
     input:
       | { kind: 'interrupted'; work?: string; outsideAction: boolean }
-      | { kind: 'failed'; error: string; work?: string },
+      | { kind: 'failed'; error: string; next?: string; work?: string },
     signal?: AbortSignal,
     turnId?: string,
   ) => Promise<string>;
@@ -1219,8 +1221,20 @@ export async function submitUserMessage(
   return result;
 }
 
-async function withdraw(client: PoolClient, turnIds: string[], wholeRequest: boolean) {
+async function withdraw(
+  client: PoolClient,
+  turnIds: string[],
+  wholeRequest: boolean,
+  requireOwnerWords = true,
+) {
   if (!turnIds.length) return;
+  if (!requireOwnerWords && !wholeRequest) {
+    await client.query('UPDATE turns SET withdrawn=true WHERE owner_id=$2 AND id=ANY($1::uuid[])', [
+      turnIds,
+      ownerId,
+    ]);
+    return;
+  }
   await client.query(
     `WITH RECURSIVE line(id,parent,session_id,start) AS (
        SELECT id,parent_turn_id,session_id,id FROM turns WHERE owner_id=$2 AND id=ANY($1::uuid[])
@@ -1242,6 +1256,7 @@ export async function cancelTurns(
     background?: boolean;
     withdrawRequest?: boolean;
     turnIds?: string[];
+    withdrawWholeRequest?: boolean;
   } = {},
   analytics?: CaptureAnalytics,
   actor: 'owner' | 'agent' = 'owner',
@@ -1275,7 +1290,8 @@ export async function cancelTurns(
     await withdraw(
       client,
       candidates.rows.flatMap(({ id, live }) => (live && stopped.has(id) ? [id] : [])),
-      !scope.turnIds,
+      !scope.turnIds && scope.withdrawWholeRequest !== false,
+      scope.withdrawWholeRequest !== false,
     );
   }
   const taskIds = (
@@ -1708,33 +1724,6 @@ async function finishTurn(
 
 const interrupted = 'Interrupted.';
 
-function modelRecoveryAdvice(text: string) {
-  const quota = modelQuotaFailure(text);
-  if (quota?.kind === 'credits_depleted')
-    return 'This account has no prepayment credits. Add credits with the provider or choose another connection.';
-  if (quota?.kind === 'zero_quota')
-    return 'This account has no quota for this model. Check its access or choose another model.';
-  const oversized = text.match(
-    /\brequest too large\b.{0,250}?\btokens per minute\s*\(TPM\):\s*Limit\s+(\d{1,9}),\s*Requested\s+(\d{1,9})/is,
-  );
-  if (oversized && Number(oversized[1]) > 0 && Number(oversized[2]) > Number(oversized[1]))
-    return 'Shorten the conversation or choose a model with a higher tokens-per-minute limit.';
-  if (quota?.kind !== 'daily_quota') return '';
-  const seconds = (quota.retryAfterMs ?? 0) / 1000;
-  if (!seconds) return 'Check this connection’s daily limit or choose another model.';
-  const amount =
-    seconds < 60
-      ? seconds
-      : seconds < 3600
-        ? Math.ceil(seconds / 60)
-        : seconds < 172800
-          ? Math.ceil(seconds / 3600)
-          : Math.ceil(seconds / 86400);
-  const unit =
-    seconds < 60 ? 'second' : seconds < 3600 ? 'minute' : seconds < 172800 ? 'hour' : 'day';
-  return `The provider's retry delay is about ${amount} ${unit}${amount === 1 ? '' : 's'}. Check its daily limit or choose another model.`;
-}
-
 const offlineCause =
   /\(transport cause: (ENOTFOUND|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|ENETDOWN)\)\s*\[request phase: [^\]]*\]$/;
 const offlineHint = `Scheduled tasks run only while this computer is awake and online. To keep them running while it sleeps, [run Nod on a server](https://nod.n8n.io/docs/deploy/self-host/).`;
@@ -1755,21 +1744,24 @@ function offlineFailure(error: unknown, provider: string | undefined) {
   };
 }
 
-let scheduleRunNotices = false;
+let scheduleRunsReady = false;
+
+async function scheduleRuns(client: PoolClient) {
+  return (scheduleRunsReady ||= Boolean(
+    (
+      await client.query(
+        "SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('schedule_runs') AND attname='model_failed'",
+      )
+    ).rowCount,
+  ));
+}
 
 async function scheduleRunNotice(
   client: PoolClient,
   turnId: string,
   run: Pick<ScheduleRunPresentation, 'outcome' | 'reason' | 'code' | 'link'>,
 ) {
-  scheduleRunNotices ||= Boolean(
-    (
-      await client.query(
-        "SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('schedule_runs') AND attname='notice_shown'",
-      )
-    ).rowCount,
-  );
-  if (!scheduleRunNotices) return;
+  if (!(await scheduleRuns(client))) return;
   const row = (
     await client.query<{
       scheduleId: string;
@@ -1812,7 +1804,7 @@ async function scheduleRunNotice(
 function failureText(error: unknown) {
   let text = error instanceof Error ? error.message || error.name : String(error);
   if (error instanceof ModelRequestError) text = modelFailureReason(text);
-  const advice = error instanceof ModelRequestError ? modelRecoveryAdvice(text) : '';
+  const advice = error instanceof ModelRequestError ? modelFailureAdvice(text) : '';
   const safe = redactSecretText(text).trim().slice(0, 2_000);
   if (!advice || safe.length + advice.length >= 2_000) return safe || 'Unknown error.';
   return `${safe} ${advice}`;
@@ -1937,7 +1929,7 @@ async function failTurn(
         turn.thread_id,
         error === interrupted
           ? { kind: 'interrupted', outsideAction: turn.outside_action, ...(work ? { work } : {}) }
-          : { kind: 'failed', error, ...(work ? { work } : {}) },
+          : { kind: 'failed', error, ...(next ? { next } : {}), ...(work ? { work } : {}) },
         undefined,
         turnId,
       ).catch(() => undefined);
@@ -1989,21 +1981,26 @@ async function failTurn(
         [],
         streamId,
         undefined,
-        modelFailure && cause
+        cause
           ? await scheduleRunNotice(client, turnId, { outcome: 'failed', ...cause })
           : undefined,
+      );
+    if (modelFailure && (await scheduleRuns(client)))
+      await client.query(
+        `UPDATE schedule_runs r SET model_failed=true FROM turns u
+         WHERE u.id=$1 AND u.owner_id=$2 AND r.owner_id=u.owner_id AND r.turn_id=u.session_id`,
+        [turnId, ownerId],
       );
   }, pool);
   return true;
 }
 
 function failAtLimit(turnId: string, monthlyUsd?: number) {
-  return failTurn(
-    turnId,
-    undefined,
-    monthlyUsd === undefined ? spendingLimitReached : spendingLimitText(monthlyUsd),
-    { next: 'Raise or remove it in [Usage](/usage), or tell me here.' },
-  );
+  const reason = monthlyUsd === undefined ? spendingLimitReached : spendingLimitText(monthlyUsd);
+  return failTurn(turnId, undefined, reason, {
+    next: 'Raise or remove it in [Usage](/usage), or tell me here.',
+    cause: { reason, link: 'usage' },
+  });
 }
 
 export async function startThreadWorkers(dependencies: ThreadDependencies) {
@@ -2536,6 +2533,7 @@ async function executeTurn(turn: any, dependencies: ThreadDependencies) {
   let limited = false;
   let failure: 'model' | 'offline' | 'unknown' = 'unknown';
   let modelFailure: ModelFailure = { kind: 'unknown' };
+  let modelOutput = false;
   if (work)
     dependencies.analytics?.({
       event: 'turn_started',
@@ -2891,19 +2889,53 @@ ${withheld}`;
           upload.name,
           await artifacts.readArtifact(upload.id),
           signal,
-        );
-        stagedFiles.set(upload.id, name);
+        ).catch((error: unknown) => {
+          if (signal.aborted || dependencies.workspaceAvailable?.() !== false) throw error;
+          logFailure('attachment_staging_skipped', error, { threadId, turnId });
+        });
+        if (name) stagedFiles.set(upload.id, name);
         const source = items.find((item) => item.id === upload.id)?.source;
         staged.push({
           id: upload.id,
           input: inputAttachments.some((file) => file.id === upload.id),
-          path: join(workspacePath, name),
+          path: join(workspacePath, name ?? `${upload.id}-${basename(upload.name)}`),
           mimeType: upload.mime_type,
-          workspaceFile: `/workspace/${threadId}/${name}`,
+          ...(name ? { workspaceFile: `/workspace/${threadId}/${name}` } : {}),
           ...(source ? { source } : {}),
         });
       }
       return staged;
+    };
+    const readAttachment = async (
+      file: { id: string; mimeType: string },
+      maxBytes: number,
+      requestSignal: AbortSignal,
+      kind = 'image/',
+    ) => {
+      const operation = AbortSignal.any([signal, requestSignal]);
+      operation.throwIfAborted();
+      await ensureCurrent();
+      const stored = (
+        await pool.query(
+          `SELECT a.mime_type,a.size FROM artifacts a WHERE a.id=$1 AND a.owner_id=$2 AND a.deleting_at IS NULL
+           AND EXISTS (SELECT 1 FROM messages m WHERE m.owner_id=$2 AND m.thread_id=$3
+             AND m.attachments @> jsonb_build_array(jsonb_build_object('id',a.id::text)))`,
+          [file.id, ownerId, threadId],
+        )
+      ).rows[0];
+      if (
+        !stored ||
+        stored.mime_type !== file.mimeType ||
+        !stored.mime_type.startsWith(kind) ||
+        stored.size > maxBytes
+      )
+        throw new Error(
+          kind === 'audio/' ? 'This recording is unavailable.' : 'This attachment is unavailable.',
+        );
+      const bytes = await artifacts.readArtifact(file.id);
+      operation.throwIfAborted();
+      await ensureCurrent();
+      return bytes;
     };
     const attachments = await stageUploads(loaded.uploads, loaded.inputAttachments);
     const describe = ({
@@ -3037,30 +3069,9 @@ ${withheld}`;
       workspacePath,
       signal,
       attachments,
-      readAudio: async (audio, requestSignal) => {
-        const operation = AbortSignal.any([signal, requestSignal]);
-        operation.throwIfAborted();
-        await ensureCurrent();
-        const file = (
-          await pool.query(
-            `SELECT a.mime_type,a.size FROM artifacts a WHERE a.id=$1 AND a.owner_id=$2 AND a.deleting_at IS NULL
-           AND EXISTS (SELECT 1 FROM messages m WHERE m.owner_id=$2 AND m.thread_id=$3
-             AND m.attachments @> jsonb_build_array(jsonb_build_object('id',a.id::text)))`,
-            [audio.id, ownerId, threadId],
-          )
-        ).rows[0];
-        if (
-          !file ||
-          file.mime_type !== audio.mimeType ||
-          !file.mime_type.startsWith('audio/') ||
-          file.size > 25 * 1024 * 1024
-        )
-          throw new Error('This recording is unavailable.');
-        const bytes = await artifacts.readArtifact(audio.id);
-        operation.throwIfAborted();
-        await ensureCurrent();
-        return bytes;
-      },
+      readAttachment,
+      readAudio: (audio, requestSignal) =>
+        readAttachment(audio, 25 * 1024 * 1024, requestSignal, 'audio/'),
       emit,
       reply: async (text, streamId, replyToMessageId, presentation, handoff) => {
         const pending = shared.slice();
@@ -3381,7 +3392,19 @@ ${withheld}`;
     await current(async (client) => {
       if (result.status === 'succeeded') {
         await cardInteractions.fulfillSession(client, turn.session_id, turnId);
-        return finishTurn(client, turnId, 'succeeded');
+        if (!(await finishTurn(client, turnId, 'succeeded'))) return;
+        const notice = await scheduleRunNotice(client, turnId, { outcome: 'ran' });
+        if (notice?.type === 'schedule-run')
+          await insertAssistantMessage(
+            client,
+            ref,
+            scheduleRunText(notice),
+            [],
+            undefined,
+            undefined,
+            notice,
+          );
+        return;
       }
       const waiting = await finishTurn(client, turnId, 'waiting', {
         waitingReason:
@@ -3489,11 +3512,17 @@ ${withheld}`;
           ...(Number.isInteger(status) && status >= 100 && status <= 599 ? { status } : {}),
         };
       }
+      const output = modelOutputFailure(error);
+      if (output) {
+        modelOutput = true;
+        modelFailure = { kind: output };
+      }
       const host = failure === 'unknown' ? hostFailure(error) : undefined;
       const text = offline
         ? `${offline.reason} (${offline.code}).`
         : (host?.text ?? failureText(error));
-      const alternative = failure === 'model' ? dependencies.modelAlternative?.() : undefined;
+      const alternative =
+        failure === 'model' || output ? dependencies.modelAlternative?.() : undefined;
       const server = Boolean(offline && dependencies.desktopRuntime);
       logFailure('turn_failed', error, {
         threadId,
@@ -3596,8 +3625,12 @@ ${withheld}`;
           ...(waitingReason ? { waiting_reason: waitingReason } : {}),
           ...(outcome === 'failed'
             ? {
-                failure_reason: limited ? ('spending_limit' as const) : failure,
-                ...(failure === 'model'
+                failure_reason: limited
+                  ? ('spending_limit' as const)
+                  : modelOutput
+                    ? ('model' as const)
+                    : failure,
+                ...(failure === 'model' || modelOutput
                   ? {
                       failure_class: modelFailure.kind,
                       ...(modelFailure.status ? { provider_status: modelFailure.status } : {}),

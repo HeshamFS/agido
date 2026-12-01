@@ -1,3 +1,4 @@
+// Modified by Hesham Salama: see MODIFICATIONS.md
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import {
   choiceAnswerText,
@@ -15,6 +16,8 @@ export interface AnswerChoicesProps {
   title: ReactNode;
   disabled?: boolean;
   onAnswer(text: string, answer: QuestionAnswer): Promise<boolean | 'unavailable'>;
+  onDismiss?(): Promise<boolean>;
+  elsewhere?: ReactNode;
 }
 
 type GivenAnswer = NonNullable<Message['choiceAnswer']>;
@@ -49,6 +52,8 @@ export function AnswerChoices({
   title,
   disabled = false,
   onAnswer,
+  onDismiss,
+  elsewhere,
 }: AnswerChoicesProps) {
   const id = useId();
   const root = useRef<HTMLElement>(null);
@@ -135,9 +140,39 @@ export function AnswerChoices({
     void answer(picked, typed);
   }
 
-  function skip() {
-    if (locked) return;
-    void answer([], 'Skip');
+  async function dismiss() {
+    if (locked || pending.current) return;
+    const focused = document.activeElement;
+    const message = root.current?.closest<HTMLElement>('[data-message-id]');
+    const restoreFocus = () => {
+      if (
+        message?.isConnected &&
+        (root.current?.contains(document.activeElement) ||
+          (document.activeElement === document.body && focused && !focused.isConnected))
+      )
+        message.focus({ preventScroll: true });
+    };
+    if (!onDismiss) {
+      restoreFocus();
+      setSubmitted('unavailable');
+      return;
+    }
+    pending.current = true;
+    setBusy(true);
+    setError('');
+    try {
+      const ok = await onDismiss();
+      if (ok) {
+        restoreFocus();
+        if (mounted.current) setSubmitted('unavailable');
+        return;
+      }
+      if (mounted.current) setError('Could not dismiss this prompt. Try again.');
+    } catch (cause) {
+      if (mounted.current) setError(errorMessage(cause));
+    }
+    pending.current = false;
+    if (mounted.current) setBusy(false);
   }
 
   if (submitted === 'unavailable' || !options.length) return <>{title}</>;
@@ -225,14 +260,16 @@ export function AnswerChoices({
             {error}
           </p>
         )}
-        <button
-          type="button"
-          className="choice-card-skip"
-          aria-disabled={locked || undefined}
-          onClick={skip}
-        >
-          Skip
-        </button>
+        {elsewhere ?? (
+          <button
+            type="button"
+            className="choice-card-skip"
+            aria-disabled={locked || undefined}
+            onClick={() => void dismiss()}
+          >
+            Dismiss
+          </button>
+        )}
         <button
           type="button"
           className="answer-choices-done choice-card-done"

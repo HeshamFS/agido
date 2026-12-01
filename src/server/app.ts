@@ -1,10 +1,13 @@
 // Modified by Hesham Salama: see MODIFICATIONS.md
 import { presentationSchema, presentationText } from '../shared/presentation.ts';
 import {
+  cardBoundToChat,
   cardInChat,
   createConversationLookup,
+  dismissedTurns,
   groupCardBinding,
   groupMessageBinding,
+  messageBoundToChat,
   resolveChat,
 } from './crew/chats.ts';
 import { projectedSql, turnAgentViewSql, visibleInSql } from './crew/bindings.ts';
@@ -26,7 +29,7 @@ import { messageInput, registerAudioMessages } from './audio-messages.ts';
 import { messageTooLongError } from '../shared/message-limits.ts';
 import type { ServerResponse } from 'node:http';
 import { z } from 'zod';
-import { pool } from './db.ts';
+import { cancellationTransaction, pool } from './db.ts';
 import {
   accessOrigin,
   authToken,
@@ -37,12 +40,15 @@ import {
   port,
 } from './config.ts';
 import { events, refresh, type ServerEvent } from './events.ts';
-import { transaction } from './transaction.ts';
+import { afterCommit, transaction } from './transaction.ts';
 import { artifactView, localArtifacts, type ArtifactService } from './artifacts.ts';
 import {
+  abortTurns,
   activeHandoffSql,
   activeThread,
+  cancelTurns,
   chatRecovery,
+  clearStoppedBrowser,
   lockThread,
   ownerStarted,
   pendingAnswerChoicesSql,
@@ -73,6 +79,7 @@ import type {
   Message,
   MessageHistoryPage,
   MessageReaction,
+  PhoneOffer,
   Turn,
 } from '../shared/contracts.ts';
 import type { createChatVerification } from './chat-verification.ts';
@@ -80,6 +87,7 @@ import { registerWorkAdmission, type WorkAdmission } from './work-admission.ts';
 import { registerAnalyticsRoutes, snapshotAnalytics, type CaptureAnalytics } from './analytics.ts';
 import { messagePreview } from './message-preview.ts';
 import { validateRequestText } from './request-text.ts';
+import { confirmationChangedEvent } from './approvals.ts';
 import { createCardInteractions } from './card-interactions.ts';
 import { replyIdSql, replyTargetJoin } from './crew/chats.ts';
 import { notePresentationSchema } from '../shared/crew/notes.ts';
@@ -325,6 +333,7 @@ export interface AppDependencies {
   ) => Promise<import('../shared/contracts.ts').Task[]>;
   activity?: () => Promise<Activity[]>;
   planningTasks?: () => string | undefined;
+  phoneOffer?: () => Promise<PhoneOffer | undefined>;
   rateLimit?: boolean;
 }
 
@@ -529,6 +538,7 @@ export async function createApp(dependencies: AppDependencies = {}) {
       verificationRequests,
       activity,
       recovery,
+      phoneOffer,
     ] = await Promise.all([
       messageRows,
       hiddenMetadata,
@@ -553,6 +563,7 @@ export async function createApp(dependencies: AppDependencies = {}) {
         conversationLookup.activity(items),
       ),
       chatRecovery(thread.id),
+      chat.conversationId === thread.id ? dependencies.phoneOffer?.() : undefined,
     ]);
     const hasEarlierMessages = messages.rows.length > 150;
     const visibleIds = new Set(hiddenMessages.rows[0]!.visibleIds);
@@ -595,6 +606,7 @@ export async function createApp(dependencies: AppDependencies = {}) {
       verificationRequests,
       planningTasks: planning !== undefined,
       ...(planning ? { planningStep: planning } : {}),
+      ...(phoneOffer ? { phoneOffer } : {}),
       configuration: publicConfiguration(),
     };
   });
@@ -797,6 +809,155 @@ export async function createApp(dependencies: AppDependencies = {}) {
       selectedOptionIds: result.interaction.selectedOptionIds,
       alreadySelected: result.alreadySelected,
       ...('submitted' in result ? { submitted: result.submitted } : {}),
+    };
+  });
+  async function cancelDismissedSession(
+    client: PoolClient,
+    threadId: string,
+    sessionId: string,
+    capture: CaptureAnalytics | undefined,
+    turnIds?: string[],
+  ) {
+    const expired = await client.query<{ action: string; source: string }>(
+      `UPDATE approvals a SET status='expired' FROM turns u
+       WHERE u.id=a.turn_id AND u.owner_id=a.owner_id AND a.owner_id=$1 AND u.session_id=$2 AND a.status='pending'
+         AND ($3::uuid[] IS NULL OR u.id=ANY($3::uuid[]))
+       RETURNING a.action,u.source`,
+      [ownerId, sessionId, turnIds ?? null],
+    );
+    if (expired.rows.length) {
+      afterCommit(client, () => {
+        for (const row of expired.rows) {
+          const event = confirmationChangedEvent('expired', row.action, row.source);
+          if (event) capture?.(event);
+        }
+      });
+    }
+    return cancelTurns(
+      client,
+      threadId,
+      { sessionId, turnIds, withdrawRequest: true, withdrawWholeRequest: false },
+      capture,
+      'owner',
+    );
+  }
+  const dismissChat = async (body: unknown) =>
+    resolveChat(
+      pool,
+      ownerId,
+      (await activeThread(pool)).id,
+      agentQuery.strict().parse(body ?? {}),
+      true,
+    );
+  const clearDismissedBrowsers = (browsers: string[]) =>
+    Promise.allSettled(
+      browsers.map((browserId) =>
+        clearStoppedBrowser(browserId, (session) =>
+          dependencies.computer ? dependencies.computer.clear(session) : Promise.resolve(),
+        ),
+      ),
+    );
+  app.post('/api/messages/:id/dismiss', async (request, reply) => {
+    const { id } = z.object({ id: z.uuid() }).parse(request.params);
+    const chat = await dismissChat(request.body);
+    const capture = snapshotAnalytics(dependencies.analytics);
+    const result = await cancellationTransaction(async (client) => {
+      const thread = await lockThread(client);
+      if (!(await messageBoundToChat(client, ownerId, chat, id)))
+        return { ok: false as const, code: 'not_found' as const };
+      const found = await client.query<{
+        id: string;
+        session_id: string | null;
+        pending: boolean;
+      }>(
+        `SELECT m.id,u.session_id,(${pendingAnswerChoicesSql}) AS pending
+         FROM messages m
+         LEFT JOIN turns u ON u.id=m.turn_id AND u.owner_id=m.owner_id
+         WHERE m.id=$1 AND m.owner_id=$2 AND m.thread_id=$3 AND m.role='assistant' AND m.answer_choices IS NOT NULL`,
+        [id, ownerId, thread.id],
+      );
+      const row = found.rows[0];
+      if (!row) return { ok: false as const, code: 'not_found' as const };
+      if (!row.pending || !row.session_id)
+        return { ok: false as const, code: 'unavailable' as const };
+      await client.query(
+        "UPDATE card_interactions SET status='cancelled',updated_at=now() WHERE message_id=$1 AND owner_id=$2 AND status='open'",
+        [id, ownerId],
+      );
+      const cancelled = await cancelDismissedSession(
+        client,
+        thread.id,
+        row.session_id,
+        capture,
+        await dismissedTurns(client, ownerId, chat, id),
+      );
+      return { ok: true as const, cancelled };
+    }, pool);
+    if (!result.ok) {
+      const status = result.code === 'not_found' ? 404 : 409;
+      return reply.code(status).send({
+        error:
+          result.code === 'unavailable'
+            ? 'This question is no longer open.'
+            : 'Question not found.',
+        code: result.code === 'unavailable' ? 'question_unavailable' : 'question_not_found',
+      });
+    }
+    abortTurns(result.cancelled.ids);
+    await clearDismissedBrowsers(result.cancelled.browsers);
+    refresh();
+    return { messageId: id, status: 'cancelled' };
+  });
+  app.post('/api/interactions/:id/dismiss', async (request, reply) => {
+    const { id } = z.object({ id: z.uuid() }).parse(request.params);
+    const chat = await dismissChat(request.body);
+    const capture = snapshotAnalytics(dependencies.analytics);
+    const result = await cancellationTransaction(async (client) => {
+      const thread = await lockThread(client);
+      const cancelledInteraction = (await cardBoundToChat(client, ownerId, chat, id))
+        ? await cardInteractions.cancelInteraction(client, id)
+        : { ok: false as const, code: 'not_found' as const, status: undefined };
+      if (!cancelledInteraction.ok || cancelledInteraction.alreadyCancelled) {
+        return { cancelledInteraction, cancelled: null };
+      }
+      const pending = await client.query<{ pending: boolean }>(
+        `SELECT (${pendingAnswerChoicesSql}) AS pending
+         FROM messages m
+         WHERE m.id=$1 AND m.owner_id=$2 AND m.thread_id=$3`,
+        [cancelledInteraction.interaction.messageId, ownerId, thread.id],
+      );
+      if (!pending.rows[0]?.pending) {
+        return { cancelledInteraction, cancelled: null };
+      }
+      const cancelled = await cancelDismissedSession(
+        client,
+        thread.id,
+        cancelledInteraction.interaction.sessionId,
+        capture,
+        await dismissedTurns(client, ownerId, chat, cancelledInteraction.interaction.messageId),
+      );
+      return { cancelledInteraction, cancelled };
+    }, pool);
+    if (!result.cancelledInteraction.ok) {
+      const status = result.cancelledInteraction.code === 'not_found' ? 404 : 409;
+      return reply.code(status).send({
+        error:
+          result.cancelledInteraction.code === 'closed'
+            ? 'This card is no longer open.'
+            : 'Interaction not found.',
+        code: `interaction_${result.cancelledInteraction.code}`,
+        status: result.cancelledInteraction.status,
+      });
+    }
+    if (result.cancelled) {
+      abortTurns(result.cancelled.ids);
+      await clearDismissedBrowsers(result.cancelled.browsers);
+    }
+    refresh();
+    return {
+      interactionId: result.cancelledInteraction.interaction.id,
+      status: result.cancelledInteraction.interaction.status,
+      alreadyCancelled: result.cancelledInteraction.alreadyCancelled,
     };
   });
   app.post('/api/conversation/restart-context', async (request) => {
@@ -1215,10 +1376,18 @@ export async function createApp(dependencies: AppDependencies = {}) {
           });
         }
         reply.raw.write(length);
-        if (!reply.raw.write(next.value.image))
-          await new Promise((resolve) => {
-            reply.raw.once('drain', resolve);
-            reply.raw.once('close', resolve);
+        if (!reply.raw.write(next.value.image) && !controller.signal.aborted)
+          await new Promise<void>((resolve) => {
+            const done = () => {
+              reply.raw.off('drain', done);
+              reply.raw.off('close', done);
+              controller.signal.removeEventListener('abort', done);
+              resolve();
+            };
+            reply.raw.once('drain', done);
+            reply.raw.once('close', done);
+            controller.signal.addEventListener('abort', done, { once: true });
+            if (controller.signal.aborted) done();
           });
         await acknowledge;
         if (controller.signal.aborted) break;

@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react';
 import type { Presentation } from '../../shared/presentation';
+import { shorten } from '../../shared/text.ts';
 
 type ChartVisual = Extract<Presentation, { type: 'chart' }>;
 type Series = ChartVisual['series'][number];
@@ -274,7 +275,8 @@ function CartesianChart({ visual }: { visual: ChartVisual }) {
                 })}
                 {labels.map(
                   (label, index) =>
-                    (index % step === 0 || index === labels.length - 1) && (
+                    (index === labels.length - 1 ||
+                      (index % step === 0 && labels.length - 1 - index >= step)) && (
                       <text
                         key={label}
                         x={x(index)}
@@ -289,7 +291,7 @@ function CartesianChart({ visual }: { visual: ChartVisual }) {
                                 : 'middle'
                         }
                       >
-                        {label.length > 14 ? `${label.slice(0, 12)}…` : label}
+                        {shorten(label, 14)}
                       </text>
                     ),
                 )}

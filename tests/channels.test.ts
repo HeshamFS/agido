@@ -11,6 +11,7 @@ import Fastify from 'fastify';
 import pg from 'pg';
 import { markdownToPlainText } from 'chat';
 import { channelReply, createChannels } from '../src/server/channels.ts';
+import { channelConnected } from '../src/server/phone-offer.ts';
 import { createAgentReactionService } from '../src/server/agent-reactions.ts';
 import { createCommunication } from '../src/server/communication.ts';
 import { locksTable } from '../src/server/locks.ts';
@@ -1667,14 +1668,14 @@ test('WhatsApp accepts the linked phone by a confirmed private ID when mapping l
   events.emit('connection.update', { connection: 'open' });
   assert.equal((await transport.pairing!()).state, 'connected');
 
-  const upsert = (id: string, remoteJid: string) => {
+  const upsert = (id: string, remoteJid: string, body = text) => {
     events.emit('messages.upsert', {
       type: 'notify',
       messages: [
         {
           key: { id, remoteJid, fromMe: false, addressingMode: 'lid' },
           messageTimestamp: Math.floor(Date.now() / 1000),
-          message: { conversation: text },
+          message: { conversation: body },
         },
       ],
     });
@@ -1707,6 +1708,18 @@ test('WhatsApp accepts the linked phone by a confirmed private ID when mapping l
       text,
     })),
     [{ messageId: 'from-owner', senderId: allowedNumber, threadId: lid, text }],
+  );
+
+  const paired: Array<{ messageId: string; threadId: string }> = [];
+  upsert('other-request', otherLid);
+  upsert('other-code', otherLid, 'A'.repeat(32));
+  await transport.poll!(accept, async ({ messageId, threadId }) => {
+    paired.push({ messageId, threadId });
+  });
+  assert.deepEqual(paired, [{ messageId: 'other-code', threadId: otherLid }]);
+  assert.deepEqual(
+    accepted.map(({ messageId }) => messageId),
+    ['from-owner'],
   );
 
   for (const [phone, privateId] of [
@@ -4529,14 +4542,14 @@ test(
     const submitted: string[] = [];
     const sent: Array<{ channelId: string; accountId: string; threadId: string; text: string }> =
       [];
-    function transport(accountId = 'fixture-account'): MessagingTransport {
+    function transport(allowedSenderIds = ['fixture-owner']): MessagingTransport {
       return {
         channels: ['telegram', 'whatsapp'].map((id) => ({
           id,
           status: 'configured',
           missing: [],
-          accountId,
-          allowedSenderIds: ['fixture-owner'],
+          accountId: 'fixture-account',
+          allowedSenderIds,
         })),
         receive: async (request) => {
           const input = JSON.parse(Buffer.from(request.body).toString('utf8'));
@@ -4562,11 +4575,11 @@ test(
         close: async () => {},
       };
     }
-    async function open() {
+    async function open(allowedSenderIds?: string[]) {
       const app = Fastify();
       const channels = await createChannels(pool, {
         ownerId: 'local-development',
-        transport: transport(),
+        transport: transport(allowedSenderIds),
         modelConfigured: () => true,
         present: async (thread) => {
           assert.equal(thread, threadId);
@@ -4600,6 +4613,12 @@ test(
       channels.registerRoutes(app);
       return { app, channels };
     }
+    const unpaired = await open([]);
+    try {
+      assert.equal((await unpaired.channels.status()).some(channelConnected), false);
+    } finally {
+      await unpaired.app.close();
+    }
     let fixture = await open();
     const send = (messageId: string, text: string, provider = 'telegram', extra = {}) =>
       fixture.app.inject({
@@ -4609,6 +4628,7 @@ test(
         payload: { messageId, text, ...extra },
       });
     try {
+      assert.equal((await fixture.channels.status()).every(channelConnected), true);
       await send('foreign', '111', 'telegram', { senderId: 'someone-else' });
       await send('foreign-account', '111', 'telegram', { accountId: 'another-account' });
       assert.equal(accepted.length, 0);

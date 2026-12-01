@@ -3674,6 +3674,37 @@ async function attentionCases(
       ]);
     else await pool.query('DELETE FROM preferences WHERE owner_id=$1', [ownerId]);
   });
+
+  await t.test('only the main chat’s state carries the phone offer', async () => {
+    const offerTurn = randomUUID();
+    const app = await createApp({
+      phoneOffer: async () => ({ turnId: offerTurn, channels: ['telegram'] }),
+    });
+    t.after(() => app.close());
+    const [group, room] = [randomUUID(), randomUUID()];
+    await pool.query(
+      `INSERT INTO crew_groups(id,owner_id,name,session_id,members,lead_agent_id)
+       VALUES($1,$2,'Synthetic offer room',$3,$4::uuid[],$5)`,
+      [group, ownerId, room, [hunter.id, writer.id], hunter.id],
+    );
+    await pool.query(
+      "INSERT INTO crew_sessions(session_id,owner_id,group_id,kind) VALUES($1,$2,$3,'group')",
+      [room, ownerId, group],
+    );
+    try {
+      const state = async (query = '') => {
+        const reply = await app.inject({ method: 'GET', url: `/api/state${query}`, headers });
+        assert.equal(reply.statusCode, 200, reply.body);
+        return reply.json() as { phoneOffer?: { turnId: string } };
+      };
+      assert.equal((await state()).phoneOffer?.turnId, offerTurn);
+      for (const query of [`?agentId=${hunter.id}`, `?groupId=${group}`])
+        assert.equal((await state(query)).phoneOffer, undefined, query);
+    } finally {
+      await pool.query('DELETE FROM crew_sessions WHERE session_id=$1', [room]);
+      await pool.query('DELETE FROM crew_groups WHERE id=$1', [group]);
+    }
+  });
   await cleanup();
 }
 
@@ -9763,6 +9794,87 @@ async function delegationCases(
       },
     );
 
+    await t.test('only the agent’s own chat dismisses a delegated question', async () => {
+      const threadId = (await thread.activeThread()).id;
+      await request('GET', `/api/messages?agentId=${writer}`);
+      const writerChat = (await sessionOf(writer))!;
+      const asked = async () => {
+        const [turnId, messageId, card, approval, session] = [
+          randomUUID(),
+          randomUUID(),
+          randomUUID(),
+          randomUUID(),
+          randomUUID(),
+        ];
+        await pool.query(
+          `INSERT INTO turns(id,owner_id,thread_id,session_id,source,prompt,status,waiting_reason,channel,started_at)
+           VALUES($1,$2,$3,$4,'user','Synthetic delegated question','waiting','question','web',now())`,
+          [turnId, ownerId, threadId, session],
+        );
+        await pool.query(
+          `INSERT INTO crew_turns(turn_id,owner_id,agent_id,place,conversation_id,origin_conversation_id)
+           VALUES($1,$2,$3,'task',$4,$5)`,
+          [turnId, ownerId, writer, writerChat, threadId],
+        );
+        await pool.query(
+          `INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id,answer_choices)
+           VALUES($1,$2,'assistant','Which city?',$3,$4,$5)`,
+          [
+            messageId,
+            ownerId,
+            threadId,
+            turnId,
+            JSON.stringify({ options: [{ id: randomUUID(), label: 'Leiden' }], multiple: false }),
+          ],
+        );
+        await pool.query(
+          `INSERT INTO card_interactions(id,owner_id,thread_id,message_id,turn_id,session_id,options,status)
+           VALUES($1,$2,$3,$4,$5,$6,'[{"id":"a","label":"A"}]','open')`,
+          [card, ownerId, threadId, messageId, turnId, session],
+        );
+        await pool.query(
+          `INSERT INTO approvals(id,owner_id,thread_id,turn_id,action,args,status,title)
+           VALUES($1,$2,$3,$4,'GMAIL_SEND_EMAIL','{}','pending','Synthetic delegated send')`,
+          [approval, ownerId, threadId, turnId],
+        );
+        return { turnId, messageId, card, approval };
+      };
+      const stateOf = async (seeded: Awaited<ReturnType<typeof asked>>) => ({
+        turn: (await statusOf(seeded.turnId)).status,
+        card: (await pool.query('SELECT status FROM card_interactions WHERE id=$1', [seeded.card]))
+          .rows[0].status,
+        approval: (await pool.query('SELECT status FROM approvals WHERE id=$1', [seeded.approval]))
+          .rows[0].status,
+      });
+      const viaMessage = await asked();
+      const viaCard = await asked();
+      for (const seeded of [viaMessage, viaCard]) {
+        for (const [url, body] of [
+          [`/api/messages/${seeded.messageId}/dismiss`, {}],
+          [`/api/interactions/${seeded.card}/dismiss`, {}],
+        ] as const)
+          assert.equal((await request('POST', url, body)).statusCode, 404, url);
+        assert.deepEqual(await stateOf(seeded), {
+          turn: 'waiting',
+          card: 'open',
+          approval: 'pending',
+        });
+      }
+      const fromMessage = await request('POST', `/api/messages/${viaMessage.messageId}/dismiss`, {
+        agentId: writer,
+      });
+      assert.equal(fromMessage.statusCode, 200, fromMessage.body);
+      const fromCard = await request('POST', `/api/interactions/${viaCard.card}/dismiss`, {
+        agentId: writer,
+      });
+      assert.equal(fromCard.statusCode, 200, fromCard.body);
+      for (const seeded of [viaMessage, viaCard]) {
+        const after = await stateOf(seeded);
+        assert.equal(after.turn, 'cancelled');
+        assert.equal(after.approval, 'expired');
+      }
+    });
+
     await t.test('a reaction in the main chat never wakes the delegated agent', async () => {
       const agentTurns = async () =>
         (
@@ -12415,6 +12527,115 @@ async function noteCases(
       );
       assert.equal((await statusOf(own)).status, 'running');
       assert.equal((await releaseHeld(own)).status, 'succeeded');
+    });
+
+    await groupTest('Dismiss stops only the asking work of the chat it was sent from', async () => {
+      const { archivedError } = await import('../src/server/crew/admission.ts');
+      const choices = JSON.stringify({
+        options: [{ id: randomUUID(), label: 'Monday' }],
+        multiple: false,
+      });
+      const approve = async (turnId: string, title: string) => {
+        const id = randomUUID();
+        await pool.query(
+          `INSERT INTO approvals(id,owner_id,thread_id,turn_id,action,args,status,title)
+           VALUES($1,$2,$3,$4,'GMAIL_SEND_EMAIL','{}','pending',$5)`,
+          [id, ownerId, threadId, turnId, title],
+        );
+        return id;
+      };
+      const question = async (agentId: string, place: string, conversation: string) => {
+        const [turnId, messageId] = [randomUUID(), randomUUID()];
+        await pool.query(
+          `INSERT INTO turns(id,owner_id,thread_id,session_id,source,prompt,status,waiting_reason,channel,started_at)
+           VALUES($1,$2,$3,$4,'user','Synthetic dismiss question','waiting','question','web',now())`,
+          [turnId, ownerId, threadId, conversation],
+        );
+        await pool.query(
+          'INSERT INTO crew_turns(turn_id,owner_id,agent_id,place,conversation_id) VALUES($1,$2,$3,$4,$5)',
+          [turnId, ownerId, agentId, place, conversation],
+        );
+        await pool.query(
+          `INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id,answer_choices)
+           VALUES($1,$2,'assistant','Which day?',$3,$4,$5)`,
+          [messageId, ownerId, threadId, turnId, choices],
+        );
+        return { turnId, messageId, approval: await approve(turnId, 'Synthetic asked send') };
+      };
+      const approvalOf = async (id: string) =>
+        (await pool.query('SELECT status FROM approvals WHERE id=$1', [id])).rows[0].status;
+      behaviours.set('Grp dismiss main hold', held);
+      const main = await ask('Grp dismiss main hold');
+      heldTurns.add(main);
+      await running(main);
+      const hold = await holdIn('Job Hunter', 'Grp dismiss member hold');
+      const holdApproval = await approve(hold.turnId, 'Synthetic other member send');
+      const clearedBefore = clearedBrowsers.length;
+
+      const grouped = await question(proofreader, 'group', room);
+      for (const body of [{}, { agentId: writer }])
+        assert.equal(
+          (await request('POST', `/api/messages/${grouped.messageId}/dismiss`, body)).statusCode,
+          404,
+        );
+      assert.equal((await statusOf(grouped.turnId)).status, 'waiting');
+      const dismissed = await request('POST', `/api/messages/${grouped.messageId}/dismiss`, {
+        groupId: group.id,
+      });
+      assert.equal(dismissed.statusCode, 200, dismissed.body);
+      assert.equal((await statusOf(grouped.turnId)).status, 'cancelled');
+      assert.equal(await approvalOf(grouped.approval), 'expired');
+      assert.equal((await statusOf(hold.turnId)).status, 'running');
+      assert.equal(await approvalOf(holdApproval), 'pending');
+
+      const carded = await question(writer, 'group', room);
+      const card = randomUUID();
+      await pool.query(
+        `INSERT INTO card_interactions(id,owner_id,thread_id,message_id,turn_id,session_id,options,status)
+         VALUES($1,$2,$3,$4,$5,$6,'[{"id":"a","label":"A"}]','open')`,
+        [card, ownerId, threadId, carded.messageId, carded.turnId, room],
+      );
+      assert.equal(
+        (await request('POST', `/api/interactions/${card}/dismiss`, {})).statusCode,
+        404,
+      );
+      assert.equal((await statusOf(carded.turnId)).status, 'waiting');
+      const cardDismissed = await request('POST', `/api/interactions/${card}/dismiss`, {
+        groupId: group.id,
+      });
+      assert.equal(cardDismissed.statusCode, 200, cardDismissed.body);
+      assert.equal((await statusOf(carded.turnId)).status, 'cancelled');
+      assert.equal((await statusOf(hold.turnId)).status, 'running');
+      assert.equal(await approvalOf(holdApproval), 'pending');
+      assert.ok(!clearedBrowsers.slice(clearedBefore).includes(room), 'the group browser stays');
+
+      const own = await question(writer, 'chat', (await chatOf(writer))!);
+      assert.equal(
+        (await request('POST', `/api/messages/${own.messageId}/dismiss`, { groupId: group.id }))
+          .statusCode,
+        404,
+      );
+      const ownDismissed = await request('POST', `/api/messages/${own.messageId}/dismiss`, {
+        agentId: writer,
+      });
+      assert.equal(ownDismissed.statusCode, 200, ownDismissed.body);
+      assert.equal((await statusOf(own.turnId)).status, 'cancelled');
+      assert.equal(await approvalOf(own.approval), 'expired');
+      assert.equal((await statusOf(main)).status, 'running');
+      assert.equal((await statusOf(hold.turnId)).status, 'running');
+
+      const archivist = await create({ name: 'Grp Dismiss Archivist', role: 'Keeps records' });
+      const archived = await question(archivist, 'chat', (await chatOf(archivist))!);
+      const archivedAgent = await request('POST', `/api/crew/agents/${archivist}/archive`);
+      assert.equal(archivedAgent.statusCode, 200, archivedAgent.body);
+      const refused = await request('POST', `/api/messages/${archived.messageId}/dismiss`, {
+        agentId: archivist,
+      });
+      assert.equal(refused.statusCode, 409, refused.body);
+      assert.equal(refused.json().error, archivedError('Grp Dismiss Archivist'));
+
+      assert.equal((await releaseHeld(hold.turnId)).status, 'succeeded');
+      assert.equal((await releaseHeld(main)).status, 'succeeded');
     });
 
     await groupTest('the automatic memory brief stays in the acting conversation', async () => {

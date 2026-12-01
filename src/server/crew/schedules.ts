@@ -450,13 +450,18 @@ export async function readSchedules(pool: Pool, ownerId: string) {
   };
 }
 
+export const earlierChatError = (name: string) =>
+  `This message is in an earlier chat with ${name}. Start fresh closed that chat, so it cannot be opened.`;
+
 export function registerScheduleRoutes(app: FastifyInstance, pool: Pool, ownerId: string) {
   app.get('/api/crew/messages/:id/chat', async (request) => {
     const messageId = (request.params as { id: string }).id;
     if (!uuidPattern.test(messageId)) throw crewFailure(404, 'This message does not exist.');
     const row = (
-      await pool.query<{ agent_id: string | null }>(
-        `SELECT CASE WHEN a.is_primary THEN NULL ELSE ct.agent_id END AS agent_id FROM messages m
+      await pool.query<{ agent_id: string | null; name: string | null; earlier: boolean }>(
+        `SELECT CASE WHEN a.is_primary THEN NULL ELSE ct.agent_id END AS agent_id,a.name,
+           COALESCE(NOT a.is_primary AND ct.place<>'group' AND ct.conversation_id IS DISTINCT FROM a.session_id,false) AS earlier
+         FROM messages m
          LEFT JOIN crew_turns ct ON ct.owner_id=m.owner_id AND ct.turn_id=m.turn_id
          LEFT JOIN crew_agents a ON a.owner_id=ct.owner_id AND a.id=ct.agent_id
          WHERE m.owner_id=$1 AND m.id=$2 AND m.hidden_at IS NULL`,
@@ -464,6 +469,7 @@ export function registerScheduleRoutes(app: FastifyInstance, pool: Pool, ownerId
       )
     ).rows[0];
     if (!row) throw crewFailure(404, 'This message does not exist.');
+    if (row.earlier) throw crewFailure(409, earlierChatError(row.name ?? 'This agent'));
     return { agentId: row.agent_id };
   });
   app.put('/api/crew/schedules/:id/agent', { bodyLimit: 1024 }, async (request) => {
